@@ -41,6 +41,26 @@ const PREVIEW_RUNS = {
     nvme: '1,097.8 MiB',
     spark: '0,37 22,30 44,24 66,28 88,21 110,25 132,20 154,23 180,19'
   },
+  muse: {
+    mode: 'FULL VRAM + NVME EMBD',
+    modeClass: 'cyan',
+    title: 'Muse Glimmer 1.5 30B Uncensored (52L)',
+    msgMeta: '18.91 tok/s burst · 215.1 MiB RSS · IQ3_S/IQ4_XS/Q5_K',
+    thinkTag: 'to=self',
+    thinkBody: '52 dense layers with QK-norm, SWA 2048 + NoPE full layers, sigmoid attention gate, sandwich post-norms (eps=1e-8), and tanh logit softcapping (20.0).',
+    answer: 'Rust is a systems programming language emphasizing performance, type safety, and concurrency with no garbage collector.',
+    tps: '18.9',
+    prefill: '19.1 tok/s',
+    vram: '11,714 / 12,226 MiB',
+    vramPct: 95.8,
+    vramColor: 'var(--cyan)',
+    rssSide: '215 / 512 MiB',
+    rssPct: 42.0,
+    peak: '219.0 MiB',
+    experts: 'Dense 52L (SWA 2048)',
+    nvme: '0.07 MiB',
+    spark: '0,35 22,28 44,24 66,22 88,20 110,21 132,18 154,19 180,18'
+  },
   nanbeige: {
     mode: 'FULL VRAM',
     modeClass: 'lime',
@@ -92,6 +112,13 @@ const MODELS = {
     engramGb: 0.0,
     note: 'Hot experts pin in GDDR7; cold routed experts stream through BoundedRamPool + unbuffered Direct-NVMe without OS page-cache blowup.'
   },
+  muse: {
+    name: 'Muse Glimmer 1.5 30B Uncensored (52L dense, IQ3_S / IQ4_XS / Q5_K)',
+    trunkGb: 9.45,
+    expertsGb: 0.0,
+    engramGb: 0.45,
+    note: '52 dense layers fit inside RTX 5070 12 GB VRAM while token_embd (Q2_K, 422 MiB) streams straight off NVMe Direct-IO (~2.1 KiB/token).'
+  },
   nanbeige: {
     name: 'Nanbeige 4.3 3B Uncensored (Dense Looped 2x, Q4_K_M)',
     trunkGb: 2.15,
@@ -108,7 +135,7 @@ Host RAM : 15.92 GiB total | RSS now: 3.3 MiB
 GPU      : NVIDIA GeForce RTX 5070 (index 0)
 Arch     : sm_120 (48 SMs, L2 48.0 MiB)
 VRAM     : 12.0 GiB total (GDDR7, 672.0 GB/s theoretical)
-PTX JIT  : 34 clean-room kernels compiled in 390.7 ms (zero nvcc!)`,
+PTX JIT  : 40 clean-room kernels compiled in 779.1 ms (zero nvcc!)`,
 
   inspect: `$ ./target/release/llm-maxxer inspect Mistral-5-Nano-Unbound-pruned256-hybrid.gguf --vram-mb 10600 --ram-cap-mb 512
 === LLM Maxxer Model Inspector ===

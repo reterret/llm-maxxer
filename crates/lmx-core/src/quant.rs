@@ -1,5 +1,7 @@
 //! GGML quantization block codecs, IEEE FP16/BF16 converters, and CPU reference kernels.
 
+use crate::iq_tables::{IQ2S_GRID, IQ2XS_GRID, IQ3S_GRID, IQ3XXS_GRID, KVALUES_IQ4NL};
+
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -13,6 +15,11 @@ pub enum QuantType {
     Q5_K = 13,
     Q6_K = 14,
     IQ2_XXS = 16,
+    IQ2_XS = 17,
+    IQ3_XXS = 18,
+    IQ3_S = 21,
+    IQ2_S = 22,
+    IQ4_XS = 23,
     BF16 = 30,
 }
 
@@ -28,6 +35,11 @@ impl QuantType {
             13 => Some(Self::Q5_K),
             14 => Some(Self::Q6_K),
             16 => Some(Self::IQ2_XXS),
+            17 => Some(Self::IQ2_XS),
+            18 => Some(Self::IQ3_XXS),
+            21 => Some(Self::IQ3_S),
+            22 => Some(Self::IQ2_S),
+            23 => Some(Self::IQ4_XS),
             30 => Some(Self::BF16),
             _ => None,
         }
@@ -44,6 +56,11 @@ impl QuantType {
             Self::Q5_K => "Q5_K",
             Self::Q6_K => "Q6_K",
             Self::IQ2_XXS => "IQ2_XXS",
+            Self::IQ2_XS => "IQ2_XS",
+            Self::IQ3_XXS => "IQ3_XXS",
+            Self::IQ3_S => "IQ3_S",
+            Self::IQ2_S => "IQ2_S",
+            Self::IQ4_XS => "IQ4_XS",
             Self::BF16 => "BF16",
         }
     }
@@ -53,7 +70,16 @@ impl QuantType {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q8_0 => 32,
-            Self::Q2_K | Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::IQ2_XXS => 256,
+            Self::Q2_K
+            | Self::Q4_K
+            | Self::Q5_K
+            | Self::Q6_K
+            | Self::IQ2_XXS
+            | Self::IQ2_XS
+            | Self::IQ3_XXS
+            | Self::IQ3_S
+            | Self::IQ2_S
+            | Self::IQ4_XS => 256,
         }
     }
 
@@ -69,6 +95,11 @@ impl QuantType {
             Self::Q5_K => 176,
             Self::Q6_K => 210,
             Self::IQ2_XXS => 66,
+            Self::IQ2_XS => 74,
+            Self::IQ3_XXS => 98,
+            Self::IQ3_S => 110,
+            Self::IQ2_S => 82,
+            Self::IQ4_XS => 136,
         }
     }
 
@@ -469,6 +500,133 @@ pub fn dequantize_row(ty: QuantType, src: &[u8], out: &mut [f32]) {
                 }
             }
         }
+        QuantType::IQ2_XS => {
+            for (b, dst) in out.chunks_exact_mut(256).enumerate() {
+                let blk = &src[b * 74..(b + 1) * 74];
+                let d = f16_to_f32(read_u16_le(blk, 0));
+                let scales = &blk[66..74];
+                for ib in 0..8 {
+                    let sc = scales[ib];
+                    let db = [
+                        d * (0.5 + ((sc & 0x0F) as f32)) * 0.25,
+                        d * (0.5 + ((sc >> 4) as f32)) * 0.25,
+                    ];
+                    for l in 0..4 {
+                        let q = read_u16_le(blk, 2 + (ib * 4 + l) * 2);
+                        let grid = IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+                        let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
+                        let dl = db[l / 2];
+                        let base = ib * 32 + l * 8;
+                        for j in 0..8 {
+                            let s = if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                            dst[base + j] = dl * (grid[j] as f32) * s;
+                        }
+                    }
+                }
+            }
+        }
+        QuantType::IQ2_S => {
+            for (b, dst) in out.chunks_exact_mut(256).enumerate() {
+                let blk = &src[b * 82..(b + 1) * 82];
+                let d = f16_to_f32(read_u16_le(blk, 0));
+                let qs = &blk[2..34];
+                let signs_all = &blk[34..66];
+                let qh = &blk[66..74];
+                let scales = &blk[74..82];
+                for ib in 0..8 {
+                    let sc = scales[ib];
+                    let db = [
+                        d * (0.5 + ((sc & 0x0F) as f32)) * 0.25,
+                        d * (0.5 + ((sc >> 4) as f32)) * 0.25,
+                    ];
+                    let h = qh[ib] as usize;
+                    for l in 0..4 {
+                        let idx = (qs[ib * 4 + l] as usize) | ((h << (8 - 2 * l)) & 0x300);
+                        let grid = IQ2S_GRID[idx].to_le_bytes();
+                        let signs = signs_all[ib * 4 + l];
+                        let dl = db[l / 2];
+                        let base = ib * 32 + l * 8;
+                        for j in 0..8 {
+                            let s = if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                            dst[base + j] = dl * (grid[j] as f32) * s;
+                        }
+                    }
+                }
+            }
+        }
+        QuantType::IQ3_XXS => {
+            for (b, dst) in out.chunks_exact_mut(256).enumerate() {
+                let blk = &src[b * 98..(b + 1) * 98];
+                let d = f16_to_f32(read_u16_le(blk, 0));
+                let qs = &blk[2..66];
+                for ib in 0..8 {
+                    let aux32 = read_u32_le(blk, 66 + ib * 4);
+                    let db = d * (0.5 + ((aux32 >> 28) as f32)) * 0.5;
+                    for l in 0..4 {
+                        let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                        let g1 = IQ3XXS_GRID[qs[ib * 8 + 2 * l] as usize].to_le_bytes();
+                        let g2 = IQ3XXS_GRID[qs[ib * 8 + 2 * l + 1] as usize].to_le_bytes();
+                        let base = ib * 32 + l * 8;
+                        for j in 0..4 {
+                            let s1 = if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                            let s2 = if (signs & (1 << (j + 4))) != 0 { -1.0 } else { 1.0 };
+                            dst[base + j] = db * (g1[j] as f32) * s1;
+                            dst[base + j + 4] = db * (g2[j] as f32) * s2;
+                        }
+                    }
+                }
+            }
+        }
+        QuantType::IQ3_S => {
+            for (b, dst) in out.chunks_exact_mut(256).enumerate() {
+                let blk = &src[b * 110..(b + 1) * 110];
+                let d = f16_to_f32(read_u16_le(blk, 0));
+                let qs = &blk[2..66];
+                let qh = &blk[66..74];
+                let signs_all = &blk[74..106];
+                let scales = &blk[106..110];
+                for ib in 0..8 {
+                    let sb = scales[ib / 2];
+                    let sc_nib = if ib % 2 == 0 { sb & 0x0F } else { sb >> 4 };
+                    let db = d * ((1 + 2 * (sc_nib as i32)) as f32);
+                    let h = qh[ib] as usize;
+                    for l in 0..4 {
+                        let i1 = (qs[ib * 8 + 2 * l] as usize) | ((h << (8 - 2 * l)) & 256);
+                        let i2 = (qs[ib * 8 + 2 * l + 1] as usize) | ((h << (7 - 2 * l)) & 256);
+                        let g1 = IQ3S_GRID[i1].to_le_bytes();
+                        let g2 = IQ3S_GRID[i2].to_le_bytes();
+                        let signs = signs_all[ib * 4 + l];
+                        let base = ib * 32 + l * 8;
+                        for j in 0..4 {
+                            let s1 = if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                            let s2 = if (signs & (1 << (j + 4))) != 0 { -1.0 } else { 1.0 };
+                            dst[base + j] = db * (g1[j] as f32) * s1;
+                            dst[base + j + 4] = db * (g2[j] as f32) * s2;
+                        }
+                    }
+                }
+            }
+        }
+        QuantType::IQ4_XS => {
+            for (b, dst) in out.chunks_exact_mut(256).enumerate() {
+                let blk = &src[b * 136..(b + 1) * 136];
+                let d = f16_to_f32(read_u16_le(blk, 0));
+                let scales_h = read_u16_le(blk, 2);
+                let scales_l = &blk[4..8];
+                let qs = &blk[8..136];
+                for ib in 0..8 {
+                    let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
+                        | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+                    let dl = d * ((ls - 32) as f32);
+                    let base = ib * 32;
+                    let qsub = &qs[ib * 16..(ib + 1) * 16];
+                    for j in 0..16 {
+                        dst[base + j] = dl * (KVALUES_IQ4NL[(qsub[j] & 0x0F) as usize] as f32);
+                        dst[base + j + 16] = dl * (KVALUES_IQ4NL[(qsub[j] >> 4) as usize] as f32);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -511,6 +669,31 @@ mod tests {
         assert_eq!(QuantType::Q5_K.row_bytes(256), 176);
         assert_eq!(QuantType::Q6_K.row_bytes(256), 210);
         assert_eq!(QuantType::IQ2_XXS.row_bytes(256), 66);
+        assert_eq!(QuantType::IQ2_XS.row_bytes(256), 74);
+        assert_eq!(QuantType::IQ2_S.row_bytes(256), 82);
+        assert_eq!(QuantType::IQ3_XXS.row_bytes(256), 98);
+        assert_eq!(QuantType::IQ3_S.row_bytes(256), 110);
+        assert_eq!(QuantType::IQ4_XS.row_bytes(256), 136);
+    }
+
+    #[test]
+    fn dequant_new_iq_formats_finite() {
+        for qt in [
+            QuantType::IQ2_XS,
+            QuantType::IQ2_S,
+            QuantType::IQ3_XXS,
+            QuantType::IQ3_S,
+            QuantType::IQ4_XS,
+        ] {
+            let mut blk = vec![0x13u8; qt.block_bytes()];
+            let d = f32_to_f16(0.125).to_le_bytes();
+            blk[0] = d[0];
+            blk[1] = d[1];
+            let mut out = vec![0.0f32; 256];
+            dequantize_row(qt, &blk, &mut out);
+            assert!(out.iter().all(|v| v.is_finite()), "{} produced non-finite", qt.name());
+            assert!(out.iter().any(|&v| v != 0.0), "{} produced all zeros", qt.name());
+        }
     }
 
     #[test]

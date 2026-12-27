@@ -129,6 +129,7 @@ impl Tokenizer {
             "<end_of_turn>",
             "<|user|>",
             "<|return|>",
+            "<|eot|>",
         ] {
             if let Some(&id) = token_to_id.get(s) {
                 if !stop_ids.contains(&id) {
@@ -188,6 +189,24 @@ impl Tokenizer {
 
     pub fn format_chat(&self, msgs: &[ChatMessage]) -> String {
         let tmpl = self.chat_template.as_deref().unwrap_or("");
+        if self.arch == "muse-glimmer" {
+            let mut s = String::new();
+            for m in msgs {
+                if m.role == "assistant" {
+                    s.push_str("<|start|>assistant to=user<|message|>");
+                    s.push_str(&m.content);
+                    s.push_str("<|eot|>");
+                } else {
+                    s.push_str("<|start|>");
+                    s.push_str(&m.role);
+                    s.push_str("<|message|>");
+                    s.push_str(&m.content);
+                    s.push_str("<|eot|>");
+                }
+            }
+            s.push_str("<|start|>assistant");
+            return s;
+        }
         if tmpl.contains("<|im_start|>") || self.arch.starts_with("qwen") || self.arch == "nanbeige" {
             let mut s = String::new();
             for m in msgs {

@@ -1,6 +1,7 @@
 pub mod dense;
 pub mod engine;
 pub mod moe_generic;
+pub mod muse_glimmer;
 pub mod nemochonk;
 pub mod qwen4exp;
 pub mod sampler;

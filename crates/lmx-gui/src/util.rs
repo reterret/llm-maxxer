@@ -227,6 +227,13 @@ const TAG_PAIRS: &[(&str, &str)] = &[
     ("<think>", "</think>"),
     ("[THINK]", "[/THINK]"),
     ("<|thought|>", "</|thought|>"),
+    ("<|start|>assistant to=self<|message|>", "<|eom|>"),
+    (" to=self<|message|>", "<|eom|>"),
+];
+
+const STRIP_TOKENS: &[&str] = &[
+    "<|start|>assistant to=user<|message|>",
+    " to=user<|message|>",
 ];
 
 impl UniversalThinkSplitter {
@@ -263,7 +270,20 @@ impl UniversalThinkSplitter {
                     self.buf.drain(..pos + open.len());
                     self.active_close = Some(close);
                 } else {
-                    let opens: Vec<&str> = TAG_PAIRS.iter().map(|&(o, _)| o).collect();
+                    let mut opens: Vec<&str> = TAG_PAIRS.iter().map(|&(o, _)| o).collect();
+                    opens.extend_from_slice(STRIP_TOKENS);
+                    let mut stripped = false;
+                    for tok in STRIP_TOKENS {
+                        if let Some(pos) = self.buf.find(tok) {
+                            answer.push_str(&self.buf[..pos]);
+                            self.buf.drain(..pos + tok.len());
+                            stripped = true;
+                            break;
+                        }
+                    }
+                    if stripped {
+                        continue;
+                    }
                     let safe = keep_partial_any(&self.buf, &opens);
                     if safe > 0 {
                         answer.push_str(&self.buf[..safe]);
@@ -335,6 +355,23 @@ mod tests {
         r.push_str(&dr);
         a.push_str(&da);
         assert_eq!(r, "check facts");
+        assert_eq!(a, "The capital is Paris.");
+    }
+
+    #[test]
+    fn splits_muse_glimmer_self_and_user_channels() {
+        let mut sp = UniversalThinkSplitter::default();
+        let mut r = String::new();
+        let mut a = String::new();
+        for ch in [" to=self<|mess", "age|>Paris.<|eo", "m|><|start|>assistant to=user<|message|>The capital is Paris."] {
+            let (dr, da) = sp.push(ch);
+            r.push_str(&dr);
+            a.push_str(&da);
+        }
+        let (dr, da) = sp.finish();
+        r.push_str(&dr);
+        a.push_str(&da);
+        assert_eq!(r, "Paris.");
         assert_eq!(a, "The capital is Paris.");
     }
 

@@ -74,6 +74,11 @@ pub fn run_gpu_benchmarks(ctx: &CudaContext, kernels: &GpuKernels) -> Result<Ben
         QuantType::Q2_K,
         QuantType::Q8_0,
         QuantType::IQ2_XXS,
+        QuantType::IQ2_XS,
+        QuantType::IQ2_S,
+        QuantType::IQ3_XXS,
+        QuantType::IQ3_S,
+        QuantType::IQ4_XS,
     ] {
         let rb = qt.row_bytes(cols);
         let w = ctx.alloc(rb * rows)?;

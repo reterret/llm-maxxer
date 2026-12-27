@@ -2,6 +2,7 @@
 
 use crate::dense::DenseRunner;
 use crate::moe_generic::GenericMoeRunner;
+use crate::muse_glimmer::MuseGlimmerRunner;
 use crate::nemochonk::NemoRunner;
 use crate::qwen4exp::Qwen4Runner;
 use crate::sampler::{Sampler, SamplerConfig};
@@ -58,6 +59,7 @@ pub struct GenStats {
 
 enum Runner<'a> {
     Dense(DenseRunner<'a>),
+    MuseGlimmer(MuseGlimmerRunner<'a>),
     Nemo(NemoRunner<'a>),
     Qwen4(Qwen4Runner<'a>),
     GenericMoe(GenericMoeRunner<'a>),
@@ -95,6 +97,13 @@ impl<'a> Engine<'a> {
         let arch = gguf.arch().to_string();
 
         let runner = match arch.as_str() {
+            "muse-glimmer" => Runner::MuseGlimmer(MuseGlimmerRunner::load(
+                ctx,
+                kernels,
+                &gguf,
+                readers.clone(),
+                opts.max_ctx,
+            )?),
             "nemochonk" => Runner::Nemo(NemoRunner::load(
                 ctx,
                 kernels,
@@ -167,6 +176,10 @@ impl<'a> Engine<'a> {
                 d.cfg.n_loops,
                 d.cfg.n_logical()
             ),
+            Runner::MuseGlimmer(m) => format!(
+                "Muse Glimmer ({}L, full VRAM, NVMe embd, SWA={}, Direct-NVMe={})",
+                m.cfg.n_layer, m.cfg.swa_window, self.unbuffered
+            ),
             Runner::Nemo(n) => format!(
                 "Mistral 5 Nano Hybrid (40L, {}/{} experts in VRAM, Direct-NVMe={})",
                 n.vram_preload_experts, n.total_moe_experts, self.unbuffered
@@ -197,6 +210,7 @@ impl<'a> Engine<'a> {
     pub fn reset(&mut self) -> Result<(), String> {
         match &mut self.runner {
             Runner::Dense(d) => d.reset_kv(),
+            Runner::MuseGlimmer(m) => m.reset_kv(),
             Runner::Nemo(n) => n.reset_state(),
             Runner::Qwen4(q) => q.reset_state(),
             Runner::GenericMoe(_) => Ok(()),
@@ -227,6 +241,7 @@ impl<'a> Engine<'a> {
             let need_logits = i + 1 == prompt_tokens.len();
             match &mut self.runner {
                 Runner::Dense(d) => d.step(tok, i, need_logits)?,
+                Runner::MuseGlimmer(m) => m.step(tok, i, need_logits)?,
                 Runner::Nemo(n) => n.step(tok, i, need_logits)?,
                 Runner::Qwen4(q) => q.step(tok, i, need_logits)?,
                 Runner::GenericMoe(m) => m.step(tok, i, need_logits)?,
@@ -260,6 +275,7 @@ impl<'a> Engine<'a> {
             }
             match &mut self.runner {
                 Runner::Dense(d) => d.step(next_tok, pos, true)?,
+                Runner::MuseGlimmer(m) => m.step(next_tok, pos, true)?,
                 Runner::Nemo(n) => n.step(next_tok, pos, true)?,
                 Runner::Qwen4(q) => q.step(next_tok, pos, true)?,
                 Runner::GenericMoe(m) => m.step(next_tok, pos, true)?,
@@ -270,7 +286,7 @@ impl<'a> Engine<'a> {
 
         let (free_v, tot_v) = self.ctx.mem_info();
         let (v_hits, v_misses, r_hits) = match &self.runner {
-            Runner::Dense(_) => (0, 0, 0),
+            Runner::Dense(_) | Runner::MuseGlimmer(_) => (0, 0, 0),
             Runner::Nemo(n) => {
                 let vs = n.vram_pool_stats();
                 let rs = n.ram_pool_stats();
@@ -326,6 +342,7 @@ impl<'a> Engine<'a> {
         if greedy {
             return match &self.runner {
                 Runner::Dense(d) => d.argmax_gpu(),
+                Runner::MuseGlimmer(m) => m.argmax_gpu(),
                 Runner::Nemo(n) => n.argmax_gpu(),
                 Runner::Qwen4(q) => q.argmax_gpu(),
                 Runner::GenericMoe(m) => m.argmax_gpu(),
@@ -333,6 +350,7 @@ impl<'a> Engine<'a> {
         }
         let mut logits = match &self.runner {
             Runner::Dense(d) => d.download_logits()?,
+            Runner::MuseGlimmer(m) => m.download_logits()?,
             Runner::Nemo(n) => n.download_logits()?,
             Runner::Qwen4(q) => q.download_logits()?,
             Runner::GenericMoe(m) => m.download_logits()?,

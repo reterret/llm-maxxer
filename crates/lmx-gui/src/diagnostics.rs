@@ -167,6 +167,13 @@ pub fn run_kernel_oracles(
     k.zero_f32(do_.ptr, 512)?;
     check("vec_zero_f32", &ctx.download_vec_f32(&do_, 512)?, &vec![0.0f32; 512], 0.0);
 
+    let sc_in: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.17).sin() * 180.0).collect();
+    let d_sc = ctx.upload_vec_f32(&sc_in)?;
+    let (lscale, lcap) = (0.19611613f32, 20.0f32);
+    k.scale_softcap_f32(d_sc.ptr, lscale, lcap, 512)?;
+    let want_sc: Vec<f32> = sc_in.iter().map(|&x| lcap * ((x * lscale) / lcap).tanh()).collect();
+    check("vec_scale_softcap_f32", &ctx.download_vec_f32(&d_sc, 512)?, &want_sc, 5e-4);
+
     // gdp_gates_f32
     let gh_t = 24usize;
     let gr_t = 3usize;
@@ -267,6 +274,11 @@ pub fn run_kernel_oracles(
         QuantType::Q5_K,
         QuantType::Q6_K,
         QuantType::IQ2_XXS,
+        QuantType::IQ2_XS,
+        QuantType::IQ2_S,
+        QuantType::IQ3_XXS,
+        QuantType::IQ3_S,
+        QuantType::IQ4_XS,
     ] {
         let rb = qt.row_bytes(cols);
         let mut raw = vec![0u8; rb * rows];
@@ -287,6 +299,11 @@ pub fn run_kernel_oracles(
                 QuantType::Q5_K => (b_off % 176) == 1 || (b_off % 176) == 3,
                 QuantType::Q6_K => (b_off % 210) == 209,
                 QuantType::IQ2_XXS => (b_off % 66) == 1,
+                QuantType::IQ2_XS => (b_off % 74) == 1,
+                QuantType::IQ2_S => (b_off % 82) == 1,
+                QuantType::IQ3_XXS => (b_off % 98) == 1,
+                QuantType::IQ3_S => (b_off % 110) == 1,
+                QuantType::IQ4_XS => (b_off % 136) == 1,
             };
             *byte = if is_scale_hi {
                 match qt {
