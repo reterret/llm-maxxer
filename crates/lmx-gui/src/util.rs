@@ -1,9 +1,11 @@
 //! Shared pure-CPU utilities: universal `<think>`/`[THINK]` stream splitter,
-//! GGUF model auto-discovery, and zero-VRAM model inspection report.
+//! smart GGUF model auto-discovery (skips test/imatrix/empty files), and zero-VRAM inspector.
 
 use lmx_io::GgufFile;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+const MIN_DISCOVER_BYTES: u64 = 256 * 1024 * 1024; // skip tiny unit-test / dummy .gguf files
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredModel {
@@ -74,7 +76,40 @@ pub fn is_secondary_shard(name: &str) -> bool {
     false
 }
 
-/// Auto-discover local GGUF checkpoints in common safe directories without reading weights.
+/// Human-friendly display title from a raw GGUF filename.
+pub fn pretty_model_name(fname: &str) -> String {
+    let stem = fname
+        .strip_suffix(".gguf")
+        .or_else(|| fname.strip_suffix(".GGUF"))
+        .unwrap_or(fname);
+    let cleaned = stem
+        .strip_prefix("hf.co-")
+        .unwrap_or(stem)
+        .replace("barozp-", "")
+        .replace("-GGUF-Q4_K_M", "")
+        .replace("-GGUF-", " ")
+        .replace("-Unbound-", " ")
+        .replace("-fullVRAM", "")
+        .replace("-hybrid", "")
+        .replace("pruned148", "· pruned148")
+        .replace("pruned256", "· pruned256")
+        .replace("Nanbeige4.3", "Nanbeige 4.3")
+        .replace("Uncensored-RCO-10650M-IQ3_S_RCO", "Uncensored")
+        .replace('-', " ");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_noise_file(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.contains("imatrix")
+        || l.contains("dflash")
+        || l == "bad.gguf"
+        || l == "pool.gguf"
+        || l.starts_with("a-")
+        || l.starts_with("d1-")
+}
+
+/// Auto-discover real local GGUF model checkpoints without scanning test/imatrix junk.
 pub fn discover_local_models() -> Vec<DiscoveredModel> {
     let mut found = Vec::new();
     let mut seen = HashSet::<PathBuf>::new();
@@ -83,7 +118,7 @@ pub fn discover_local_models() -> Vec<DiscoveredModel> {
     if let Ok(custom) = std::env::var("LLM_MAXXER_MODELS") {
         for p in custom.split(if cfg!(windows) { ';' } else { ':' }) {
             if !p.trim().is_empty() {
-                roots.push((PathBuf::from(p.trim()), 2, "env"));
+                roots.push((PathBuf::from(p.trim()), 2, "custom"));
             }
         }
     }
@@ -94,7 +129,7 @@ pub fn discover_local_models() -> Vec<DiscoveredModel> {
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
     if let Some(h) = home {
-        roots.push((h.join(".ollama").join("models").join(".studio_links"), 2, "ollama"));
+        roots.push((h.join(".ollama").join("models").join(".studio_links"), 2, "Ollama"));
         roots.push((h.join("Downloads"), 2, "Downloads"));
         roots.push((h.join("Models"), 2, "Models"));
     }
@@ -105,7 +140,22 @@ pub fn discover_local_models() -> Vec<DiscoveredModel> {
         }
     }
 
-    found.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
+    // Prioritize curated ready-to-run models nicely: Mistral 5 Nano / Nanbeige / others by size desc.
+    found.sort_by(|a, b| {
+        let rank = |m: &DiscoveredModel| -> u8 {
+            let l = m.display_name.to_ascii_lowercase();
+            if l.contains("mistral 5 nano") && l.contains("148") {
+                0
+            } else if l.contains("nanbeige") {
+                1
+            } else if l.contains("mistral 5 nano") {
+                2
+            } else {
+                3
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
     found
 }
 
@@ -124,29 +174,45 @@ fn scan_dir(
         if meta.is_dir() {
             if depth < max_depth {
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if name == "target" || name == ".git" || name == "node_modules" {
+                if matches!(
+                    name.as_str(),
+                    "target" | ".git" | "node_modules" | "ta-work" | "src" | "tmp" | "temp" | "cache"
+                ) {
                     continue;
                 }
                 scan_dir(&path, depth + 1, max_depth, source, seen, out);
             }
             continue;
         }
+        if meta.len() < MIN_DISCOVER_BYTES {
+            continue;
+        }
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else { continue };
-        if !fname.to_ascii_lowercase().ends_with(".gguf") || is_secondary_shard(fname) {
+        if !fname.to_ascii_lowercase().ends_with(".gguf") || is_secondary_shard(fname) || is_noise_file(fname) {
+            continue;
+        }
+        // Quick GGUF magic check ("GGUF" = 0x46554747 LE)
+        if !has_gguf_magic(&path) {
             continue;
         }
         let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if !seen.insert(canon) {
             continue;
         }
-        let display = fname.strip_suffix(".gguf").or_else(|| fname.strip_suffix(".GGUF")).unwrap_or(fname).to_string();
         out.push(DiscoveredModel {
-            display_name: display,
+            display_name: pretty_model_name(fname),
             path,
             size_bytes: meta.len(),
             source,
         });
     }
+}
+
+fn has_gguf_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
 }
 
 /// Splits streaming reasoning blocks for BOTH `<think>...</think>` (Qwen/Nanbeige/DeepSeek)
