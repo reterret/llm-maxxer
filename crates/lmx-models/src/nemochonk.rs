@@ -2,14 +2,14 @@
 //! Features:
 //! - 3-stream Hyper-Connections (`hc_attn_*`, `hc_ffn_*`, `hc_moe_read`, `hc_head_read`)
 //! - 33/40 layers Gated Delta Product (`r=3` Householder updates, causal conv1d k=4, SiLU gated norm)
-//! - 7/40 layers MQA (no RoPE, `head_dim=256`, FP16 KV cache)
+//! - 7/40 layers MQA (no RoPE, `head_dim=256`, quantized KV cache f16/q8_0/q4_0)
 //! - Latent-space MoE (`d=768`, 148 or 256 experts, top-10, RELU_SQR, sigmoid+score-bias, shared expert)
 //! - 3-tier VRAM (`VramExpertPool`) + Bounded Host RAM (`BoundedRamPool`) + Unbuffered Direct-NVMe SSD streaming!
 
 use crate::dense::{load_tensor_as_f32_vec, load_tensor_f32_to_gpu, load_tensor_to_gpu, GpuWeight};
 use lmx_core::math::route_topk;
 use lmx_core::quant::dequantize_row;
-use lmx_core::QuantType;
+use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{CudaContext, GpuBuf, GpuKernels, VramExpertPool, VramPoolStats};
 use lmx_io::{BoundedRamPool, CacheKey, CacheStats, DirectFileReader, GgufFile, TensorInfo};
 use std::sync::Arc;
@@ -238,6 +238,7 @@ pub struct NemoRunner<'a> {
     emb_raw: Vec<u8>,
     emb_f32: Vec<f32>,
     zero_f32_heads: GpuBuf<'a>,
+    kv_quant: KvQuant,
     pub total_moe_experts: usize,
     pub vram_preload_experts: usize,
     pub slot_bytes: usize,
@@ -270,10 +271,12 @@ impl<'a> NemoRunner<'a> {
         gguf: &GgufFile,
         readers: Vec<Arc<DirectFileReader>>,
         max_ctx: usize,
+        kv_quant: KvQuant,
         vram_budget_bytes: u64,
         ram_cap_bytes: u64,
     ) -> Result<Self, String> {
         let cfg = NemoConfig::from_gguf(gguf, max_ctx)?;
+        let kv_quant = kv_quant.effective_for(cfg.head_dim);
         let emb_info = gguf.require_tensor("token_embd.weight")?.clone();
         let emb_qt = emb_info.require_quant()?;
         let emb_rb = emb_qt.row_bytes(cfg.n_embd);
@@ -323,7 +326,7 @@ impl<'a> NemoRunner<'a> {
                     channels: gdp_channels,
                 }
             } else {
-                let kv_bytes = cfg.max_ctx * kv_h * cfg.head_dim * 2;
+                let kv_bytes = kv_quant.cache_bytes(cfg.max_ctx, kv_h, cfg.head_dim);
                 Mixer::Mqa {
                     wq: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_q.weight"))?)?,
                     wk: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_k.weight"))?)?,
@@ -558,6 +561,7 @@ impl<'a> NemoRunner<'a> {
             emb_raw: vec![0u8; emb_rb],
             emb_f32: vec![0.0f32; cfg.n_embd],
             zero_f32_heads,
+            kv_quant,
             cfg,
             ctx,
             kernels,
@@ -668,27 +672,30 @@ impl<'a> NemoRunner<'a> {
                 } => {
                     let hd_bytes = (h * d) * 4;
                     let hdr_bytes = (h * d * HOUSEHOLDER_R) * 4;
-                    self.kernels.gemv(wq.qt, wq.buf.ptr, self.normed.ptr, self.qkv_raw.ptr, h * d, n_embd)?;
-                    self.kernels.gemv(
-                        wk.qt,
-                        wk.buf.ptr,
-                        self.normed.ptr,
-                        self.qkv_raw.ptr + hd_bytes as u64,
-                        h * d * HOUSEHOLDER_R,
-                        n_embd,
-                    )?;
-                    self.kernels.gemv(
-                        wv.qt,
-                        wv.buf.ptr,
-                        self.normed.ptr,
-                        self.qkv_raw.ptr + (hd_bytes + hdr_bytes) as u64,
-                        h * v * HOUSEHOLDER_R,
-                        n_embd,
-                    )?;
-                    self.kernels.gemv(wg.qt, wg.buf.ptr, self.normed.ptr, self.gate_z.ptr, h * v, n_embd)?;
+                    // Reuse a single Q8_32 activation quant across all dp4a-eligible GDP projections!
+                    let any_gdp_dp4a = GpuKernels::is_dp4a_supported(wq.qt, n_embd)
+                        || GpuKernels::is_dp4a_supported(wk.qt, n_embd)
+                        || GpuKernels::is_dp4a_supported(wv.qt, n_embd)
+                        || GpuKernels::is_dp4a_supported(wg.qt, n_embd)
+                        || GpuKernels::is_dp4a_supported(ssm_alpha.qt, n_embd)
+                        || GpuKernels::is_dp4a_supported(ssm_beta.qt, n_embd);
+                    if any_gdp_dp4a {
+                        self.kernels.quantize_q8_32(self.normed.ptr, n_embd)?;
+                    }
+                    let proj_gdp = |w: &GpuWeight, dst: u64, rows: usize| -> Result<(), String> {
+                        if GpuKernels::is_dp4a_supported(w.qt, n_embd) {
+                            self.kernels.gemv_prequant(w.qt, w.buf.ptr, self.normed.ptr, dst, rows, n_embd)
+                        } else {
+                            self.kernels.gemv(w.qt, w.buf.ptr, self.normed.ptr, dst, rows, n_embd)
+                        }
+                    };
+                    proj_gdp(wq, self.qkv_raw.ptr, h * d)?;
+                    proj_gdp(wk, self.qkv_raw.ptr + hd_bytes as u64, h * d * HOUSEHOLDER_R)?;
+                    proj_gdp(wv, self.qkv_raw.ptr + (hd_bytes + hdr_bytes) as u64, h * v * HOUSEHOLDER_R)?;
+                    proj_gdp(wg, self.gate_z.ptr, h * v)?;
                     // Fully GPU-resident alpha/beta gates (eliminates 5 sync stalls per GDP layer!)
-                    self.kernels.gemv(ssm_alpha.qt, ssm_alpha.buf.ptr, self.normed.ptr, self.gdn_alpha_raw.ptr, h, n_embd)?;
-                    self.kernels.gemv(ssm_beta.qt, ssm_beta.buf.ptr, self.normed.ptr, self.gdn_beta_raw.ptr, h * HOUSEHOLDER_R, n_embd)?;
+                    proj_gdp(ssm_alpha, self.gdn_alpha_raw.ptr, h)?;
+                    proj_gdp(ssm_beta, self.gdn_beta_raw.ptr, h * HOUSEHOLDER_R)?;
                     self.kernels.gdp_gates_f32(
                         self.gdn_g.ptr,
                         self.gdn_beta.ptr,
@@ -768,11 +775,22 @@ impl<'a> NemoRunner<'a> {
                 } => {
                     let q_dim = self.cfg.n_head * self.cfg.head_dim;
                     let kv_dim = n_kv * self.cfg.head_dim;
-                    self.kernels.gemv(wq.qt, wq.buf.ptr, self.normed.ptr, self.mqa_q.ptr, q_dim, n_embd)?;
-                    self.kernels.gemv(wk.qt, wk.buf.ptr, self.normed.ptr, self.mqa_k.ptr, kv_dim, n_embd)?;
-                    self.kernels.gemv(wv.qt, wv.buf.ptr, self.normed.ptr, self.mqa_v.ptr, kv_dim, n_embd)?;
+                    let any_mqa_dp4a = GpuKernels::is_dp4a_supported(wq.qt, n_embd)
+                        || GpuKernels::is_dp4a_supported(wk.qt, n_embd)
+                        || GpuKernels::is_dp4a_supported(wv.qt, n_embd);
+                    if any_mqa_dp4a {
+                        self.kernels.quantize_q8_32(self.normed.ptr, n_embd)?;
+                    }
+                    for (w, dst, rows) in [(wq, self.mqa_q.ptr, q_dim), (wk, self.mqa_k.ptr, kv_dim), (wv, self.mqa_v.ptr, kv_dim)] {
+                        if GpuKernels::is_dp4a_supported(w.qt, n_embd) {
+                            self.kernels.gemv_prequant(w.qt, w.buf.ptr, self.normed.ptr, dst, rows, n_embd)?;
+                        } else {
+                            self.kernels.gemv(w.qt, w.buf.ptr, self.normed.ptr, dst, rows, n_embd)?;
+                        }
+                    }
                     // NemoChonk MQA uses no RoPE!
-                    self.kernels.kv_store_f16(
+                    self.kernels.kv_store_q(
+                        self.kv_quant,
                         k_cache.ptr,
                         v_cache.ptr,
                         self.mqa_k.ptr,
@@ -782,7 +800,8 @@ impl<'a> NemoRunner<'a> {
                         self.cfg.max_ctx,
                         pos,
                     )?;
-                    self.kernels.attn_decode_f16(
+                    self.kernels.attn_decode_q(
+                        self.kv_quant,
                         self.mqa_out.ptr,
                         self.mqa_q.ptr,
                         k_cache.ptr,
@@ -945,8 +964,13 @@ impl<'a> NemoRunner<'a> {
 
         if compute_logits {
             self.kernels.hc_read_f32(self.cur.ptr, self.streams.ptr, self.hc_head_read.ptr, n_stream, n_embd)?;
-            self.kernels.rmsnorm_f32(self.normed.ptr, self.cur.ptr, self.output_norm.ptr, 1, n_embd, self.cfg.rms_eps)?;
-            self.kernels.gemv(self.output.qt, self.output.buf.ptr, self.normed.ptr, self.logits.ptr, self.cfg.vocab, n_embd)?;
+            if GpuKernels::is_dp4a_supported(self.output.qt, n_embd) {
+                self.kernels.rmsnorm_quant_q8_32_f32(self.cur.ptr, self.output_norm.ptr, n_embd, self.cfg.rms_eps)?;
+                self.kernels.gemv_prequant(self.output.qt, self.output.buf.ptr, self.normed.ptr, self.logits.ptr, self.cfg.vocab, n_embd)?;
+            } else {
+                self.kernels.rmsnorm_f32(self.normed.ptr, self.cur.ptr, self.output_norm.ptr, 1, n_embd, self.cfg.rms_eps)?;
+                self.kernels.gemv(self.output.qt, self.output.buf.ptr, self.normed.ptr, self.logits.ptr, self.cfg.vocab, n_embd)?;
+            }
         }
         Ok(())
     }

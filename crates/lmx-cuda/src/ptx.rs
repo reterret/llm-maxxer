@@ -2,7 +2,7 @@
 //! Targets Blackwell `sm_120` natively (with fallback target `sm_80` for Ampere/Ada GPUs).
 
 use crate::driver::{CuDevicePtr, CudaContext, GpuBuf, KernelFn, PtxModule};
-use lmx_core::{QuantType, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
+use lmx_core::{KvQuant, QuantType, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use std::ffi::c_void;
 
 pub fn build_ptx_source(sm_major: i32, sm_minor: i32) -> String {
@@ -20,6 +20,7 @@ pub fn build_ptx_source(sm_major: i32, sm_minor: i32) -> String {
     s.push_str(PTX_ELEMENTWISE);
     s.push_str(PTX_NORMS_AND_ROPE);
     s.push_str(PTX_ATTENTION_AND_GDN);
+    s.push_str(&build_ptx_kv_quant());
     s.push_str(PTX_GEMV_FLOAT);
     s.push_str(PTX_GEMV_QUANTS);
     s.push_str(PTX_GEMV_IQ_EXT);
@@ -5341,8 +5342,16 @@ pub struct GpuKernels<'a> {
     k_rope_dpos_f32: KernelFn,
     k_kv_store_f16: KernelFn,
     k_kv_store_dpos_f16: KernelFn,
+    k_kv_store_q8_0: KernelFn,
+    k_kv_store_dpos_q8_0: KernelFn,
+    k_kv_store_q4_0: KernelFn,
+    k_kv_store_dpos_q4_0: KernelFn,
     k_attn_decode_f16: KernelFn,
     k_attn_decode_dpos_f16: KernelFn,
+    k_attn_decode_q8_0: KernelFn,
+    k_attn_decode_dpos_q8_0: KernelFn,
+    k_attn_decode_q4_0: KernelFn,
+    k_attn_decode_dpos_q4_0: KernelFn,
     k_conv1d_silu_step_f32: KernelFn,
     k_gdn_step_f32: KernelFn,
     k_gdn_gated_rms_silu_f32: KernelFn,
@@ -5427,8 +5436,16 @@ impl<'a> GpuKernels<'a> {
             k_rope_dpos_f32: module.func("rope_dpos_f32")?,
             k_kv_store_f16: module.func("kv_store_f16")?,
             k_kv_store_dpos_f16: module.func("kv_store_dpos_f16")?,
+            k_kv_store_q8_0: module.func("kv_store_q8_0")?,
+            k_kv_store_dpos_q8_0: module.func("kv_store_dpos_q8_0")?,
+            k_kv_store_q4_0: module.func("kv_store_q4_0")?,
+            k_kv_store_dpos_q4_0: module.func("kv_store_dpos_q4_0")?,
             k_attn_decode_f16: module.func("attn_decode_f16")?,
             k_attn_decode_dpos_f16: module.func("attn_decode_dpos_f16")?,
+            k_attn_decode_q8_0: module.func("attn_decode_q8_0")?,
+            k_attn_decode_dpos_q8_0: module.func("attn_decode_dpos_q8_0")?,
+            k_attn_decode_q4_0: module.func("attn_decode_q4_0")?,
+            k_attn_decode_dpos_q4_0: module.func("attn_decode_dpos_q4_0")?,
             k_conv1d_silu_step_f32: module.func("conv1d_silu_step_f32")?,
             k_gdn_step_f32: module.func("gdn_step_f32")?,
             k_gdn_gated_rms_silu_f32: module.func("gdn_gated_rms_silu_f32")?,
@@ -5988,6 +6005,183 @@ impl<'a> GpuKernels<'a> {
         self.ctx.launch(self.k_attn_decode_f16, (nh, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
     }
 
+    pub fn kv_store_q(
+        &self,
+        kvq: KvQuant,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        n_kv: usize,
+        hdim: usize,
+        max_ctx: usize,
+        pos: usize,
+    ) -> Result<(), String> {
+        let eff = kvq.effective_for(hdim);
+        if eff == KvQuant::F16 {
+            return self.kv_store_f16(k_cache, v_cache, k, v, n_kv, hdim, max_ctx, pos);
+        }
+        let func = match eff {
+            KvQuant::Q8_0 => self.k_kv_store_q8_0,
+            KvQuant::Q4_0 => self.k_kv_store_q4_0,
+            KvQuant::F16 => unreachable!(),
+        };
+        let nk = n_kv as u32;
+        let hd = hdim as u32;
+        let mc = max_ctx as u32;
+        let pu = pos as u32;
+        let nblk = (nk * (hd / 32)).max(1);
+        let mut args: [*mut c_void; 8] = [
+            &k_cache as *const _ as *mut c_void,
+            &v_cache as *const _ as *mut c_void,
+            &k as *const _ as *mut c_void,
+            &v as *const _ as *mut c_void,
+            &nk as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &mc as *const _ as *mut c_void,
+            &pu as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(func, (nblk, 1, 1), (32, 1, 1), 0, self.ctx.compute_stream, &mut args)
+    }
+
+    pub fn kv_store_dpos_q(
+        &self,
+        kvq: KvQuant,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        n_kv: usize,
+        hdim: usize,
+        max_ctx: usize,
+        pos_ptr: CuDevicePtr,
+    ) -> Result<(), String> {
+        let eff = kvq.effective_for(hdim);
+        if eff == KvQuant::F16 {
+            return self.kv_store_dpos_f16(k_cache, v_cache, k, v, n_kv, hdim, max_ctx, pos_ptr);
+        }
+        let func = match eff {
+            KvQuant::Q8_0 => self.k_kv_store_dpos_q8_0,
+            KvQuant::Q4_0 => self.k_kv_store_dpos_q4_0,
+            KvQuant::F16 => unreachable!(),
+        };
+        let nk = n_kv as u32;
+        let hd = hdim as u32;
+        let mc = max_ctx as u32;
+        let nblk = (nk * (hd / 32)).max(1);
+        let mut args: [*mut c_void; 8] = [
+            &k_cache as *const _ as *mut c_void,
+            &v_cache as *const _ as *mut c_void,
+            &k as *const _ as *mut c_void,
+            &v as *const _ as *mut c_void,
+            &nk as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &mc as *const _ as *mut c_void,
+            &pos_ptr as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(func, (nblk, 1, 1), (32, 1, 1), 0, self.ctx.compute_stream, &mut args)
+    }
+
+    pub fn attn_decode_q(
+        &self,
+        kvq: KvQuant,
+        out: CuDevicePtr,
+        q: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        n_head: usize,
+        n_kv: usize,
+        hdim: usize,
+        seq_len: usize,
+        scale: f32,
+        window: usize,
+    ) -> Result<(), String> {
+        let eff = kvq.effective_for(hdim);
+        if eff == KvQuant::F16 {
+            return self.attn_decode_f16(out, q, k_cache, v_cache, n_head, n_kv, hdim, seq_len, scale, window);
+        }
+        let func = match eff {
+            KvQuant::Q8_0 => self.k_attn_decode_q8_0,
+            KvQuant::Q4_0 => self.k_attn_decode_q4_0,
+            KvQuant::F16 => unreachable!(),
+        };
+        let nh = n_head as u32;
+        let nk = n_kv as u32;
+        let hd = hdim as u32;
+        let sl = seq_len as u32;
+        let wu = window as u32;
+        let mut args: [*mut c_void; 10] = [
+            &out as *const _ as *mut c_void,
+            &q as *const _ as *mut c_void,
+            &k_cache as *const _ as *mut c_void,
+            &v_cache as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &nk as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &sl as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+            &wu as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(func, (nh, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+    }
+
+    pub fn attn_decode_dpos_q(
+        &self,
+        kvq: KvQuant,
+        out: CuDevicePtr,
+        q: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        n_head: usize,
+        n_kv: usize,
+        hdim: usize,
+        pos_ptr: CuDevicePtr,
+        scale: f32,
+        window: usize,
+    ) -> Result<(), String> {
+        let eff = kvq.effective_for(hdim);
+        if eff == KvQuant::F16 {
+            return self.attn_decode_dpos_f16(out, q, k_cache, v_cache, n_head, n_kv, hdim, pos_ptr, scale, window);
+        }
+        let func = match eff {
+            KvQuant::Q8_0 => self.k_attn_decode_dpos_q8_0,
+            KvQuant::Q4_0 => self.k_attn_decode_dpos_q4_0,
+            KvQuant::F16 => unreachable!(),
+        };
+        let nh = n_head as u32;
+        let nk = n_kv as u32;
+        let hd = hdim as u32;
+        let wu = window as u32;
+        let mut args: [*mut c_void; 10] = [
+            &out as *const _ as *mut c_void,
+            &q as *const _ as *mut c_void,
+            &k_cache as *const _ as *mut c_void,
+            &v_cache as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &nk as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &pos_ptr as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+            &wu as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(func, (nh, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+    }
+
+    pub fn is_dp4a_supported(qt: QuantType, cols: usize) -> bool {
+        cols % 256 == 0
+            && cols <= 65_536
+            && matches!(
+                qt,
+                QuantType::IQ2_XXS
+                    | QuantType::IQ2_XS
+                    | QuantType::IQ2_S
+                    | QuantType::IQ3_XXS
+                    | QuantType::IQ3_S
+                    | QuantType::IQ4_XS
+                    | QuantType::Q5_K
+            )
+    }
+
     pub fn conv1d_silu_step_f32(
         &self,
         out: CuDevicePtr,
@@ -6261,4 +6455,495 @@ impl<'a> GpuKernels<'a> {
         ];
         self.ctx.launch(f, grid, (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
     }
+}
+
+fn build_ptx_kv_quant() -> String {
+    let mut s = String::with_capacity(24 * 1024);
+    s.push_str(&ptx_kv_store_q8_0("kv_store_q8_0", false));
+    s.push_str(&ptx_kv_store_q8_0("kv_store_dpos_q8_0", true));
+    s.push_str(&ptx_kv_store_q4_0("kv_store_q4_0", false));
+    s.push_str(&ptx_kv_store_q4_0("kv_store_dpos_q4_0", true));
+    s.push_str(&ptx_attn_decode_q("attn_decode_q8_0", false, false));
+    s.push_str(&ptx_attn_decode_q("attn_decode_dpos_q8_0", true, false));
+    s.push_str(&ptx_attn_decode_q("attn_decode_q4_0", false, true));
+    s.push_str(&ptx_attn_decode_q("attn_decode_dpos_q4_0", true, true));
+    s
+}
+
+fn ptx_kv_store_q8_0(name: &str, dpos: bool) -> String {
+    let pos_param = if dpos { ".param .u64 p_pos_ptr" } else { ".param .u32 p_pos" };
+    let pos_load = if dpos {
+        "ld.param.u64 %rd9, [p_pos_ptr];\n    ld.global.nc.u32 %r3, [%rd9];"
+    } else {
+        "ld.param.u32 %r3, [p_pos];"
+    };
+    format!(
+        r#"
+.visible .entry {name}(
+    .param .u64 p_kcache,
+    .param .u64 p_vcache,
+    .param .u64 p_k,
+    .param .u64 p_v,
+    .param .u32 p_nkv,
+    .param .u32 p_hdim,
+    .param .u32 p_max_ctx,
+    {pos_param}
+) {{
+    // 1 warp (32 threads) per 32-element Q8_0 block (2B f16 scale + 32B i8 = 34B)
+    .reg .pred %p<3>;
+    .reg .u32 %r<10>;
+    .reg .s32 %s<4>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<10>;
+    .reg .b16 %h<2>;
+    ld.param.u64 %rd0, [p_kcache];
+    ld.param.u64 %rd1, [p_vcache];
+    ld.param.u64 %rd2, [p_k];
+    ld.param.u64 %rd3, [p_v];
+    ld.param.u32 %r0, [p_nkv];
+    ld.param.u32 %r1, [p_hdim];
+    ld.param.u32 %r2, [p_max_ctx];
+    {pos_load}
+    shr.u32 %r4, %r1, 5;           // nblk_per_head
+    mul.lo.u32 %r4, %r0, %r4;      // nblk_per_tok
+    mov.u32 %r5, %ctaid.x;         // blk_id
+    mov.u32 %r6, %tid.x;           // lane 0..31
+    setp.ge.u32 %p0, %r5, %r4;
+    @%p0 bra DONE;
+    shl.b32 %r7, %r5, 5;
+    add.u32 %r7, %r7, %r6;         // src elem index
+    mul.wide.u32 %rd4, %r7, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f0, [%rd5];     // fk
+    add.u64 %rd5, %rd3, %rd4;
+    ld.global.f32 %f1, [%rd5];     // fv
+    abs.f32 %f2, %f0;
+    abs.f32 %f3, %f1;
+    shfl.sync.bfly.b32 %f4, %f2, 16, 31, 0xffffffff; max.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 8,  31, 0xffffffff; max.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 4,  31, 0xffffffff; max.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 2,  31, 0xffffffff; max.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 1,  31, 0xffffffff; max.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f5, %f3, 16, 31, 0xffffffff; max.f32 %f3, %f3, %f5;
+    shfl.sync.bfly.b32 %f5, %f3, 8,  31, 0xffffffff; max.f32 %f3, %f3, %f5;
+    shfl.sync.bfly.b32 %f5, %f3, 4,  31, 0xffffffff; max.f32 %f3, %f3, %f5;
+    shfl.sync.bfly.b32 %f5, %f3, 2,  31, 0xffffffff; max.f32 %f3, %f3, %f5;
+    shfl.sync.bfly.b32 %f5, %f3, 1,  31, 0xffffffff; max.f32 %f3, %f3, %f5;
+    div.rn.f32 %f6, %f2, 0f42FE0000; // amk / 127.0
+    cvt.rn.f16.f32 %h0, %f6;
+    cvt.f32.f16 %f6, %h0;
+    setp.gt.f32 %p1, %f6, 0f00000000;
+    selp.f32 %f8, 0f3F800000, 0f00000000, %p1;
+    @%p1 div.rn.f32 %f8, 0f3F800000, %f6;
+    div.rn.f32 %f7, %f3, 0f42FE0000; // amv / 127.0
+    cvt.rn.f16.f32 %h1, %f7;
+    cvt.f32.f16 %f7, %h1;
+    setp.gt.f32 %p2, %f7, 0f00000000;
+    selp.f32 %f9, 0f3F800000, 0f00000000, %p2;
+    @%p2 div.rn.f32 %f9, 0f3F800000, %f7;
+    mul.f32 %f0, %f0, %f8;
+    cvt.rni.s32.f32 %s0, %f0;
+    max.s32 %s0, %s0, -127;
+    min.s32 %s0, %s0, 127;
+    mul.f32 %f1, %f1, %f9;
+    cvt.rni.s32.f32 %s1, %f1;
+    max.s32 %s1, %s1, -127;
+    min.s32 %s1, %s1, 127;
+    mad.lo.u32 %r8, %r3, %r4, %r5;
+    mul.wide.u32 %rd6, %r8, 34;
+    add.u64 %rd7, %rd0, %rd6;      // K block base
+    add.u64 %rd8, %rd1, %rd6;      // V block base
+    setp.eq.u32 %p0, %r6, 0;
+    @%p0 st.global.b16 [%rd7], %h0;
+    @%p0 st.global.b16 [%rd8], %h1;
+    add.u32 %r9, %r6, 2;
+    cvt.u64.u32 %rd4, %r9;
+    add.u64 %rd7, %rd7, %rd4;
+    add.u64 %rd8, %rd8, %rd4;
+    st.global.s8 [%rd7], %s0;
+    st.global.s8 [%rd8], %s1;
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
+fn ptx_kv_store_q4_0(name: &str, dpos: bool) -> String {
+    let pos_param = if dpos { ".param .u64 p_pos_ptr" } else { ".param .u32 p_pos" };
+    let pos_load = if dpos {
+        "ld.param.u64 %rd9, [p_pos_ptr];\n    ld.global.nc.u32 %r3, [%rd9];"
+    } else {
+        "ld.param.u32 %r3, [p_pos];"
+    };
+    format!(
+        r#"
+.visible .entry {name}(
+    .param .u64 p_kcache,
+    .param .u64 p_vcache,
+    .param .u64 p_k,
+    .param .u64 p_v,
+    .param .u32 p_nkv,
+    .param .u32 p_hdim,
+    .param .u32 p_max_ctx,
+    {pos_param}
+) {{
+    // 1 warp (32 threads) per 32-element Q4_0 block (2B f16 scale + 16B packed nibbles = 18B)
+    // Byte j in [0..16] holds low=q[j], high=q[j+16], biased +8 (dequant = (nib-8)*d)
+    .reg .pred %p<3>;
+    .reg .u32 %r<14>;
+    .reg .s32 %s<4>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<10>;
+    .reg .b16 %h<2>;
+    ld.param.u64 %rd0, [p_kcache];
+    ld.param.u64 %rd1, [p_vcache];
+    ld.param.u64 %rd2, [p_k];
+    ld.param.u64 %rd3, [p_v];
+    ld.param.u32 %r0, [p_nkv];
+    ld.param.u32 %r1, [p_hdim];
+    ld.param.u32 %r2, [p_max_ctx];
+    {pos_load}
+    shr.u32 %r4, %r1, 5;           // nblk_per_head
+    mul.lo.u32 %r4, %r0, %r4;      // nblk_per_tok
+    mov.u32 %r5, %ctaid.x;         // blk_id
+    mov.u32 %r6, %tid.x;           // lane 0..31
+    setp.ge.u32 %p0, %r5, %r4;
+    @%p0 bra DONE;
+    shl.b32 %r7, %r5, 5;
+    add.u32 %r7, %r7, %r6;
+    mul.wide.u32 %rd4, %r7, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f0, [%rd5];
+    add.u64 %rd5, %rd3, %rd4;
+    ld.global.f32 %f1, [%rd5];
+    abs.f32 %f2, %f0;
+    abs.f32 %f3, %f1;
+    shfl.sync.bfly.b32 %f4, %f2, 16, 31, 0xffffffff; max.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 8,  31, 0xffffffff; max.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 4,  31, 0xffffffff; max.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 2,  31, 0xffffffff; max.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 1,  31, 0xffffffff; max.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f5, %f3, 16, 31, 0xffffffff; max.f32 %f3, %f3, %f5;
+    shfl.sync.bfly.b32 %f5, %f3, 8,  31, 0xffffffff; max.f32 %f3, %f3, %f5;
+    shfl.sync.bfly.b32 %f5, %f3, 4,  31, 0xffffffff; max.f32 %f3, %f3, %f5;
+    shfl.sync.bfly.b32 %f5, %f3, 2,  31, 0xffffffff; max.f32 %f3, %f3, %f5;
+    shfl.sync.bfly.b32 %f5, %f3, 1,  31, 0xffffffff; max.f32 %f3, %f3, %f5;
+    div.rn.f32 %f6, %f2, 0f40E00000; // amk / 7.0
+    cvt.rn.f16.f32 %h0, %f6;
+    cvt.f32.f16 %f6, %h0;
+    setp.gt.f32 %p1, %f6, 0f00000000;
+    selp.f32 %f8, 0f3F800000, 0f00000000, %p1;
+    @%p1 div.rn.f32 %f8, 0f3F800000, %f6;
+    div.rn.f32 %f7, %f3, 0f40E00000; // amv / 7.0
+    cvt.rn.f16.f32 %h1, %f7;
+    cvt.f32.f16 %f7, %h1;
+    setp.gt.f32 %p2, %f7, 0f00000000;
+    selp.f32 %f9, 0f3F800000, 0f00000000, %p2;
+    @%p2 div.rn.f32 %f9, 0f3F800000, %f7;
+    fma.rn.f32 %f0, %f0, %f8, 0f41000000; // + 8.0
+    cvt.rni.s32.f32 %s0, %f0;
+    max.s32 %s0, %s0, 0;
+    min.s32 %s0, %s0, 15;
+    fma.rn.f32 %f1, %f1, %f9, 0f41000000; // + 8.0
+    cvt.rni.s32.f32 %s1, %f1;
+    max.s32 %s1, %s1, 0;
+    min.s32 %s1, %s1, 15;
+    mov.b32 %r10, %s0;
+    mov.b32 %r11, %s1;
+    shfl.sync.down.b32 %r12, %r10, 16, 31, 0xffffffff;
+    shfl.sync.down.b32 %r13, %r11, 16, 31, 0xffffffff;
+    mad.lo.u32 %r8, %r3, %r4, %r5;
+    mul.wide.u32 %rd6, %r8, 18;
+    add.u64 %rd7, %rd0, %rd6;
+    add.u64 %rd8, %rd1, %rd6;
+    setp.eq.u32 %p0, %r6, 0;
+    @%p0 st.global.b16 [%rd7], %h0;
+    @%p0 st.global.b16 [%rd8], %h1;
+    setp.lt.u32 %p1, %r6, 16;
+    @!%p1 bra DONE;
+    shl.b32 %r12, %r12, 4;
+    or.b32 %r10, %r10, %r12;
+    shl.b32 %r13, %r13, 4;
+    or.b32 %r11, %r11, %r13;
+    add.u32 %r9, %r6, 2;
+    cvt.u64.u32 %rd4, %r9;
+    add.u64 %rd7, %rd7, %rd4;
+    add.u64 %rd8, %rd8, %rd4;
+    st.global.u8 [%rd7], %r10;
+    st.global.u8 [%rd8], %r11;
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
+fn ptx_attn_decode_q(name: &str, dpos: bool, is_q4: bool) -> String {
+    let seq_param = if dpos { ".param .u64 p_pos_ptr" } else { ".param .u32 p_seq_len" };
+    let seq_load = if dpos {
+        "ld.param.u64 %rd11, [p_pos_ptr];\n    ld.global.nc.u32 %r3, [%rd11];\n    add.u32 %r3, %r3, 1;"
+    } else {
+        "ld.param.u32 %r3, [p_seq_len];"
+    };
+    let blk_bytes = if is_q4 { 18u32 } else { 34u32 };
+    let load_k = if is_q4 {
+        r#"shr.u32 %r16, %r12, 5;          // blk
+    mul.lo.u32 %r16, %r16, 18;
+    cvt.u64.u32 %rd4, %r16;
+    add.u64 %rd5, %rd7, %rd4;
+    ld.global.b16 %h0, [%rd5];
+    cvt.f32.f16 %f3, %h0;
+    and.b32 %r17, %r12, 31;         // off 0..31
+    and.b32 %r18, %r17, 15;         // byte idx 0..15
+    add.u32 %r18, %r18, 2;
+    cvt.u64.u32 %rd4, %r18;
+    add.u64 %rd5, %rd5, %rd4;
+    ld.global.u8 %r19, [%rd5];
+    shr.u32 %r17, %r17, 4;          // 0 or 1
+    shl.b32 %r17, %r17, 2;          // 0 or 4
+    shr.u32 %r19, %r19, %r17;
+    and.b32 %r19, %r19, 15;
+    cvt.rn.f32.u32 %f11, %r19;
+    sub.f32 %f11, %f11, 0f41000000;
+    mul.f32 %f3, %f11, %f3;"#
+    } else {
+        r#"shr.u32 %r16, %r12, 5;          // blk
+    mul.lo.u32 %r16, %r16, 34;
+    cvt.u64.u32 %rd4, %r16;
+    add.u64 %rd5, %rd7, %rd4;
+    ld.global.b16 %h0, [%rd5];
+    cvt.f32.f16 %f3, %h0;
+    and.b32 %r17, %r12, 31;
+    add.u32 %r17, %r17, 2;
+    cvt.u64.u32 %rd4, %r17;
+    add.u64 %rd5, %rd5, %rd4;
+    ld.global.s8 %s0, [%rd5];
+    cvt.rn.f32.s32 %f11, %s0;
+    mul.f32 %f3, %f11, %f3;"#
+    };
+    let load_v = if is_q4 {
+        r#"shr.u32 %r16, %r12, 5;
+    mul.lo.u32 %r16, %r16, 18;
+    cvt.u64.u32 %rd4, %r16;
+    add.u64 %rd5, %rd8, %rd4;
+    ld.global.b16 %h1, [%rd5];
+    cvt.f32.f16 %f3, %h1;
+    and.b32 %r17, %r12, 31;
+    and.b32 %r18, %r17, 15;
+    add.u32 %r18, %r18, 2;
+    cvt.u64.u32 %rd4, %r18;
+    add.u64 %rd5, %rd5, %rd4;
+    ld.global.u8 %r19, [%rd5];
+    shr.u32 %r17, %r17, 4;
+    shl.b32 %r17, %r17, 2;
+    shr.u32 %r19, %r19, %r17;
+    and.b32 %r19, %r19, 15;
+    cvt.rn.f32.u32 %f11, %r19;
+    sub.f32 %f11, %f11, 0f41000000;
+    mul.f32 %f3, %f11, %f3;"#
+    } else {
+        r#"shr.u32 %r16, %r12, 5;
+    mul.lo.u32 %r16, %r16, 34;
+    cvt.u64.u32 %rd4, %r16;
+    add.u64 %rd5, %rd8, %rd4;
+    ld.global.b16 %h1, [%rd5];
+    cvt.f32.f16 %f3, %h1;
+    and.b32 %r17, %r12, 31;
+    add.u32 %r17, %r17, 2;
+    cvt.u64.u32 %rd4, %r17;
+    add.u64 %rd5, %rd5, %rd4;
+    ld.global.s8 %s0, [%rd5];
+    cvt.rn.f32.s32 %f11, %s0;
+    mul.f32 %f3, %f11, %f3;"#
+    };
+
+    format!(
+        r#"
+.visible .entry {name}(
+    .param .u64 p_out,
+    .param .u64 p_q,
+    .param .u64 p_kcache,
+    .param .u64 p_vcache,
+    .param .u32 p_nhead,
+    .param .u32 p_nkv,
+    .param .u32 p_hdim,
+    {seq_param},
+    .param .f32 p_scale,
+    .param .u32 p_window
+) {{
+    .shared .align 4 .f32 s_q[256];
+    .shared .align 4 .f32 s_acc[256];
+    .shared .align 4 .f32 s_red[4];
+    .shared .align 4 .f32 s_m;
+    .shared .align 4 .f32 s_l;
+    .shared .align 4 .f32 s_alpha;
+    .shared .align 4 .f32 s_w;
+    .reg .pred %p<5>;
+    .reg .u32 %r<22>;
+    .reg .s32 %s<2>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<13>;
+    .reg .b16 %h<2>;
+
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_q];
+    ld.param.u64 %rd2, [p_kcache];
+    ld.param.u64 %rd3, [p_vcache];
+    ld.param.u32 %r0, [p_nhead];
+    ld.param.u32 %r1, [p_nkv];
+    ld.param.u32 %r2, [p_hdim];
+    {seq_load}
+    ld.param.f32 %f0, [p_scale];
+    ld.param.u32 %r4, [p_window];
+
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %tid.x;
+    and.b32 %r7, %r6, 31;
+    shr.u32 %r8, %r6, 5;
+
+    div.u32 %r9, %r0, %r1;
+    div.u32 %r9, %r5, %r9;         // kv_head
+    shr.u32 %r20, %r2, 5;          // nblk_per_head
+    mul.lo.u32 %r10, %r1, %r20;    // nblk_per_tok
+    mul.lo.u32 %r10, %r10, {blk_bytes}; // tok_stride_bytes
+    mul.lo.u32 %r9, %r9, %r20;
+    mul.lo.u32 %r9, %r9, {blk_bytes};   // kv_head_off_bytes
+
+    mul.lo.u32 %r11, %r5, %r2;
+    mov.u32 %r12, %r6;
+INIT_LOOP:
+    setp.ge.u32 %p0, %r12, %r2;
+    @%p0 bra INIT_DONE;
+    add.u32 %r13, %r11, %r12;
+    mul.wide.u32 %rd4, %r13, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f1, [%rd5];
+    mov.u32 %r14, s_q;
+    shl.b32 %r15, %r12, 2;
+    add.u32 %r14, %r14, %r15;
+    st.shared.f32 [%r14], %f1;
+    mov.u32 %r14, s_acc;
+    add.u32 %r14, %r14, %r15;
+    st.shared.f32 [%r14], 0f00000000;
+    add.u32 %r12, %r12, 128;
+    bra INIT_LOOP;
+INIT_DONE:
+    setp.eq.u32 %p0, %r6, 0;
+    @!%p0 bra SYNC_INIT;
+    mov.u32 %r14, s_m; st.shared.f32 [%r14], 0fFF800000;
+    mov.u32 %r14, s_l; st.shared.f32 [%r14], 0f00000000;
+SYNC_INIT:
+    bar.sync 0;
+
+    mov.u32 %r13, 0;
+    setp.gt.u32 %p0, %r4, 0;
+    @!%p0 bra POS_READY;
+    setp.gt.u32 %p1, %r3, %r4;
+    @!%p1 bra POS_READY;
+    sub.u32 %r13, %r3, %r4;
+POS_READY:
+
+POS_LOOP:
+    setp.ge.u32 %p0, %r13, %r3;
+    @%p0 bra FINISH;
+    mad.lo.u32 %r14, %r13, %r10, %r9;
+    cvt.u64.u32 %rd6, %r14;
+    add.u64 %rd7, %rd2, %rd6;
+    add.u64 %rd8, %rd3, %rd6;
+    mov.f32 %f2, 0f00000000;
+    mov.u32 %r12, %r6;
+DOT_LOOP:
+    setp.ge.u32 %p1, %r12, %r2;
+    @%p1 bra DOT_RED;
+    {load_k}
+    mov.u32 %r14, s_q;
+    shl.b32 %r15, %r12, 2;
+    add.u32 %r14, %r14, %r15;
+    ld.shared.f32 %f4, [%r14];
+    fma.rn.f32 %f2, %f3, %f4, %f2;
+    add.u32 %r12, %r12, 128;
+    bra DOT_LOOP;
+DOT_RED:
+    shfl.sync.bfly.b32 %f5, %f2, 16, 31, 0xffffffff; add.f32 %f2, %f2, %f5;
+    shfl.sync.bfly.b32 %f5, %f2, 8,  31, 0xffffffff; add.f32 %f2, %f2, %f5;
+    shfl.sync.bfly.b32 %f5, %f2, 4,  31, 0xffffffff; add.f32 %f2, %f2, %f5;
+    shfl.sync.bfly.b32 %f5, %f2, 2,  31, 0xffffffff; add.f32 %f2, %f2, %f5;
+    shfl.sync.bfly.b32 %f5, %f2, 1,  31, 0xffffffff; add.f32 %f2, %f2, %f5;
+    setp.eq.u32 %p1, %r7, 0;
+    @!%p1 bra SYNC_DOT;
+    mov.u32 %r14, s_red;
+    shl.b32 %r15, %r8, 2;
+    add.u32 %r14, %r14, %r15;
+    st.shared.f32 [%r14], %f2;
+SYNC_DOT:
+    bar.sync 0;
+    setp.eq.u32 %p1, %r6, 0;
+    @!%p1 bra SYNC_SOFT;
+    mov.u32 %r14, s_red;
+    ld.shared.f32 %f2, [%r14];
+    ld.shared.f32 %f5, [%r14+4]; add.f32 %f2, %f2, %f5;
+    ld.shared.f32 %f5, [%r14+8]; add.f32 %f2, %f2, %f5;
+    ld.shared.f32 %f5, [%r14+12]; add.f32 %f2, %f2, %f5;
+    mul.f32 %f2, %f2, %f0;
+    mov.u32 %r14, s_m; ld.shared.f32 %f6, [%r14];
+    mov.u32 %r15, s_l; ld.shared.f32 %f7, [%r15];
+    max.f32 %f8, %f6, %f2;
+    sub.f32 %f9, %f6, %f8;
+    mul.f32 %f9, %f9, 0f3FB8AA3B;
+    ex2.approx.ftz.f32 %f9, %f9;
+    sub.f32 %f10, %f2, %f8;
+    mul.f32 %f10, %f10, 0f3FB8AA3B;
+    ex2.approx.ftz.f32 %f10, %f10;
+    fma.rn.f32 %f7, %f7, %f9, %f10;
+    st.shared.f32 [%r14], %f8;
+    st.shared.f32 [%r15], %f7;
+    mov.u32 %r14, s_alpha; st.shared.f32 [%r14], %f9;
+    mov.u32 %r14, s_w;     st.shared.f32 [%r14], %f10;
+SYNC_SOFT:
+    bar.sync 0;
+    mov.u32 %r14, s_alpha; ld.shared.f32 %f9, [%r14];
+    mov.u32 %r14, s_w;     ld.shared.f32 %f10, [%r14];
+    mov.u32 %r12, %r6;
+ACC_LOOP:
+    setp.ge.u32 %p1, %r12, %r2;
+    @%p1 bra ACC_DONE;
+    {load_v}
+    mov.u32 %r14, s_acc;
+    shl.b32 %r15, %r12, 2;
+    add.u32 %r14, %r14, %r15;
+    ld.shared.f32 %f4, [%r14];
+    mul.f32 %f4, %f4, %f9;
+    fma.rn.f32 %f4, %f10, %f3, %f4;
+    st.shared.f32 [%r14], %f4;
+    add.u32 %r12, %r12, 128;
+    bra ACC_LOOP;
+ACC_DONE:
+    bar.sync 0;
+    add.u32 %r13, %r13, 1;
+    bra POS_LOOP;
+
+FINISH:
+    mov.u32 %r15, s_l; ld.shared.f32 %f7, [%r15];
+    rcp.approx.ftz.f32 %f12, %f7;
+    mov.u32 %r12, %r6;
+OUT_LOOP:
+    setp.ge.u32 %p0, %r12, %r2;
+    @%p0 bra DONE;
+    mov.u32 %r14, s_acc;
+    shl.b32 %r15, %r12, 2;
+    add.u32 %r14, %r14, %r15;
+    ld.shared.f32 %f4, [%r14];
+    mul.f32 %f4, %f4, %f12;
+    add.u32 %r13, %r11, %r12;
+    mul.wide.u32 %rd4, %r13, 4;
+    add.u64 %rd5, %rd0, %rd4;
+    st.global.f32 [%rd5], %f4;
+    add.u32 %r12, %r12, 128;
+    bra OUT_LOOP;
+DONE:
+    ret;
+}}
+"#
+    )
 }

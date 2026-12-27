@@ -7,6 +7,7 @@ use crate::nemochonk::NemoRunner;
 use crate::qwen4exp::Qwen4Runner;
 use crate::sampler::{Sampler, SamplerConfig};
 use lmx_core::planner::{current_rss_bytes, peak_rss_bytes};
+use lmx_core::KvQuant;
 use lmx_cuda::{CudaContext, GpuKernels};
 use lmx_io::{DirectFileReader, GgufFile, Tokenizer};
 use serde::Serialize;
@@ -20,6 +21,7 @@ pub struct RunOptions {
     pub vram_budget_mb: u64,
     pub ram_cap_mb: u64,
     pub direct_io: bool,
+    pub kv_quant: KvQuant,
 }
 
 impl Default for RunOptions {
@@ -29,6 +31,7 @@ impl Default for RunOptions {
             vram_budget_mb: 10_600,
             ram_cap_mb: 512,
             direct_io: true,
+            kv_quant: KvQuant::F16,
         }
     }
 }
@@ -103,6 +106,7 @@ impl<'a> Engine<'a> {
                 &gguf,
                 readers.clone(),
                 opts.max_ctx,
+                opts.kv_quant,
             )?),
             "nemochonk" => Runner::Nemo(NemoRunner::load(
                 ctx,
@@ -110,6 +114,7 @@ impl<'a> Engine<'a> {
                 &gguf,
                 readers.clone(),
                 opts.max_ctx,
+                opts.kv_quant,
                 vram_budget,
                 ram_cap,
             )?),
@@ -119,6 +124,7 @@ impl<'a> Engine<'a> {
                 &gguf,
                 readers.clone(),
                 opts.max_ctx,
+                opts.kv_quant,
                 vram_budget,
                 ram_cap,
             )?),
@@ -129,12 +135,13 @@ impl<'a> Engine<'a> {
                     &gguf,
                     readers.clone(),
                     opts.max_ctx,
+                    opts.kv_quant,
                     vram_budget,
                     ram_cap,
                 )?)
             }
             "llama" | "qwen2" | "qwen3" | "mistral" | "nanbeige" | "gemma" | "gemma2" => {
-                Runner::Dense(DenseRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx)?)
+                Runner::Dense(DenseRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant)?)
             }
             other => {
                 // Fallback: try Dense if it lacks expert tensors, else GenericMoe.
@@ -145,6 +152,7 @@ impl<'a> Engine<'a> {
                         &gguf,
                         readers.clone(),
                         opts.max_ctx,
+                        opts.kv_quant,
                         vram_budget,
                         ram_cap,
                     )?)
@@ -197,9 +205,10 @@ impl<'a> Engine<'a> {
             ),
         };
         format!(
-            "{} | {} | VRAM {:.0}/{:.0} MiB | Host RSS {:.1} MiB (cap {} MiB)",
+            "{} | {} | KV={} | VRAM {:.0}/{:.0} MiB | Host RSS {:.1} MiB (cap {} MiB)",
             self.gguf.model_name(),
             mode,
+            self.opts.kv_quant.label(),
             used_mb,
             tot_v as f64 / (1024.0 * 1024.0),
             rss_mb,

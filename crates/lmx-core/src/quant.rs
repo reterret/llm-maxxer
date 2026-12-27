@@ -706,6 +706,92 @@ mod tests {
         let mut out = vec![0.0f32; 256];
         dequantize_row(QuantType::IQ2_XXS, &blk, &mut out);
         assert!((out[0] - 1.0).abs() < 1e-6);
-        assert!((out[255] - 1.0).abs() < 1e-6);
+            assert!((out[255] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn kv_quant_sizing_and_fallback() {
+        assert_eq!(KvQuant::parse("f16").unwrap(), KvQuant::F16);
+        assert_eq!(KvQuant::parse("q8").unwrap(), KvQuant::Q8_0);
+        assert_eq!(KvQuant::parse("q4_0").unwrap(), KvQuant::Q4_0);
+        assert!(KvQuant::parse("bogus").is_err());
+
+        // Muse Glimmer 1L: n_kv=2, head_dim=128, max_ctx=8192
+        let f16_b = KvQuant::F16.cache_bytes(8192, 2, 128);
+        let q8_b = KvQuant::Q8_0.cache_bytes(8192, 2, 128);
+        let q4_b = KvQuant::Q4_0.cache_bytes(8192, 2, 128);
+        assert_eq!(f16_b, 8192 * 2 * 128 * 2);
+        assert_eq!(q8_b, 8192 * 2 * 4 * 34);
+        assert_eq!(q4_b, 8192 * 2 * 4 * 18);
+        assert!(q4_b < q8_b && q8_b < f16_b);
+        assert_eq!(KvQuant::Q4_0.effective_for(96), KvQuant::Q4_0);
+        assert_eq!(KvQuant::Q4_0.effective_for(48), KvQuant::F16);
+    }
+}
+
+/// KV cache precision/quantization mode supported across all LLM Maxxer model runners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvQuant {
+    #[default]
+    F16,
+    Q8_0,
+    Q4_0,
+}
+
+impl KvQuant {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" | "half" => Ok(Self::F16),
+            "q8" | "q8_0" | "int8" | "i8" => Ok(Self::Q8_0),
+            "q4" | "q4_0" | "int4" | "i4" => Ok(Self::Q4_0),
+            other => Err(format!("unknown kv quant '{other}' (expected f16, q8_0, or q4_0)")),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+        }
+    }
+
+    /// Quantized KV blocks require `head_dim % 32 == 0`; falls back safely to `F16` otherwise.
+    pub fn effective_for(self, head_dim: usize) -> Self {
+        if head_dim > 0 && head_dim % 32 == 0 {
+            self
+        } else {
+            Self::F16
+        }
+    }
+
+    pub fn bytes_per_token(self, n_kv: usize, head_dim: usize) -> usize {
+        let eff = self.effective_for(head_dim);
+        match eff {
+            Self::F16 => n_kv * head_dim * 2,
+            Self::Q8_0 => n_kv * (head_dim / 32) * 34,
+            Self::Q4_0 => n_kv * (head_dim / 32) * 18,
+        }
+    }
+
+    /// Bytes required for ONE cache buffer (K *or* V) for a single layer.
+    pub fn cache_bytes(self, max_ctx: usize, n_kv: usize, head_dim: usize) -> usize {
+        max_ctx.saturating_mul(self.bytes_per_token(n_kv, head_dim))
+    }
+
+    /// Total bytes for both K and V caches across `n_layers`.
+    pub fn total_kv_bytes(self, n_layers: usize, max_ctx: usize, n_kv: usize, head_dim: usize) -> u64 {
+        (n_layers as u64)
+            .saturating_mul(2)
+            .saturating_mul(self.cache_bytes(max_ctx, n_kv, head_dim) as u64)
+    }
+
+    /// Relative VRAM factor vs f16 (for UI badges).
+    pub fn compression_ratio(self) -> f32 {
+        match self {
+            Self::F16 => 1.0,
+            Self::Q8_0 => 64.0 / 34.0, // ~1.88x
+            Self::Q4_0 => 64.0 / 18.0, // ~3.56x
+        }
     }
 }

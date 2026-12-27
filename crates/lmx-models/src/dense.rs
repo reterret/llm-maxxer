@@ -2,8 +2,8 @@
 //! Supports `llama`, `qwen2`, `qwen3`, `mistral`, `nanbeige` (including `num_loops` weight sharing!).
 
 use lmx_core::quant::dequantize_row;
-use lmx_core::QuantType;
-use lmx_cuda::{CudaContext, GpuBuf, GpuKernels};
+use lmx_core::{KvQuant, QuantType};
+use lmx_cuda::{CudaContext, CudaGraph, GpuBuf, GpuKernels, PinnedBuf};
 use lmx_io::{DirectFileReader, GgufFile, TensorInfo};
 use std::sync::Arc;
 
@@ -145,7 +145,7 @@ pub struct DenseRunner<'a> {
     output_norm: GpuBuf<'a>,
     output: GpuWeight<'a>,
     layers: Vec<DenseLayer<'a>>,
-    // Per logical layer FP16 KV caches
+    // Per logical layer quantized KV caches (f16 / q8_0 / q4_0)
     k_caches: Vec<GpuBuf<'a>>,
     v_caches: Vec<GpuBuf<'a>>,
     // Scratch buffers (tiny, constant size!)
@@ -160,6 +160,12 @@ pub struct DenseRunner<'a> {
     up: GpuBuf<'a>,
     logits: GpuBuf<'a>,
     argmax_out: GpuBuf<'a>,
+    d_pos: GpuBuf<'a>,
+    embd_pinned: PinnedBuf<'a>,
+    kv_quant: KvQuant,
+    use_graphs: bool,
+    graph_prefill: Option<CudaGraph<'a>>,
+    graph_decode: Option<CudaGraph<'a>>,
     row_tmp: Vec<f32>,
     raw_row: Vec<u8>,
 }
@@ -171,8 +177,10 @@ impl<'a> DenseRunner<'a> {
         gguf: &GgufFile,
         readers: Vec<Arc<DirectFileReader>>,
         max_ctx: usize,
+        kv_quant: KvQuant,
     ) -> Result<Self, String> {
         let cfg = DenseConfig::from_gguf(gguf, max_ctx)?;
+        let kv_quant = kv_quant.effective_for(cfg.head_dim);
         let emb_info = gguf.require_tensor("token_embd.weight")?.clone();
         let emb_qt = emb_info.require_quant()?;
         let emb_rb = emb_qt.row_bytes(cfg.n_embd);
@@ -208,7 +216,7 @@ impl<'a> DenseRunner<'a> {
         }
 
         let n_log = cfg.n_logical();
-        let kv_bytes = cfg.max_ctx * cfg.n_kv * cfg.head_dim * 2;
+        let kv_bytes = kv_quant.cache_bytes(cfg.max_ctx, cfg.n_kv, cfg.head_dim);
         let mut k_caches = Vec::with_capacity(n_log);
         let mut v_caches = Vec::with_capacity(n_log);
         for _ in 0..n_log {
@@ -230,6 +238,12 @@ impl<'a> DenseRunner<'a> {
             up: ctx.alloc(cfg.n_ff * 4)?,
             logits: ctx.alloc(cfg.vocab * 4)?,
             argmax_out: ctx.alloc(4)?,
+            d_pos: ctx.alloc(4)?,
+            embd_pinned: ctx.alloc_pinned(cfg.n_embd * 4 + 16)?,
+            kv_quant,
+            use_graphs: ctx.supports_graphs() && std::env::var("LMX_NO_GRAPH").is_err(),
+            graph_prefill: None,
+            graph_decode: None,
             row_tmp: vec![0.0f32; cfg.n_embd],
             raw_row: vec![0u8; emb_rb],
             cfg,
@@ -250,6 +264,134 @@ impl<'a> DenseRunner<'a> {
         Ok(())
     }
 
+    fn emit_forward(&self, compute_logits: bool) -> Result<(), String> {
+        let q_dim = self.cfg.n_head * self.cfg.head_dim;
+        let kq_scale = 1.0 / (self.cfg.head_dim as f32).sqrt();
+        let n_log = self.cfg.n_logical();
+        let ne = self.cfg.n_embd;
+        let mut pre_quant_ready = false;
+
+        for il in 0..n_log {
+            let l = &self.layers[il % self.cfg.n_phys];
+            let qkv_dp4a = GpuKernels::is_dp4a_supported(l.wq.qt, l.wq.cols)
+                && GpuKernels::is_dp4a_supported(l.wk.qt, l.wk.cols)
+                && GpuKernels::is_dp4a_supported(l.wv.qt, l.wv.cols);
+            if qkv_dp4a {
+                if !pre_quant_ready {
+                    self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, l.attn_norm.ptr, ne, self.cfg.eps)?;
+                }
+                self.kernels.gemv_prequant(l.wq.qt, l.wq.buf.ptr, self.xb.ptr, self.q.ptr, l.wq.rows, l.wq.cols)?;
+                self.kernels.gemv_prequant(l.wk.qt, l.wk.buf.ptr, self.xb.ptr, self.k.ptr, l.wk.rows, l.wk.cols)?;
+                self.kernels.gemv_prequant(l.wv.qt, l.wv.buf.ptr, self.xb.ptr, self.v.ptr, l.wv.rows, l.wv.cols)?;
+            } else {
+                self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.attn_norm.ptr, 1, ne, self.cfg.eps)?;
+                let any_dp4a = GpuKernels::is_dp4a_supported(l.wq.qt, l.wq.cols)
+                    || GpuKernels::is_dp4a_supported(l.wk.qt, l.wk.cols)
+                    || GpuKernels::is_dp4a_supported(l.wv.qt, l.wv.cols);
+                if any_dp4a {
+                    self.kernels.quantize_q8_32(self.xb.ptr, ne)?;
+                }
+                for (w, dst) in [(&l.wq, self.q.ptr), (&l.wk, self.k.ptr), (&l.wv, self.v.ptr)] {
+                    if GpuKernels::is_dp4a_supported(w.qt, w.cols) {
+                        self.kernels.gemv_prequant(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols)?;
+                    } else {
+                        self.kernels.gemv(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols)?;
+                    }
+                }
+            }
+
+            if let Some(ref qn) = l.q_norm {
+                self.kernels.rmsnorm_f32(self.q.ptr, self.q.ptr, qn.ptr, self.cfg.n_head, self.cfg.head_dim, self.cfg.eps)?;
+            }
+            if let Some(ref kn) = l.k_norm {
+                self.kernels.rmsnorm_f32(self.k.ptr, self.k.ptr, kn.ptr, self.cfg.n_kv, self.cfg.head_dim, self.cfg.eps)?;
+            }
+
+            self.kernels.rope_dpos_f32(self.q.ptr, self.cfg.head_dim, self.cfg.n_head, self.d_pos.ptr, self.cfg.n_rot, self.cfg.rope_base, self.cfg.neox_rope)?;
+            self.kernels.rope_dpos_f32(self.k.ptr, self.cfg.head_dim, self.cfg.n_kv, self.d_pos.ptr, self.cfg.n_rot, self.cfg.rope_base, self.cfg.neox_rope)?;
+
+            self.kernels.kv_store_dpos_q(
+                self.kv_quant,
+                self.k_caches[il].ptr,
+                self.v_caches[il].ptr,
+                self.k.ptr,
+                self.v.ptr,
+                self.cfg.n_kv,
+                self.cfg.head_dim,
+                self.cfg.max_ctx,
+                self.d_pos.ptr,
+            )?;
+            self.kernels.attn_decode_dpos_q(
+                self.kv_quant,
+                self.attn_out.ptr,
+                self.q.ptr,
+                self.k_caches[il].ptr,
+                self.v_caches[il].ptr,
+                self.cfg.n_head,
+                self.cfg.n_kv,
+                self.cfg.head_dim,
+                self.d_pos.ptr,
+                kq_scale,
+                0,
+            )?;
+            self.kernels.gemv(l.wo.qt, l.wo.buf.ptr, self.attn_out.ptr, self.proj.ptr, ne, q_dim)?;
+            self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, ne)?;
+
+            let gu_dp4a = GpuKernels::is_dp4a_supported(l.w_gate.qt, l.w_gate.cols)
+                && GpuKernels::is_dp4a_supported(l.w_up.qt, l.w_up.cols);
+            if gu_dp4a {
+                self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, l.ffn_norm.ptr, ne, self.cfg.eps)?;
+                self.kernels.gemv_prequant(l.w_gate.qt, l.w_gate.buf.ptr, self.xb.ptr, self.gate.ptr, l.w_gate.rows, l.w_gate.cols)?;
+                self.kernels.gemv_prequant(l.w_up.qt, l.w_up.buf.ptr, self.xb.ptr, self.up.ptr, l.w_up.rows, l.w_up.cols)?;
+            } else {
+                self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, 1, ne, self.cfg.eps)?;
+                let any_gu = GpuKernels::is_dp4a_supported(l.w_gate.qt, l.w_gate.cols)
+                    || GpuKernels::is_dp4a_supported(l.w_up.qt, l.w_up.cols);
+                if any_gu {
+                    self.kernels.quantize_q8_32(self.xb.ptr, ne)?;
+                }
+                for (w, dst) in [(&l.w_gate, self.gate.ptr), (&l.w_up, self.up.ptr)] {
+                    if GpuKernels::is_dp4a_supported(w.qt, w.cols) {
+                        self.kernels.gemv_prequant(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols)?;
+                    } else {
+                        self.kernels.gemv(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols)?;
+                    }
+                }
+            }
+
+            if GpuKernels::is_dp4a_supported(l.w_down.qt, l.w_down.cols) {
+                self.kernels.silu_mul_quant_q8_32_f32(self.gate.ptr, self.up.ptr, self.cfg.n_ff)?;
+                self.kernels.gemv_prequant(l.w_down.qt, l.w_down.buf.ptr, self.gate.ptr, self.proj.ptr, l.w_down.rows, l.w_down.cols)?;
+            } else {
+                self.kernels.silu_mul_f32(self.gate.ptr, self.gate.ptr, self.up.ptr, self.cfg.n_ff)?;
+                self.kernels.gemv(l.w_down.qt, l.w_down.buf.ptr, self.gate.ptr, self.proj.ptr, l.w_down.rows, l.w_down.cols)?;
+            }
+            self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, ne)?;
+
+            let loop_norm = self.cfg.n_loops > 1
+                && (il + 1) % self.cfg.n_phys == 0
+                && (il + 1) < n_log
+                && !self.cfg.skip_loop_final_norm;
+            pre_quant_ready = false;
+            if loop_norm {
+                self.kernels.rmsnorm_f32(self.x.ptr, self.x.ptr, self.output_norm.ptr, 1, ne, self.cfg.eps)?;
+            }
+        }
+
+        if compute_logits {
+            if GpuKernels::is_dp4a_supported(self.output.qt, self.output.cols) {
+                if !pre_quant_ready {
+                    self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, self.output_norm.ptr, ne, self.cfg.eps)?;
+                }
+                self.kernels.gemv_prequant(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.output.rows, self.output.cols)?;
+            } else {
+                self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, self.output_norm.ptr, 1, ne, self.cfg.eps)?;
+                self.kernels.gemv(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.output.rows, self.output.cols)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Run one token forward pass. If `compute_logits` is true, returns GPU logits populated.
     pub fn step(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<(), String> {
         if pos >= self.cfg.max_ctx {
@@ -261,79 +403,38 @@ impl<'a> DenseRunner<'a> {
         let row_off = self.emb_info.file_offset + ((token_id as u64) * (rb as u64));
         self.readers[self.emb_info.shard_idx].read_exact_at(row_off, &mut self.raw_row)?;
         dequantize_row(emb_qt, &self.raw_row, &mut self.row_tmp);
+
+        let embd_bytes = self.cfg.n_embd * 4;
         let bytes = unsafe {
-            std::slice::from_raw_parts(self.row_tmp.as_ptr() as *const u8, self.cfg.n_embd * 4)
+            std::slice::from_raw_parts(self.row_tmp.as_ptr() as *const u8, embd_bytes)
         };
-        self.ctx.upload_sync(self.x.ptr, bytes)?;
+        let pos_bytes = (pos as u32).to_le_bytes();
+        // Ensure prior async H2D from embd_pinned completed before overwriting.
+        self.ctx.sync_compute()?;
+        let pin = self.embd_pinned.as_mut_slice();
+        pin[..embd_bytes].copy_from_slice(bytes);
+        pin[embd_bytes..embd_bytes + 4].copy_from_slice(&pos_bytes);
+        let pin_ptr = self.embd_pinned.ptr;
+        self.ctx.upload_async(self.x.ptr, pin_ptr, embd_bytes, self.ctx.compute_stream)?;
+        self.ctx.upload_async(self.d_pos.ptr, unsafe { pin_ptr.add(embd_bytes) }, 4, self.ctx.compute_stream)?;
 
-        let q_dim = self.cfg.n_head * self.cfg.head_dim;
-        let kv_dim = self.cfg.n_kv * self.cfg.head_dim;
-        let kq_scale = 1.0 / (self.cfg.head_dim as f32).sqrt();
-        let n_log = self.cfg.n_logical();
-
-        for il in 0..n_log {
-            let l = &self.layers[il % self.cfg.n_phys];
-            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.attn_norm.ptr, 1, self.cfg.n_embd, self.cfg.eps)?;
-            self.kernels.gemv(l.wq.qt, l.wq.buf.ptr, self.xb.ptr, self.q.ptr, q_dim, self.cfg.n_embd)?;
-            self.kernels.gemv(l.wk.qt, l.wk.buf.ptr, self.xb.ptr, self.k.ptr, kv_dim, self.cfg.n_embd)?;
-            self.kernels.gemv(l.wv.qt, l.wv.buf.ptr, self.xb.ptr, self.v.ptr, kv_dim, self.cfg.n_embd)?;
-
-            if let Some(ref qn) = l.q_norm {
-                self.kernels.rmsnorm_f32(self.q.ptr, self.q.ptr, qn.ptr, self.cfg.n_head, self.cfg.head_dim, self.cfg.eps)?;
+        if self.use_graphs {
+            if compute_logits {
+                if self.graph_decode.is_none() {
+                    let g = self.ctx.capture_graph(|| self.emit_forward(true))?;
+                    self.graph_decode = Some(g);
+                }
+                self.ctx.launch_graph(self.graph_decode.as_ref().unwrap())?;
+            } else {
+                if self.graph_prefill.is_none() {
+                    let g = self.ctx.capture_graph(|| self.emit_forward(false))?;
+                    self.graph_prefill = Some(g);
+                }
+                self.ctx.launch_graph(self.graph_prefill.as_ref().unwrap())?;
             }
-            if let Some(ref kn) = l.k_norm {
-                self.kernels.rmsnorm_f32(self.k.ptr, self.k.ptr, kn.ptr, self.cfg.n_kv, self.cfg.head_dim, self.cfg.eps)?;
-            }
-
-            self.kernels.rope_f32(self.q.ptr, self.cfg.head_dim, self.cfg.n_head, pos, self.cfg.n_rot, self.cfg.rope_base, self.cfg.neox_rope)?;
-            self.kernels.rope_f32(self.k.ptr, self.cfg.head_dim, self.cfg.n_kv, pos, self.cfg.n_rot, self.cfg.rope_base, self.cfg.neox_rope)?;
-
-            self.kernels.kv_store_f16(
-                self.k_caches[il].ptr,
-                self.v_caches[il].ptr,
-                self.k.ptr,
-                self.v.ptr,
-                self.cfg.n_kv,
-                self.cfg.head_dim,
-                self.cfg.max_ctx,
-                pos,
-            )?;
-            self.kernels.attn_decode_f16(
-                self.attn_out.ptr,
-                self.q.ptr,
-                self.k_caches[il].ptr,
-                self.v_caches[il].ptr,
-                self.cfg.n_head,
-                self.cfg.n_kv,
-                self.cfg.head_dim,
-                pos + 1,
-                kq_scale,
-                0,
-            )?;
-            self.kernels.gemv(l.wo.qt, l.wo.buf.ptr, self.attn_out.ptr, self.proj.ptr, self.cfg.n_embd, q_dim)?;
-            self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, self.cfg.n_embd)?;
-
-            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, 1, self.cfg.n_embd, self.cfg.eps)?;
-            self.kernels.gemv(l.w_gate.qt, l.w_gate.buf.ptr, self.xb.ptr, self.gate.ptr, self.cfg.n_ff, self.cfg.n_embd)?;
-            self.kernels.gemv(l.w_up.qt, l.w_up.buf.ptr, self.xb.ptr, self.up.ptr, self.cfg.n_ff, self.cfg.n_embd)?;
-            self.kernels.silu_mul_f32(self.gate.ptr, self.gate.ptr, self.up.ptr, self.cfg.n_ff)?;
-            self.kernels.gemv(l.w_down.qt, l.w_down.buf.ptr, self.gate.ptr, self.proj.ptr, self.cfg.n_embd, self.cfg.n_ff)?;
-            self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, self.cfg.n_embd)?;
-
-            if self.cfg.n_loops > 1
-                && (il + 1) % self.cfg.n_phys == 0
-                && (il + 1) < n_log
-                && !self.cfg.skip_loop_final_norm
-            {
-                self.kernels.rmsnorm_f32(self.x.ptr, self.x.ptr, self.output_norm.ptr, 1, self.cfg.n_embd, self.cfg.eps)?;
-            }
+            return Ok(());
         }
-
-        if compute_logits {
-            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, self.output_norm.ptr, 1, self.cfg.n_embd, self.cfg.eps)?;
-            self.kernels.gemv(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.cfg.vocab, self.cfg.n_embd)?;
-        }
-        Ok(())
+        self.emit_forward(compute_logits)
     }
 
     pub fn argmax_gpu(&self) -> Result<u32, String> {

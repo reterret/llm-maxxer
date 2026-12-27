@@ -5,7 +5,7 @@
 use crate::dense::{load_tensor_as_f32_vec, load_tensor_f32_to_gpu, load_tensor_to_gpu, GpuWeight};
 use lmx_core::math::route_topk;
 use lmx_core::quant::dequantize_row;
-use lmx_core::QuantType;
+use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{CudaContext, GpuBuf, GpuKernels, VramExpertPool, VramPoolStats};
 use lmx_io::{BoundedRamPool, CacheKey, CacheStats, DirectFileReader, GgufFile, TensorInfo};
 use std::sync::Arc;
@@ -150,6 +150,8 @@ pub struct GenericMoeRunner<'a> {
     argmax_out: GpuBuf<'a>,
     emb_raw: Vec<u8>,
     emb_f32: Vec<f32>,
+    router_logits: Vec<f32>,
+    kv_quant: KvQuant,
     pub total_moe_experts: usize,
     pub vram_preload_experts: usize,
 }
@@ -161,10 +163,12 @@ impl<'a> GenericMoeRunner<'a> {
         gguf: &GgufFile,
         readers: Vec<Arc<DirectFileReader>>,
         max_ctx: usize,
+        kv_quant: KvQuant,
         vram_budget_bytes: u64,
         ram_cap_bytes: u64,
     ) -> Result<Self, String> {
         let cfg = GenericMoeConfig::from_gguf(gguf, max_ctx)?;
+        let kv_quant = kv_quant.effective_for(cfg.head_dim);
         let emb_info = gguf.require_tensor("token_embd.weight")?.clone();
         let emb_rb = emb_info.require_quant()?.row_bytes(cfg.n_embd);
         let output_norm = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor("output_norm.weight")?)?;
@@ -232,7 +236,7 @@ impl<'a> GenericMoeRunner<'a> {
                 }
             };
 
-            let kv_bytes = cfg.max_ctx * cfg.n_kv * cfg.head_dim * 2;
+            let kv_bytes = kv_quant.cache_bytes(cfg.max_ctx, cfg.n_kv, cfg.head_dim);
             layers.push(MoeLayer {
                 attn_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_norm.weight"))?)?,
                 wq: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_q.weight"))?)?,
@@ -296,6 +300,8 @@ impl<'a> GenericMoeRunner<'a> {
             argmax_out: ctx.alloc(4)?,
             emb_raw: vec![0u8; emb_rb],
             emb_f32: vec![0.0f32; cfg.n_embd],
+            router_logits: vec![0.0f32; cfg.n_expert],
+            kv_quant,
             cfg,
             ctx,
             kernels,
@@ -330,10 +336,30 @@ impl<'a> GenericMoeRunner<'a> {
 
         for li in 0..self.cfg.n_layer {
             let l = &self.layers[li];
-            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.attn_norm.ptr, 1, ne, self.cfg.eps)?;
-            self.kernels.gemv(l.wq.qt, l.wq.buf.ptr, self.xb.ptr, self.q.ptr, q_dim, ne)?;
-            self.kernels.gemv(l.wk.qt, l.wk.buf.ptr, self.xb.ptr, self.k.ptr, kv_dim, ne)?;
-            self.kernels.gemv(l.wv.qt, l.wv.buf.ptr, self.xb.ptr, self.v.ptr, kv_dim, ne)?;
+            let qkv_dp4a = GpuKernels::is_dp4a_supported(l.wq.qt, ne)
+                && GpuKernels::is_dp4a_supported(l.wk.qt, ne)
+                && GpuKernels::is_dp4a_supported(l.wv.qt, ne);
+            if qkv_dp4a {
+                self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, l.attn_norm.ptr, ne, self.cfg.eps)?;
+                self.kernels.gemv_prequant(l.wq.qt, l.wq.buf.ptr, self.xb.ptr, self.q.ptr, q_dim, ne)?;
+                self.kernels.gemv_prequant(l.wk.qt, l.wk.buf.ptr, self.xb.ptr, self.k.ptr, kv_dim, ne)?;
+                self.kernels.gemv_prequant(l.wv.qt, l.wv.buf.ptr, self.xb.ptr, self.v.ptr, kv_dim, ne)?;
+            } else {
+                self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.attn_norm.ptr, 1, ne, self.cfg.eps)?;
+                if GpuKernels::is_dp4a_supported(l.wq.qt, ne)
+                    || GpuKernels::is_dp4a_supported(l.wk.qt, ne)
+                    || GpuKernels::is_dp4a_supported(l.wv.qt, ne)
+                {
+                    self.kernels.quantize_q8_32(self.xb.ptr, ne)?;
+                }
+                for (w, dst, rows) in [(&l.wq, self.q.ptr, q_dim), (&l.wk, self.k.ptr, kv_dim), (&l.wv, self.v.ptr, kv_dim)] {
+                    if GpuKernels::is_dp4a_supported(w.qt, ne) {
+                        self.kernels.gemv_prequant(w.qt, w.buf.ptr, self.xb.ptr, dst, rows, ne)?;
+                    } else {
+                        self.kernels.gemv(w.qt, w.buf.ptr, self.xb.ptr, dst, rows, ne)?;
+                    }
+                }
+            }
             if let Some(ref qn) = l.q_norm {
                 self.kernels.rmsnorm_f32(self.q.ptr, self.q.ptr, qn.ptr, self.cfg.n_head, self.cfg.head_dim, self.cfg.eps)?;
             }
@@ -342,29 +368,51 @@ impl<'a> GenericMoeRunner<'a> {
             }
             self.kernels.rope_f32(self.q.ptr, self.cfg.head_dim, self.cfg.n_head, pos, self.cfg.n_rot, self.cfg.rope_base, self.cfg.neox_rope)?;
             self.kernels.rope_f32(self.k.ptr, self.cfg.head_dim, self.cfg.n_kv, pos, self.cfg.n_rot, self.cfg.rope_base, self.cfg.neox_rope)?;
-            self.kernels.kv_store_f16(l.k_cache.ptr, l.v_cache.ptr, self.k.ptr, self.v.ptr, self.cfg.n_kv, self.cfg.head_dim, self.cfg.max_ctx, pos)?;
-            self.kernels.attn_decode_f16(self.attn_out.ptr, self.q.ptr, l.k_cache.ptr, l.v_cache.ptr, self.cfg.n_head, self.cfg.n_kv, self.cfg.head_dim, pos + 1, kq_scale, 0)?;
+            self.kernels.kv_store_q(self.kv_quant, l.k_cache.ptr, l.v_cache.ptr, self.k.ptr, self.v.ptr, self.cfg.n_kv, self.cfg.head_dim, self.cfg.max_ctx, pos)?;
+            self.kernels.attn_decode_q(self.kv_quant, self.attn_out.ptr, self.q.ptr, l.k_cache.ptr, l.v_cache.ptr, self.cfg.n_head, self.cfg.n_kv, self.cfg.head_dim, pos + 1, kq_scale, 0)?;
             self.kernels.gemv(l.wo.qt, l.wo.buf.ptr, self.attn_out.ptr, self.proj.ptr, ne, q_dim)?;
             self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, ne)?;
 
-            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, 1, ne, self.cfg.eps)?;
             match l.ffn {
                 LayerFfn::Dense { ref g, ref u, ref d, ff } => {
-                    self.kernels.gemv(g.qt, g.buf.ptr, self.xb.ptr, self.g_buf.ptr, ff, ne)?;
-                    self.kernels.gemv(u.qt, u.buf.ptr, self.xb.ptr, self.u_buf.ptr, ff, ne)?;
-                    self.kernels.silu_mul_f32(self.g_buf.ptr, self.g_buf.ptr, self.u_buf.ptr, ff)?;
-                    self.kernels.gemv(d.qt, d.buf.ptr, self.g_buf.ptr, self.proj.ptr, ne, ff)?;
+                    if GpuKernels::is_dp4a_supported(g.qt, ne) && GpuKernels::is_dp4a_supported(u.qt, ne) {
+                        self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, l.ffn_norm.ptr, ne, self.cfg.eps)?;
+                        self.kernels.gemv_prequant(g.qt, g.buf.ptr, self.xb.ptr, self.g_buf.ptr, ff, ne)?;
+                        self.kernels.gemv_prequant(u.qt, u.buf.ptr, self.xb.ptr, self.u_buf.ptr, ff, ne)?;
+                    } else {
+                        self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, 1, ne, self.cfg.eps)?;
+                        self.kernels.gemv(g.qt, g.buf.ptr, self.xb.ptr, self.g_buf.ptr, ff, ne)?;
+                        self.kernels.gemv(u.qt, u.buf.ptr, self.xb.ptr, self.u_buf.ptr, ff, ne)?;
+                    }
+                    if GpuKernels::is_dp4a_supported(d.qt, ff) {
+                        self.kernels.silu_mul_quant_q8_32_f32(self.g_buf.ptr, self.u_buf.ptr, ff)?;
+                        self.kernels.gemv_prequant(d.qt, d.buf.ptr, self.g_buf.ptr, self.proj.ptr, ne, ff)?;
+                    } else {
+                        self.kernels.silu_mul_f32(self.g_buf.ptr, self.g_buf.ptr, self.u_buf.ptr, ff)?;
+                        self.kernels.gemv(d.qt, d.buf.ptr, self.g_buf.ptr, self.proj.ptr, ne, ff)?;
+                    }
                     self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, ne)?;
                 }
                 LayerFfn::Moe { ref router_cpu, ref bias_cpu, ref shexp, ref disk } => {
+                    self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, 1, ne, self.cfg.eps)?;
                     self.ctx.sync_compute()?;
                     let xb_cpu = self.ctx.download_vec_f32(&self.xb, ne)?;
-                    let mut rl = vec![0.0f32; self.cfg.n_expert];
                     for e in 0..self.cfg.n_expert {
                         let row = &router_cpu[e * ne..(e + 1) * ne];
-                        rl[e] = row.iter().zip(xb_cpu.iter()).map(|(a, b)| a * b).sum();
+                        self.router_logits[e] = row.iter().zip(xb_cpu.iter()).map(|(a, b)| a * b).sum();
                     }
-                    let sel = route_topk(&rl, bias_cpu.as_deref(), false, self.cfg.n_used, self.cfg.sigmoid_gate, self.cfg.norm_topk, self.cfg.expert_scale);
+                    let sel = route_topk(&self.router_logits, bias_cpu.as_deref(), false, self.cfg.n_used, self.cfg.sigmoid_gate, self.cfg.norm_topk, self.cfg.expert_scale);
+
+                    // Pre-quantize `xb` ONCE for all routed + shared experts when dp4a is used!
+                    let shexp_gu_dp4a = shexp.as_ref().is_some_and(|(sg, su, _)| {
+                        GpuKernels::is_dp4a_supported(sg.qt, ne) || GpuKernels::is_dp4a_supported(su.qt, ne)
+                    });
+                    let exp_gu_dp4a = GpuKernels::is_dp4a_supported(disk.qg, ne) || GpuKernels::is_dp4a_supported(disk.qu, ne);
+                    let exp_d_dp4a = GpuKernels::is_dp4a_supported(disk.qd, disk.ff);
+                    if exp_gu_dp4a || shexp_gu_dp4a {
+                        self.kernels.quantize_q8_32(self.xb.ptr, ne)?;
+                    }
+                    let mut q8_xb_valid = exp_gu_dp4a || shexp_gu_dp4a;
 
                     self.acc.zero()?;
                     let tot = disk.dn_off + disk.bd;
@@ -384,18 +432,52 @@ impl<'a> GenericMoeRunner<'a> {
                                 p
                             }
                         };
-                        self.kernels.gemv(disk.qg, ptr, self.xb.ptr, self.g_buf.ptr, disk.ff, ne)?;
-                        self.kernels.gemv(disk.qu, ptr + disk.up_off as u64, self.xb.ptr, self.u_buf.ptr, disk.ff, ne)?;
-                        self.kernels.silu_mul_f32(self.g_buf.ptr, self.g_buf.ptr, self.u_buf.ptr, disk.ff)?;
-                        self.kernels.gemv(disk.qd, ptr + disk.dn_off as u64, self.g_buf.ptr, self.o_buf.ptr, ne, disk.ff)?;
+                        if exp_gu_dp4a && !q8_xb_valid {
+                            self.kernels.quantize_q8_32(self.xb.ptr, ne)?;
+                            q8_xb_valid = true;
+                        }
+                        if GpuKernels::is_dp4a_supported(disk.qg, ne) {
+                            self.kernels.gemv_prequant(disk.qg, ptr, self.xb.ptr, self.g_buf.ptr, disk.ff, ne)?;
+                        } else {
+                            self.kernels.gemv(disk.qg, ptr, self.xb.ptr, self.g_buf.ptr, disk.ff, ne)?;
+                        }
+                        if GpuKernels::is_dp4a_supported(disk.qu, ne) {
+                            self.kernels.gemv_prequant(disk.qu, ptr + disk.up_off as u64, self.xb.ptr, self.u_buf.ptr, disk.ff, ne)?;
+                        } else {
+                            self.kernels.gemv(disk.qu, ptr + disk.up_off as u64, self.xb.ptr, self.u_buf.ptr, disk.ff, ne)?;
+                        }
+                        if exp_d_dp4a {
+                            self.kernels.silu_mul_quant_q8_32_f32(self.g_buf.ptr, self.u_buf.ptr, disk.ff)?;
+                            q8_xb_valid = false; // shared _q8 buffer overwritten by ff_hid
+                            self.kernels.gemv_prequant(disk.qd, ptr + disk.dn_off as u64, self.g_buf.ptr, self.o_buf.ptr, ne, disk.ff)?;
+                        } else {
+                            self.kernels.silu_mul_f32(self.g_buf.ptr, self.g_buf.ptr, self.u_buf.ptr, disk.ff)?;
+                            self.kernels.gemv(disk.qd, ptr + disk.dn_off as u64, self.g_buf.ptr, self.o_buf.ptr, ne, disk.ff)?;
+                        }
                         self.kernels.axpy_f32(self.acc.ptr, self.acc.ptr, self.o_buf.ptr, w, ne)?;
                     }
                     if let Some((ref sg, ref su, ref sd)) = shexp {
                         let sff = sg.rows;
-                        self.kernels.gemv(sg.qt, sg.buf.ptr, self.xb.ptr, self.g_buf.ptr, sff, ne)?;
-                        self.kernels.gemv(su.qt, su.buf.ptr, self.xb.ptr, self.u_buf.ptr, sff, ne)?;
-                        self.kernels.silu_mul_f32(self.g_buf.ptr, self.g_buf.ptr, self.u_buf.ptr, sff)?;
-                        self.kernels.gemv(sd.qt, sd.buf.ptr, self.g_buf.ptr, self.o_buf.ptr, ne, sff)?;
+                        if shexp_gu_dp4a && !q8_xb_valid {
+                            self.kernels.quantize_q8_32(self.xb.ptr, ne)?;
+                        }
+                        if GpuKernels::is_dp4a_supported(sg.qt, ne) {
+                            self.kernels.gemv_prequant(sg.qt, sg.buf.ptr, self.xb.ptr, self.g_buf.ptr, sff, ne)?;
+                        } else {
+                            self.kernels.gemv(sg.qt, sg.buf.ptr, self.xb.ptr, self.g_buf.ptr, sff, ne)?;
+                        }
+                        if GpuKernels::is_dp4a_supported(su.qt, ne) {
+                            self.kernels.gemv_prequant(su.qt, su.buf.ptr, self.xb.ptr, self.u_buf.ptr, sff, ne)?;
+                        } else {
+                            self.kernels.gemv(su.qt, su.buf.ptr, self.xb.ptr, self.u_buf.ptr, sff, ne)?;
+                        }
+                        if GpuKernels::is_dp4a_supported(sd.qt, sff) {
+                            self.kernels.silu_mul_quant_q8_32_f32(self.g_buf.ptr, self.u_buf.ptr, sff)?;
+                            self.kernels.gemv_prequant(sd.qt, sd.buf.ptr, self.g_buf.ptr, self.o_buf.ptr, ne, sff)?;
+                        } else {
+                            self.kernels.silu_mul_f32(self.g_buf.ptr, self.g_buf.ptr, self.u_buf.ptr, sff)?;
+                            self.kernels.gemv(sd.qt, sd.buf.ptr, self.g_buf.ptr, self.o_buf.ptr, ne, sff)?;
+                        }
                         self.kernels.add_f32(self.acc.ptr, self.acc.ptr, self.o_buf.ptr, ne)?;
                     }
                     self.kernels.add_f32(self.x.ptr, self.x.ptr, self.acc.ptr, ne)?;
@@ -404,8 +486,13 @@ impl<'a> GenericMoeRunner<'a> {
         }
 
         if compute_logits {
-            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, self.output_norm.ptr, 1, ne, self.cfg.eps)?;
-            self.kernels.gemv(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.cfg.vocab, ne)?;
+            if GpuKernels::is_dp4a_supported(self.output.qt, ne) {
+                self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, self.output_norm.ptr, ne, self.cfg.eps)?;
+                self.kernels.gemv_prequant(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.cfg.vocab, ne)?;
+            } else {
+                self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, self.output_norm.ptr, 1, ne, self.cfg.eps)?;
+                self.kernels.gemv(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.cfg.vocab, ne)?;
+            }
         }
         Ok(())
     }

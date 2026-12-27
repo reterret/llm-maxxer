@@ -5,6 +5,7 @@
 use crate::diagnostics::{run_bench, run_doctor, run_kernel_oracles, DoctorReport, GuiBenchReport, OracleResult};
 use eframe::egui;
 use lmx_core::planner::{current_rss_bytes, peak_rss_bytes};
+use lmx_core::KvQuant;
 use lmx_cuda::{CudaContext, GpuKernels};
 use lmx_io::ChatMessage;
 use lmx_models::{Engine, GenStats, RunOptions, SamplerConfig};
@@ -32,6 +33,7 @@ pub struct LoadedModelInfo {
     pub rss_mb: f64,
     pub ram_cap_mb: u64,
     pub max_ctx: usize,
+    pub kv_quant: KvQuant,
     pub unbuffered: bool,
     pub is_hybrid: bool,
 }
@@ -249,7 +251,7 @@ fn run_cuda_session(
     cancel: &Arc<AtomicBool>,
     egui_ctx: &egui::Context,
 ) -> SessionExit {
-    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Initializing CUDA device {device} & JIT-compiling 59 PTX kernels...")));
+    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Initializing CUDA device {device} & JIT-compiling 67 PTX kernels...")));
     let cuda_ctx = match CudaContext::new(device) {
         Ok(c) => c,
         Err(e) => {
@@ -272,7 +274,7 @@ fn run_cuda_session(
         }
     };
     let jit_ms = t_jit.elapsed().as_secs_f64() * 1000.0;
-    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Ready — {} (59 PTX kernels in {jit_ms:.1} ms)", cuda_ctx.info.name)));
+    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Ready — {} (67 PTX kernels in {jit_ms:.1} ms)", cuda_ctx.info.name)));
 
     let mut engine: Option<Engine<'_>> = None;
     let mut server: Option<(TcpListener, String, u64)> = None;
@@ -410,6 +412,7 @@ fn run_cuda_session(
                             rss_mb: current_rss_bytes() as f64 / (1024.0 * 1024.0),
                             ram_cap_mb: opts.ram_cap_mb,
                             max_ctx: opts.max_ctx,
+                            kv_quant: opts.kv_quant,
                             unbuffered: opts.direct_io,
                             is_hybrid,
                         };

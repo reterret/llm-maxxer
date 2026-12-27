@@ -3,7 +3,7 @@
 use lmx_core::math::{apply_rope_head, l2_norm_inplace, relu_sqr, rmsnorm, sigmoid, silu, softmax_inplace, softplus};
 use lmx_core::planner::{current_rss_bytes, format_bytes, peak_rss_bytes, system_ram_bytes, MemoryTierPlan, TierConfig};
 use lmx_core::quant::{dot_quant_f32, f16_to_f32, f32_to_f16};
-use lmx_core::QuantType;
+use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{run_gpu_benchmarks, CudaContext, GpuKernels};
 use lmx_io::{ChatMessage, DirectFileReader, GgufFile};
 use lmx_models::{Engine, GenStats, RunOptions, SamplerConfig};
@@ -38,6 +38,7 @@ OPTIONS:
   --top-p <F>              Top-P nucleus filter (default: 0.95)
   --repeat-penalty <F>     Repeat penalty (default: 1.0 = disabled for fast greedy)
   --ctx <N>                Max context length (default: 8192)
+  --kv <TYPE>              KV cache quant: f16 | q8_0 | q4_0 (default: f16)
   --vram-mb <N>            VRAM budget in MiB (default: 10600)
   --ram-cap-mb <N>         Hard host RAM pool ceiling in MiB (default: 512)
   --chat                   Apply model chat template in `run`
@@ -95,7 +96,7 @@ fn cmd_doctor(device: i32) -> Result<(), String> {
     }
     let t0 = Instant::now();
     let _k = GpuKernels::compile(&ctx)?;
-    println!("PTX JIT  : 59 clean-room kernels compiled in {:.1} ms (zero nvcc!)", t0.elapsed().as_secs_f64() * 1000.0);
+    println!("PTX JIT  : 67 clean-room kernels compiled in {:.1} ms (zero nvcc!)", t0.elapsed().as_secs_f64() * 1000.0);
     Ok(())
 }
 
@@ -512,6 +513,42 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
             }
         }
         check_close("attn_mqa_256", &ctx.download_vec_f32(&dao, nh * hd)?, &want_ao, 5e-3)?;
+
+        // Quantized KV cache oracles (Q8_0 & Q4_0, both seq_len and dpos, with GQA + SWA window!)
+        for kvq in [KvQuant::Q8_0, KvQuant::Q4_0] {
+            let max_c = 16usize;
+            let kb = kvq.cache_bytes(max_c, nk, hd);
+            let kc_q = ctx.alloc(kb)?;
+            let vc_q = ctx.alloc(kb)?;
+            let d_pos = ctx.alloc(4)?;
+            for p in 0..sq {
+                let dk = ctx.upload_vec_f32(&(0..hd).map(|i| ((i + p * 31) as f32 * 0.07).sin()).collect::<Vec<_>>())?;
+                let dv = ctx.upload_vec_f32(&(0..hd).map(|i| ((i + p * 19) as f32 * 0.11).cos()).collect::<Vec<_>>())?;
+                k.kv_store_q(kvq, kc_q.ptr, vc_q.ptr, dk.ptr, dv.ptr, nk, hd, max_c, p)?;
+            }
+            let tol = if kvq == KvQuant::Q8_0 { 2.5e-2 } else { 2.5e-1 };
+            let out_q = ctx.alloc(nh * hd * 4)?;
+            k.attn_decode_q(kvq, out_q.ptr, dq.ptr, kc_q.ptr, vc_q.ptr, nh, nk, hd, sq, sc, 0)?;
+            check_close(&format!("attn_decode_{}", kvq.label()), &ctx.download_vec_f32(&out_q, nh * hd)?, &want_ao, tol)?;
+
+            // dpos path check (must match seq_len path bit-close!)
+            let kc_d = ctx.alloc(kb)?;
+            let vc_d = ctx.alloc(kb)?;
+            for p in 0..sq {
+                let dk = ctx.upload_vec_f32(&(0..hd).map(|i| ((i + p * 31) as f32 * 0.07).sin()).collect::<Vec<_>>())?;
+                let dv = ctx.upload_vec_f32(&(0..hd).map(|i| ((i + p * 19) as f32 * 0.11).cos()).collect::<Vec<_>>())?;
+                ctx.upload_sync(d_pos.ptr, &(p as u32).to_le_bytes())?;
+                k.kv_store_dpos_q(kvq, kc_d.ptr, vc_d.ptr, dk.ptr, dv.ptr, nk, hd, max_c, d_pos.ptr)?;
+            }
+            let out_d = ctx.alloc(nh * hd * 4)?;
+            k.attn_decode_dpos_q(kvq, out_d.ptr, dq.ptr, kc_d.ptr, vc_d.ptr, nh, nk, hd, d_pos.ptr, sc, 0)?;
+            check_close(
+                &format!("attn_decode_dpos_{}", kvq.label()),
+                &ctx.download_vec_f32(&out_d, nh * hd)?,
+                &ctx.download_vec_f32(&out_q, nh * hd)?,
+                1e-5,
+            )?;
+        }
 
         // Big GEMV shapes
         for (qt, r, c) in [
@@ -1020,6 +1057,10 @@ fn run_main() -> Result<(), String> {
     let vram_mb: u64 = flag_val(rest, &["--vram-mb"]).and_then(|v| v.parse().ok()).unwrap_or(10_600);
     let ram_cap_mb: u64 = flag_val(rest, &["--ram-cap-mb"]).and_then(|v| v.parse().ok()).unwrap_or(512);
     let max_ctx: usize = flag_val(rest, &["--ctx"]).and_then(|v| v.parse().ok()).unwrap_or(8192);
+    let kv_quant: KvQuant = match flag_val(rest, &["--kv", "--kv-quant"]) {
+        Some(v) => KvQuant::parse(&v)?,
+        None => KvQuant::F16,
+    };
     let direct_io = !has_flag(rest, &["--no-direct-io"]);
     let as_json = has_flag(rest, &["--json"]);
 
@@ -1043,7 +1084,7 @@ fn run_main() -> Result<(), String> {
 
             let ctx = CudaContext::new(device)?;
             let kernels = GpuKernels::compile(&ctx)?;
-            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io };
+            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io, kv_quant };
             let t_load = Instant::now();
             let mut engine = Engine::load(&ctx, &kernels, &model, opts)?;
             eprintln!("Loaded in {:.2}s: {}", t_load.elapsed().as_secs_f64(), engine.summary());
@@ -1080,7 +1121,7 @@ fn run_main() -> Result<(), String> {
             let temp: f32 = flag_val(rest, &["--temp"]).and_then(|v| v.parse().ok()).unwrap_or(0.6);
             let ctx = CudaContext::new(device)?;
             let kernels = GpuKernels::compile(&ctx)?;
-            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io };
+            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io, kv_quant };
             let mut engine = Engine::load(&ctx, &kernels, &model, opts)?;
             println!("LLM Maxxer Chat — {}", engine.summary());
             println!("Type 'exit' to quit.\n");
@@ -1122,7 +1163,7 @@ fn run_main() -> Result<(), String> {
             let port: u16 = flag_val(rest, &["--port"]).and_then(|v| v.parse().ok()).unwrap_or(8080);
             let ctx = CudaContext::new(device)?;
             let kernels = GpuKernels::compile(&ctx)?;
-            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io };
+            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io, kv_quant };
             let mut engine = Engine::load(&ctx, &kernels, &model, opts)?;
             cmd_serve(&mut engine, &host, port)
         }

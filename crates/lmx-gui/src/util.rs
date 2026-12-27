@@ -1,6 +1,7 @@
 //! Shared pure-CPU utilities: universal `<think>`/`[THINK]` stream splitter,
 //! smart GGUF model auto-discovery (skips test/imatrix/empty files), and zero-VRAM inspector.
 
+use lmx_core::KvQuant;
 use lmx_io::GgufFile;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -88,34 +89,41 @@ impl InspectReport {
         self.trunk_bytes.saturating_sub(self.embd_nvme_bytes)
     }
 
-    /// Exact f16 K+V cache bytes allocated for a given `max_ctx`.
-    pub fn kv_bytes_for_ctx(&self, ctx: usize) -> u64 {
-        (self.n_layers as u64)
-            .saturating_mul(2)
-            .saturating_mul(self.n_kv as u64)
-            .saturating_mul(self.head_dim as u64)
-            .saturating_mul(ctx as u64)
-            .saturating_mul(2)
+    /// Exact K+V cache bytes allocated for a given `max_ctx` and `KvQuant` mode.
+    pub fn kv_bytes_for_ctx(&self, ctx: usize, kv_quant: KvQuant) -> u64 {
+        kv_quant.total_kv_bytes(self.n_layers, ctx, self.n_kv, self.head_dim)
     }
 
     /// Estimated total GPU VRAM for dense/full-VRAM models including ~220 MiB CUDA scratch.
-    pub fn est_gpu_bytes(&self, ctx: usize) -> u64 {
+    pub fn est_gpu_bytes(&self, ctx: usize, kv_quant: KvQuant) -> u64 {
         const SCRATCH_BYTES: u64 = 220 * 1024 * 1024;
         self.gpu_trunk_bytes()
             .saturating_add(self.expert_total_bytes)
-            .saturating_add(self.kv_bytes_for_ctx(ctx))
+            .saturating_add(self.kv_bytes_for_ctx(ctx, kv_quant))
             .saturating_add(SCRATCH_BYTES)
     }
 
     /// Safe default context length tuned to avoid WDDM VRAM paging on 12 GiB desktop GPUs.
     pub fn recommended_ctx(&self) -> usize {
+        self.recommended_ctx_for(KvQuant::F16)
+    }
+
+    pub fn recommended_ctx_for(&self, kv_quant: KvQuant) -> usize {
         const GIB: u64 = 1024 * 1024 * 1024;
         let gpu_trunk = self.gpu_trunk_bytes();
         if self.expert_count == 0 {
             if gpu_trunk >= 8 * GIB + GIB / 2 {
-                1024
+                match kv_quant.effective_for(self.head_dim) {
+                    KvQuant::F16 => 1024,
+                    KvQuant::Q8_0 => 2048,
+                    KvQuant::Q4_0 => 4096,
+                }
             } else if gpu_trunk >= 7 * GIB {
-                2048
+                match kv_quant.effective_for(self.head_dim) {
+                    KvQuant::F16 => 2048,
+                    KvQuant::Q8_0 => 4096,
+                    KvQuant::Q4_0 => 8192,
+                }
             } else if gpu_trunk >= 5 * GIB {
                 4096
             } else {
@@ -482,8 +490,12 @@ mod tests {
             expert_slot_bytes: 0,
         };
         assert_eq!(muse.gpu_trunk_bytes(), (10_145 - 422) * 1024 * 1024);
-        assert_eq!(muse.kv_bytes_for_ctx(8192), 52 * 2 * 2 * 256 * 8192 * 2);
+        assert_eq!(muse.kv_bytes_for_ctx(8192, KvQuant::F16), 52 * 2 * 2 * 256 * 8192 * 2);
+        assert!(muse.kv_bytes_for_ctx(8192, KvQuant::Q4_0) < muse.kv_bytes_for_ctx(8192, KvQuant::Q8_0));
+        assert!(muse.kv_bytes_for_ctx(8192, KvQuant::Q8_0) < muse.kv_bytes_for_ctx(8192, KvQuant::F16));
         assert_eq!(muse.recommended_ctx(), 1024);
+        assert_eq!(muse.recommended_ctx_for(KvQuant::Q8_0), 2048);
+        assert_eq!(muse.recommended_ctx_for(KvQuant::Q4_0), 4096);
         assert_eq!(format_ctx(512), "512");
         assert_eq!(format_ctx(1024), "1K");
         assert_eq!(format_ctx(8192), "8K");

@@ -9,7 +9,7 @@
 
 use crate::dense::{load_tensor_f32_to_gpu, load_tensor_to_gpu, GpuWeight};
 use lmx_core::quant::dequantize_row;
-use lmx_core::QuantType;
+use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{CudaContext, CudaGraph, GpuBuf, GpuKernels, PinnedBuf};
 use lmx_io::{DirectFileReader, GgufFile, GgufValue};
 use std::sync::Arc;
@@ -124,6 +124,7 @@ pub struct MuseGlimmerRunner<'a> {
     d_pos: GpuBuf<'a>,
     embd_pinned: PinnedBuf<'a>,
     use_graphs: bool,
+    kv_quant: KvQuant,
     graph_prefill: Option<CudaGraph<'a>>,
     graph_decode: Option<CudaGraph<'a>>,
 }
@@ -151,8 +152,10 @@ impl<'a> MuseGlimmerRunner<'a> {
         gguf: &GgufFile,
         readers: Vec<Arc<DirectFileReader>>,
         max_ctx: usize,
+        kv_quant: KvQuant,
     ) -> Result<Self, String> {
         let cfg = MuseGlimmerConfig::from_gguf(gguf, max_ctx)?;
+        let kv_quant = kv_quant.effective_for(cfg.head_dim);
 
         let embd_t = gguf.require_tensor("token_embd.weight")?;
         let embd_qt = embd_t.require_quant()?;
@@ -165,7 +168,7 @@ impl<'a> MuseGlimmerRunner<'a> {
         let output_norm = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor("output_norm.weight")?)?;
         let output = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor("output.weight")?)?;
 
-        let kv_bytes = cfg.max_ctx * cfg.n_kv * cfg.head_dim * 2;
+        let kv_bytes = kv_quant.cache_bytes(cfg.max_ctx, cfg.n_kv, cfg.head_dim);
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
@@ -220,6 +223,7 @@ impl<'a> MuseGlimmerRunner<'a> {
             d_pos: ctx.alloc(4)?,
             embd_pinned: ctx.alloc_pinned(cfg.n_embd * 4 + 16)?,
             use_graphs: ctx.supports_graphs() && std::env::var("LMX_NO_GRAPH").is_err(),
+            kv_quant,
             graph_prefill: None,
             graph_decode: None,
             cfg,
@@ -271,36 +275,70 @@ impl<'a> MuseGlimmerRunner<'a> {
                 }
             }
 
-            // Fused per-head QK-norm + optional NORM RoPE + f16 KV store (replaces 5 launches/layer!)
-            self.kernels.qkv_norm_rope_kv_dpos_f32(
-                self.q.ptr,
-                self.k.ptr,
-                self.v.ptr,
-                l.q_norm.ptr,
-                l.k_norm.ptr,
-                l.k_cache.ptr,
-                l.v_cache.ptr,
-                self.cfg.n_head,
-                self.cfg.n_kv,
-                self.cfg.head_dim,
-                self.d_pos.ptr,
-                self.cfg.rope_base,
-                self.cfg.rms_eps,
-                use_swa,
-            )?;
             let win = if use_swa { self.cfg.swa_window } else { 0 };
-            self.kernels.attn_decode_dpos_f16(
-                self.attn_out.ptr,
-                self.q.ptr,
-                l.k_cache.ptr,
-                l.v_cache.ptr,
-                self.cfg.n_head,
-                self.cfg.n_kv,
-                self.cfg.head_dim,
-                self.d_pos.ptr,
-                attn_scale,
-                win,
-            )?;
+            if self.kv_quant == KvQuant::F16 {
+                // Fused per-head QK-norm + optional NORM RoPE + f16 KV store (replaces 5 launches/layer!)
+                self.kernels.qkv_norm_rope_kv_dpos_f32(
+                    self.q.ptr,
+                    self.k.ptr,
+                    self.v.ptr,
+                    l.q_norm.ptr,
+                    l.k_norm.ptr,
+                    l.k_cache.ptr,
+                    l.v_cache.ptr,
+                    self.cfg.n_head,
+                    self.cfg.n_kv,
+                    self.cfg.head_dim,
+                    self.d_pos.ptr,
+                    self.cfg.rope_base,
+                    self.cfg.rms_eps,
+                    use_swa,
+                )?;
+                self.kernels.attn_decode_dpos_f16(
+                    self.attn_out.ptr,
+                    self.q.ptr,
+                    l.k_cache.ptr,
+                    l.v_cache.ptr,
+                    self.cfg.n_head,
+                    self.cfg.n_kv,
+                    self.cfg.head_dim,
+                    self.d_pos.ptr,
+                    attn_scale,
+                    win,
+                )?;
+            } else {
+                // Quantized KV path (q8_0 / q4_0) — still CUDA-Graph captured via d_pos!
+                self.kernels.rmsnorm_f32(self.q.ptr, self.q.ptr, l.q_norm.ptr, self.cfg.n_head, self.cfg.head_dim, self.cfg.rms_eps)?;
+                self.kernels.rmsnorm_f32(self.k.ptr, self.k.ptr, l.k_norm.ptr, self.cfg.n_kv, self.cfg.head_dim, self.cfg.rms_eps)?;
+                if use_swa {
+                    self.kernels.rope_dpos_f32(self.q.ptr, self.cfg.head_dim, self.cfg.n_head, self.d_pos.ptr, self.cfg.head_dim, self.cfg.rope_base, false)?;
+                    self.kernels.rope_dpos_f32(self.k.ptr, self.cfg.head_dim, self.cfg.n_kv, self.d_pos.ptr, self.cfg.head_dim, self.cfg.rope_base, false)?;
+                }
+                self.kernels.kv_store_dpos_q(
+                    self.kv_quant,
+                    l.k_cache.ptr,
+                    l.v_cache.ptr,
+                    self.k.ptr,
+                    self.v.ptr,
+                    self.cfg.n_kv,
+                    self.cfg.head_dim,
+                    self.cfg.max_ctx,
+                    self.d_pos.ptr,
+                )?;
+                self.kernels.attn_decode_dpos_q(
+                    self.kv_quant,
+                    self.attn_out.ptr,
+                    self.q.ptr,
+                    l.k_cache.ptr,
+                    l.v_cache.ptr,
+                    self.cfg.n_head,
+                    self.cfg.n_kv,
+                    self.cfg.head_dim,
+                    self.d_pos.ptr,
+                    attn_scale,
+                    win,
+                )?;
+            }
 
             // Fused output gate + Q8_32 quant -> wo
             if is_dp4a_qt(l.wo.qt, l.wo.cols) {

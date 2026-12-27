@@ -9,7 +9,7 @@
 use crate::dense::{load_tensor_as_f32_vec, load_tensor_f32_to_gpu, load_tensor_to_gpu, GpuWeight};
 use lmx_core::math::{rmsnorm, route_topk, sigmoid, silu, softplus};
 use lmx_core::quant::dequantize_row;
-use lmx_core::QuantType;
+use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{CudaContext, GpuBuf, GpuKernels, VramExpertPool, VramPoolStats};
 use lmx_io::{BoundedRamPool, CacheKey, CacheStats, DirectFileReader, GgufFile, TensorInfo};
 use std::sync::Arc;
@@ -314,6 +314,12 @@ pub struct Qwen4Runner<'a> {
     streams_cpu: Vec<f32>,
     tmp_embd: Vec<f32>,
     emb_raw: Vec<u8>,
+    tmp_r_logits: Vec<f32>,
+    tmp_g_vec: Vec<f32>,
+    tmp_b_vec: Vec<f32>,
+    tmp_q_split: Vec<f32>,
+    tmp_g_split: Vec<f32>,
+    kv_quant: KvQuant,
     pub total_moe_experts: usize,
     pub vram_preload_experts: usize,
 }
@@ -343,10 +349,12 @@ impl<'a> Qwen4Runner<'a> {
         gguf: &GgufFile,
         readers: Vec<Arc<DirectFileReader>>,
         max_ctx: usize,
+        kv_quant: KvQuant,
         vram_budget_bytes: u64,
         ram_cap_bytes: u64,
     ) -> Result<Self, String> {
         let cfg = Qwen4Config::from_gguf(gguf, max_ctx)?;
+        let kv_quant = kv_quant.effective_for(cfg.head_dim);
         let emb_info = gguf.require_tensor("token_embd.weight")?.clone();
         let emb_rb = emb_info.require_quant()?.row_bytes(cfg.n_embd);
 
@@ -408,7 +416,7 @@ impl<'a> Qwen4Runner<'a> {
                     channels,
                 }
             } else {
-                let kv_bytes = cfg.max_ctx * cfg.n_kv * cfg.head_dim * 2;
+                let kv_bytes = kv_quant.cache_bytes(cfg.max_ctx, cfg.n_kv, cfg.head_dim);
                 Qwen4Mixer::Qsa {
                     wq_gate: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_q.weight"))?)?,
                     wk: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_k.weight"))?)?,
@@ -532,6 +540,12 @@ impl<'a> Qwen4Runner<'a> {
             streams_cpu: vec![0.0f32; hc_dim],
             tmp_embd: vec![0.0f32; cfg.n_embd],
             emb_raw: vec![0u8; emb_rb],
+            tmp_r_logits: vec![0.0f32; cfg.n_expert],
+            tmp_g_vec: vec![0.0f32; cfg.ssm_v_heads],
+            tmp_b_vec: vec![0.0f32; cfg.ssm_v_heads],
+            tmp_q_split: vec![0.0f32; q_dim],
+            tmp_g_split: vec![0.0f32; q_dim],
+            kv_quant,
             ple_hist: vec![0.0f32; hist_len * hc_dim],
             token_history: Vec::new(),
             cfg,
@@ -757,8 +771,21 @@ impl<'a> Qwen4Runner<'a> {
                     ref ssm_state,
                     channels,
                 } => {
-                    self.kernels.gemv(wqkv.qt, wqkv.buf.ptr, self.cur.ptr, self.qkv_raw.ptr, channels, ne)?;
-                    self.kernels.gemv(wgate.qt, wgate.buf.ptr, self.cur.ptr, self.z_buf.ptr, self.cfg.ssm_d_inner, ne)?;
+                    let any_dn_dp4a = GpuKernels::is_dp4a_supported(wqkv.qt, ne)
+                        || GpuKernels::is_dp4a_supported(wgate.qt, ne);
+                    if any_dn_dp4a {
+                        self.kernels.quantize_q8_32(self.cur.ptr, ne)?;
+                    }
+                    if GpuKernels::is_dp4a_supported(wqkv.qt, ne) {
+                        self.kernels.gemv_prequant(wqkv.qt, wqkv.buf.ptr, self.cur.ptr, self.qkv_raw.ptr, channels, ne)?;
+                    } else {
+                        self.kernels.gemv(wqkv.qt, wqkv.buf.ptr, self.cur.ptr, self.qkv_raw.ptr, channels, ne)?;
+                    }
+                    if GpuKernels::is_dp4a_supported(wgate.qt, ne) {
+                        self.kernels.gemv_prequant(wgate.qt, wgate.buf.ptr, self.cur.ptr, self.z_buf.ptr, self.cfg.ssm_d_inner, ne)?;
+                    } else {
+                        self.kernels.gemv(wgate.qt, wgate.buf.ptr, self.cur.ptr, self.z_buf.ptr, self.cfg.ssm_d_inner, ne)?;
+                    }
                     self.kernels.conv1d_silu_step_f32(
                         self.qkv_conv.ptr,
                         conv_state.ptr,
@@ -774,18 +801,16 @@ impl<'a> Qwen4Runner<'a> {
                     self.kernels.l2norm_heads_f32(q_ptr, self.cfg.ssm_d_state, self.cfg.ssm_k_heads, self.cfg.eps)?;
                     self.kernels.l2norm_heads_f32(k_ptr, self.cfg.ssm_d_state, self.cfg.ssm_k_heads, self.cfg.eps)?;
 
-                    let mut g_vec = vec![0.0f32; self.cfg.ssm_v_heads];
-                    let mut b_vec = vec![0.0f32; self.cfg.ssm_v_heads];
                     for hi in 0..self.cfg.ssm_v_heads {
                         let a_row = &alpha_cpu[hi * ne..(hi + 1) * ne];
                         let b_row = &beta_cpu[hi * ne..(hi + 1) * ne];
                         let ad: f32 = a_row.iter().zip(mixed.iter()).map(|(a, b)| a * b).sum();
                         let bd: f32 = b_row.iter().zip(mixed.iter()).map(|(a, b)| a * b).sum();
-                        g_vec[hi] = softplus(ad + dt_bias_cpu[hi]) * ssm_a_cpu[hi];
-                        b_vec[hi] = sigmoid(bd);
+                        self.tmp_g_vec[hi] = softplus(ad + dt_bias_cpu[hi]) * ssm_a_cpu[hi];
+                        self.tmp_b_vec[hi] = sigmoid(bd);
                     }
-                    let gb = unsafe { std::slice::from_raw_parts(g_vec.as_ptr() as *const u8, g_vec.len() * 4) };
-                    let bb = unsafe { std::slice::from_raw_parts(b_vec.as_ptr() as *const u8, b_vec.len() * 4) };
+                    let gb = unsafe { std::slice::from_raw_parts(self.tmp_g_vec.as_ptr() as *const u8, self.tmp_g_vec.len() * 4) };
+                    let bb = unsafe { std::slice::from_raw_parts(self.tmp_b_vec.as_ptr() as *const u8, self.tmp_b_vec.len() * 4) };
                     self.ctx.upload_sync(self.gdn_g.ptr, gb)?;
                     self.ctx.upload_sync(self.gdn_beta.ptr, bb)?;
 
@@ -830,29 +855,37 @@ impl<'a> Qwen4Runner<'a> {
                     ref k_cache,
                     ref v_cache,
                 } => {
-                    self.kernels.gemv(wq_gate.qt, wq_gate.buf.ptr, self.cur.ptr, self.q_full.ptr, q_dim * 2, ne)?;
-                    self.kernels.gemv(wk.qt, wk.buf.ptr, self.cur.ptr, self.k_buf.ptr, kv_dim, ne)?;
-                    self.kernels.gemv(wv.qt, wv.buf.ptr, self.cur.ptr, self.v_buf.ptr, kv_dim, ne)?;
+                    let any_qsa_dp4a = GpuKernels::is_dp4a_supported(wq_gate.qt, ne)
+                        || GpuKernels::is_dp4a_supported(wk.qt, ne)
+                        || GpuKernels::is_dp4a_supported(wv.qt, ne);
+                    if any_qsa_dp4a {
+                        self.kernels.quantize_q8_32(self.cur.ptr, ne)?;
+                    }
+                    for (w, dst, rows) in [(wq_gate, self.q_full.ptr, q_dim * 2), (wk, self.k_buf.ptr, kv_dim), (wv, self.v_buf.ptr, kv_dim)] {
+                        if GpuKernels::is_dp4a_supported(w.qt, ne) {
+                            self.kernels.gemv_prequant(w.qt, w.buf.ptr, self.cur.ptr, dst, rows, ne)?;
+                        } else {
+                            self.kernels.gemv(w.qt, w.buf.ptr, self.cur.ptr, dst, rows, ne)?;
+                        }
+                    }
                     self.ctx.sync_compute()?;
-                    // Split interleaved [q_head, gate_head] pairs per head.
+                    // Split interleaved [q_head, gate_head] pairs per head (reusing preallocated buffers).
                     let qf = self.ctx.download_vec_f32(&self.q_full, q_dim * 2)?;
-                    let mut q_s = vec![0.0f32; q_dim];
-                    let mut g_s = vec![0.0f32; q_dim];
                     let hd = self.cfg.head_dim;
                     for hi in 0..self.cfg.n_head {
-                        q_s[hi * hd..(hi + 1) * hd].copy_from_slice(&qf[hi * hd * 2..hi * hd * 2 + hd]);
-                        g_s[hi * hd..(hi + 1) * hd].copy_from_slice(&qf[hi * hd * 2 + hd..(hi + 1) * hd * 2]);
+                        self.tmp_q_split[hi * hd..(hi + 1) * hd].copy_from_slice(&qf[hi * hd * 2..hi * hd * 2 + hd]);
+                        self.tmp_g_split[hi * hd..(hi + 1) * hd].copy_from_slice(&qf[hi * hd * 2 + hd..(hi + 1) * hd * 2]);
                     }
-                    let qb = unsafe { std::slice::from_raw_parts(q_s.as_ptr() as *const u8, q_dim * 4) };
-                    let gb = unsafe { std::slice::from_raw_parts(g_s.as_ptr() as *const u8, q_dim * 4) };
+                    let qb = unsafe { std::slice::from_raw_parts(self.tmp_q_split.as_ptr() as *const u8, q_dim * 4) };
+                    let gb = unsafe { std::slice::from_raw_parts(self.tmp_g_split.as_ptr() as *const u8, q_dim * 4) };
                     self.ctx.upload_sync(self.q_only.ptr, qb)?;
                     self.ctx.upload_sync(self.q_gate.ptr, gb)?;
                     self.kernels.rmsnorm_f32(self.q_only.ptr, self.q_only.ptr, q_norm.ptr, self.cfg.n_head, hd, self.cfg.eps)?;
                     self.kernels.rmsnorm_f32(self.k_buf.ptr, self.k_buf.ptr, k_norm.ptr, self.cfg.n_kv, hd, self.cfg.eps)?;
                     self.kernels.rope_f32(self.q_only.ptr, hd, self.cfg.n_head, pos, self.cfg.n_rot, self.cfg.rope_base, true)?;
                     self.kernels.rope_f32(self.k_buf.ptr, hd, self.cfg.n_kv, pos, self.cfg.n_rot, self.cfg.rope_base, true)?;
-                    self.kernels.kv_store_f16(k_cache.ptr, v_cache.ptr, self.k_buf.ptr, self.v_buf.ptr, self.cfg.n_kv, hd, self.cfg.max_ctx, pos)?;
-                    self.kernels.attn_decode_f16(self.attn_out.ptr, self.q_only.ptr, k_cache.ptr, v_cache.ptr, self.cfg.n_head, self.cfg.n_kv, hd, pos + 1, kq_scale, 0)?;
+                    self.kernels.kv_store_q(self.kv_quant, k_cache.ptr, v_cache.ptr, self.k_buf.ptr, self.v_buf.ptr, self.cfg.n_kv, hd, self.cfg.max_ctx, pos)?;
+                    self.kernels.attn_decode_q(self.kv_quant, self.attn_out.ptr, self.q_only.ptr, k_cache.ptr, v_cache.ptr, self.cfg.n_head, self.cfg.n_kv, hd, pos + 1, kq_scale, 0)?;
                     self.kernels.sigmoid_mul_f32(self.attn_out.ptr, self.attn_out.ptr, self.q_gate.ptr, q_dim)?;
                     self.kernels.gemv(wo.qt, wo.buf.ptr, self.attn_out.ptr, self.proj.ptr, ne, q_dim)?;
                 }
@@ -867,12 +900,21 @@ impl<'a> Qwen4Runner<'a> {
             let fb = unsafe { std::slice::from_raw_parts(ffn_in.as_ptr() as *const u8, ne * 4) };
             self.ctx.upload_sync(self.cur.ptr, fb)?;
 
-            let mut r_logits = vec![0.0f32; self.cfg.n_expert];
             for e in 0..self.cfg.n_expert {
                 let row = &l.router_cpu[e * ne..(e + 1) * ne];
-                r_logits[e] = row.iter().zip(ffn_in.iter()).map(|(a, b)| a * b).sum();
+                self.tmp_r_logits[e] = row.iter().zip(ffn_in.iter()).map(|(a, b)| a * b).sum();
             }
-            let selected = route_topk(&r_logits, None, true, self.cfg.n_used, false, true, self.cfg.expert_scale);
+            let selected = route_topk(&self.tmp_r_logits, None, true, self.cfg.n_used, false, true, self.cfg.expert_scale);
+
+            let exp_gu_dp4a = GpuKernels::is_dp4a_supported(l.disk.qt_gate, ne) || GpuKernels::is_dp4a_supported(l.disk.qt_up, ne);
+            let exp_d_dp4a = GpuKernels::is_dp4a_supported(l.disk.qt_down, l.disk.ff);
+            let shexp_gu_dp4a = l.shexp_gate.as_ref().is_some_and(|sg| GpuKernels::is_dp4a_supported(sg.qt, ne))
+                || l.shexp_up.as_ref().is_some_and(|su| GpuKernels::is_dp4a_supported(su.qt, ne));
+            let mut q8_cur_valid = false;
+            if exp_gu_dp4a || shexp_gu_dp4a {
+                self.kernels.quantize_q8_32(self.cur.ptr, ne)?;
+                q8_cur_valid = true;
+            }
 
             self.moe_acc.zero()?;
             let total_slot = l.disk.slot_down_off + l.disk.bytes_down;
@@ -892,19 +934,53 @@ impl<'a> Qwen4Runner<'a> {
                         ptr
                     }
                 };
-                self.kernels.gemv(l.disk.qt_gate, slot_ptr, self.cur.ptr, self.exp_g.ptr, l.disk.ff, ne)?;
-                self.kernels.gemv(l.disk.qt_up, slot_ptr + l.disk.slot_up_off as u64, self.cur.ptr, self.exp_u.ptr, l.disk.ff, ne)?;
-                self.kernels.silu_mul_f32(self.exp_g.ptr, self.exp_g.ptr, self.exp_u.ptr, l.disk.ff)?;
-                self.kernels.gemv(l.disk.qt_down, slot_ptr + l.disk.slot_down_off as u64, self.exp_g.ptr, self.exp_o.ptr, ne, l.disk.ff)?;
+                if exp_gu_dp4a && !q8_cur_valid {
+                    self.kernels.quantize_q8_32(self.cur.ptr, ne)?;
+                    q8_cur_valid = true;
+                }
+                if GpuKernels::is_dp4a_supported(l.disk.qt_gate, ne) {
+                    self.kernels.gemv_prequant(l.disk.qt_gate, slot_ptr, self.cur.ptr, self.exp_g.ptr, l.disk.ff, ne)?;
+                } else {
+                    self.kernels.gemv(l.disk.qt_gate, slot_ptr, self.cur.ptr, self.exp_g.ptr, l.disk.ff, ne)?;
+                }
+                if GpuKernels::is_dp4a_supported(l.disk.qt_up, ne) {
+                    self.kernels.gemv_prequant(l.disk.qt_up, slot_ptr + l.disk.slot_up_off as u64, self.cur.ptr, self.exp_u.ptr, l.disk.ff, ne)?;
+                } else {
+                    self.kernels.gemv(l.disk.qt_up, slot_ptr + l.disk.slot_up_off as u64, self.cur.ptr, self.exp_u.ptr, l.disk.ff, ne)?;
+                }
+                if exp_d_dp4a {
+                    self.kernels.silu_mul_quant_q8_32_f32(self.exp_g.ptr, self.exp_u.ptr, l.disk.ff)?;
+                    q8_cur_valid = false;
+                    self.kernels.gemv_prequant(l.disk.qt_down, slot_ptr + l.disk.slot_down_off as u64, self.exp_g.ptr, self.exp_o.ptr, ne, l.disk.ff)?;
+                } else {
+                    self.kernels.silu_mul_f32(self.exp_g.ptr, self.exp_g.ptr, self.exp_u.ptr, l.disk.ff)?;
+                    self.kernels.gemv(l.disk.qt_down, slot_ptr + l.disk.slot_down_off as u64, self.exp_g.ptr, self.exp_o.ptr, ne, l.disk.ff)?;
+                }
                 self.kernels.axpy_f32(self.moe_acc.ptr, self.moe_acc.ptr, self.exp_o.ptr, w, ne)?;
             }
 
             if let (Some(ref sg), Some(ref su), Some(ref sd)) = (&l.shexp_gate, &l.shexp_up, &l.shexp_down) {
                 let sff = sg.rows;
-                self.kernels.gemv(sg.qt, sg.buf.ptr, self.cur.ptr, self.exp_g.ptr, sff, ne)?;
-                self.kernels.gemv(su.qt, su.buf.ptr, self.cur.ptr, self.exp_u.ptr, sff, ne)?;
-                self.kernels.silu_mul_f32(self.exp_g.ptr, self.exp_g.ptr, self.exp_u.ptr, sff)?;
-                self.kernels.gemv(sd.qt, sd.buf.ptr, self.exp_g.ptr, self.exp_o.ptr, ne, sff)?;
+                if shexp_gu_dp4a && !q8_cur_valid {
+                    self.kernels.quantize_q8_32(self.cur.ptr, ne)?;
+                }
+                if GpuKernels::is_dp4a_supported(sg.qt, ne) {
+                    self.kernels.gemv_prequant(sg.qt, sg.buf.ptr, self.cur.ptr, self.exp_g.ptr, sff, ne)?;
+                } else {
+                    self.kernels.gemv(sg.qt, sg.buf.ptr, self.cur.ptr, self.exp_g.ptr, sff, ne)?;
+                }
+                if GpuKernels::is_dp4a_supported(su.qt, ne) {
+                    self.kernels.gemv_prequant(su.qt, su.buf.ptr, self.cur.ptr, self.exp_u.ptr, sff, ne)?;
+                } else {
+                    self.kernels.gemv(su.qt, su.buf.ptr, self.cur.ptr, self.exp_u.ptr, sff, ne)?;
+                }
+                if GpuKernels::is_dp4a_supported(sd.qt, sff) {
+                    self.kernels.silu_mul_quant_q8_32_f32(self.exp_g.ptr, self.exp_u.ptr, sff)?;
+                    self.kernels.gemv_prequant(sd.qt, sd.buf.ptr, self.exp_g.ptr, self.exp_o.ptr, ne, sff)?;
+                } else {
+                    self.kernels.silu_mul_f32(self.exp_g.ptr, self.exp_g.ptr, self.exp_u.ptr, sff)?;
+                    self.kernels.gemv(sd.qt, sd.buf.ptr, self.exp_g.ptr, self.exp_o.ptr, ne, sff)?;
+                }
                 let sw = if let Some(ref sr) = l.shexp_router_cpu {
                     sigmoid(sr.iter().zip(ffn_in.iter()).map(|(a, b)| a * b).sum())
                 } else {

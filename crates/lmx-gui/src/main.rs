@@ -34,6 +34,7 @@ use crate::util::{discover_local_models, format_ctx, DiscoveredModel, InspectRep
 use crate::worker::{LoadedModelInfo, WorkerCmd, WorkerEvent, WorkerHandle};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, StrokeKind, Vec2};
 use lmx_core::planner::{current_rss_bytes, format_bytes, peak_rss_bytes, system_ram_bytes, MemoryTierPlan, TierConfig};
+use lmx_core::KvQuant;
 use lmx_io::ChatMessage;
 use lmx_models::{GenStats, RunOptions, SamplerConfig};
 use std::path::PathBuf;
@@ -83,6 +84,7 @@ struct LmxApp {
     ram_cap_mb: u64,
     max_ctx: usize,
     ctx_user_override: bool,
+    kv_quant: KvQuant,
     direct_io: bool,
     use_chat_template: bool,
     n_predict: usize,
@@ -188,6 +190,7 @@ impl LmxApp {
             ram_cap_mb: 512,
             max_ctx: initial_ctx,
             ctx_user_override: false,
+            kv_quant: KvQuant::F16,
             direct_io: true,
             use_chat_template: true,
             n_predict: 256,
@@ -380,7 +383,7 @@ impl LmxApp {
         match InspectReport::load(&path) {
             Ok(r) => {
                 if !self.ctx_user_override {
-                    self.max_ctx = r.recommended_ctx();
+                    self.max_ctx = r.recommended_ctx_for(self.kv_quant);
                 }
                 self.inspect = Some(r);
                 self.inspect_error = None;
@@ -418,6 +421,7 @@ impl LmxApp {
                 vram_budget_mb: self.vram_budget_mb,
                 ram_cap_mb: self.ram_cap_mb,
                 direct_io: self.direct_io,
+                kv_quant: self.kv_quant,
             },
         });
     }
@@ -1499,15 +1503,17 @@ impl LmxApp {
                         if self.max_ctx != prev_ctx {
                             self.ctx_user_override = true;
                         }
-                        ctx_preset_row(ui, &mut self.max_ctx, &mut self.ctx_user_override, self.inspect.as_ref(), true);
+                        ctx_preset_row(ui, &mut self.max_ctx, &mut self.ctx_user_override, self.inspect.as_ref(), self.kv_quant, true);
+                        ui.add_space(2.0);
+                        kv_quant_selector(ui, &mut self.kv_quant, &mut self.max_ctx, self.ctx_user_override, self.inspect.as_ref());
                         if let Some(ref rep) = self.inspect {
-                            let kv_b = rep.kv_bytes_for_ctx(self.max_ctx);
+                            let kv_b = rep.kv_bytes_for_ctx(self.max_ctx, self.kv_quant);
                             let note = if rep.expert_count == 0 {
-                                format!("KV {} · Est. GPU {}", format_bytes(kv_b), format_bytes(rep.est_gpu_bytes(self.max_ctx)))
+                                format!("KV {} ({}) · Est. GPU {}", format_bytes(kv_b), self.kv_quant.label(), format_bytes(rep.est_gpu_bytes(self.max_ctx, self.kv_quant)))
                             } else {
-                                format!("KV {} · MoE hybrid pool", format_bytes(kv_b))
+                                format!("KV {} ({}) · MoE hybrid pool", format_bytes(kv_b), self.kv_quant.label())
                             };
-                            ui.label(RichText::new(note).font(mono_font(10.0)).color(TEXT_DIM));
+                            ui.label(RichText::new(note).font(mono_font(9.9)).color(TEXT_DIM));
                         }
                         ui.add_space(2.0);
                         ui_slider_u64(ui, "s_vram", "VRAM Budget", &mut self.vram_budget_mb, 2048..=24_576, 256, " MiB", LIME);
@@ -1517,12 +1523,12 @@ impl LmxApp {
                         ui_toggle(ui, &mut self.use_chat_template, "Chat Template");
                         if let Some(ref p) = self.selected_path.clone() {
                             let is_loaded = self.loaded.is_some();
-                            let needs_reload = self.loaded.as_ref().is_some_and(|l| l.max_ctx != self.max_ctx);
+                            let needs_reload = self.loaded.as_ref().is_some_and(|l| l.max_ctx != self.max_ctx || l.kv_quant != self.kv_quant);
                             ui.add_space(4.0);
                             let label = if !is_loaded {
-                                format!("Load Selected ({} ctx)", format_ctx(self.max_ctx))
+                                format!("Load ({} · {})", format_ctx(self.max_ctx), self.kv_quant.label())
                             } else if needs_reload {
-                                format!("Apply & Reload ({} ctx)", format_ctx(self.max_ctx))
+                                format!("Apply ({} · {})", format_ctx(self.max_ctx), self.kv_quant.label())
                             } else {
                                 "Reload Model".into()
                             };
@@ -1601,14 +1607,14 @@ impl LmxApp {
                                     let meta_lbl = if let Some(ref info) = self.loaded {
                                         let mode = if self.temperature <= 1e-6 && self.repeat_penalty <= 1.0 { "greedy" } else { "sampled" };
                                         if compact_meta {
-                                            format!("{} · {} ctx · {mode}", info.arch, format_ctx(info.max_ctx))
+                                            format!("{} · {} · {} · {mode}", info.arch, format_ctx(info.max_ctx), info.kv_quant.label())
                                         } else {
-                                            format!("{} · {} ctx · max {} tok · {mode}", info.arch, format_ctx(info.max_ctx), self.n_predict)
+                                            format!("{} · {} ctx · {} · {mode}", info.arch, format_ctx(info.max_ctx), info.kv_quant.label())
                                         }
                                     } else if compact_meta {
-                                        format!("Enter to send · {} ctx", format_ctx(self.max_ctx))
+                                        format!("Enter to send · {} ctx · {}", format_ctx(self.max_ctx), self.kv_quant.label())
                                     } else {
-                                        format!("Enter to send · Shift+Enter newline · {} ctx", format_ctx(self.max_ctx))
+                                        format!("Enter to send · Shift+Enter newline · {} ctx · {}", format_ctx(self.max_ctx), self.kv_quant.label())
                                     };
                                     if ui.add(
                                         egui::Button::new(RichText::new(meta_lbl).font(mono_font(10.6)).color(TEXT_DIM))
@@ -1673,13 +1679,13 @@ impl LmxApp {
             ui.add_space(8.0);
         }
 
-        // Proactive WDDM VRAM-paging / slow-decode banner with 1-click fast reload.
+        // Proactive WDDM VRAM-paging / slow-decode banner with 1-click KV quant or ctx reload.
         if let Some(info) = self.loaded.clone() {
-            let slow_dense = self.live_stats.as_ref().is_some_and(|s| s.decode_tok_s > 0.0 && s.decode_tok_s < 18.0 && info.max_ctx > 512);
-            let tight_vram = !info.is_hybrid && info.vram_free_mb < 250.0 && info.max_ctx > 512;
+            let slow_dense = self.live_stats.as_ref().is_some_and(|s| s.decode_tok_s > 0.0 && s.decode_tok_s < 18.0 && (info.max_ctx > 512 || info.kv_quant == KvQuant::F16));
+            let tight_vram = !info.is_hybrid && info.vram_free_mb < 250.0 && (info.max_ctx > 512 || info.kv_quant == KvQuant::F16);
             let dismissed = self.dismissed_vram_warn_ctx == Some(info.max_ctx);
             if !dismissed && !info.is_hybrid && (tight_vram || slow_dense) {
-                let mut reload_ctx: Option<usize> = None;
+                let mut reload_action: Option<(usize, KvQuant)> = None;
                 ui.horizontal(|ui| {
                     ui.add_space(side_pad);
                     ui.allocate_ui_with_layout(
@@ -1690,9 +1696,9 @@ impl LmxApp {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
                                     let reason = if tight_vram {
-                                        format!("Tight VRAM ({:.0} MiB free @ {} ctx) — Windows WDDM may page weights to RAM.", info.vram_free_mb, format_ctx(info.max_ctx))
+                                        format!("Tight VRAM ({:.0} MiB free @ {} ctx / {}) — try Q4_0 KV or lower ctx to avoid WDDM paging.", info.vram_free_mb, format_ctx(info.max_ctx), info.kv_quant.label())
                                     } else {
-                                        format!("Slow decode ({:.1} tok/s @ {} ctx) — lowering ctx frees VRAM and stops WDDM paging.", self.live_tok_s, format_ctx(info.max_ctx))
+                                        format!("Slow decode ({:.1} tok/s @ {} ctx / {}) — Q4_0 KV or lower ctx frees VRAM.", self.live_tok_s, format_ctx(info.max_ctx), info.kv_quant.label())
                                     };
                                     ui.label(RichText::new(reason).font(body_font(12.2)).color(Color32::from_rgb(255, 214, 190)));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1700,17 +1706,17 @@ impl LmxApp {
                                             self.dismissed_vram_warn_ctx = Some(info.max_ctx);
                                         }
                                         if !self.generating && !self.loading {
-                                            if info.max_ctx > 512 && ui.add(
-                                                egui::Button::new(RichText::new("Reload @ 512 ctx").font(semibold(11.5)).color(LIME_INK))
+                                            if info.kv_quant != KvQuant::Q4_0 && ui.add(
+                                                egui::Button::new(RichText::new("Use Q4_0 KV").font(semibold(11.5)).color(LIME_INK))
                                                     .fill(LIME)
                                                     .stroke(Stroke::NONE)
                                                     .corner_radius(CornerRadius::same(6))
                                                     .min_size(Vec2::new(0.0, 26.0)),
                                             ).clicked() {
-                                                reload_ctx = Some(512);
+                                                reload_action = Some((info.max_ctx, KvQuant::Q4_0));
                                             }
-                                            if info.max_ctx > 1024 && secondary_button(ui, "1K ctx", 58.0).clicked() {
-                                                reload_ctx = Some(1024);
+                                            if info.max_ctx > 512 && secondary_button(ui, "512 ctx", 62.0).clicked() {
+                                                reload_action = Some((512, info.kv_quant));
                                             }
                                         }
                                     });
@@ -1720,8 +1726,9 @@ impl LmxApp {
                     );
                 });
                 ui.add_space(8.0);
-                if let Some(new_ctx) = reload_ctx {
+                if let Some((new_ctx, new_kv)) = reload_action {
                     self.max_ctx = new_ctx;
+                    self.kv_quant = new_kv;
                     self.ctx_user_override = true;
                     self.load_model(info.path);
                 }
@@ -2060,7 +2067,9 @@ impl LmxApp {
                 if self.max_ctx != prev_ctx {
                     self.ctx_user_override = true;
                 }
-                ctx_preset_row(ui, &mut self.max_ctx, &mut self.ctx_user_override, self.inspect.as_ref(), false);
+                ctx_preset_row(ui, &mut self.max_ctx, &mut self.ctx_user_override, self.inspect.as_ref(), self.kv_quant, false);
+                ui.add_space(8.0);
+                kv_quant_selector(ui, &mut self.kv_quant, &mut self.max_ctx, self.ctx_user_override, self.inspect.as_ref());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.allocate_ui(Vec2::new(220.0, 20.0), |ui| {
@@ -2081,9 +2090,9 @@ impl LmxApp {
             }
 
             if let Some(rep) = self.inspect.clone() {
-                let kv_bytes = rep.kv_bytes_for_ctx(self.max_ctx);
+                let kv_bytes = rep.kv_bytes_for_ctx(self.max_ctx, self.kv_quant);
                 let gpu_trunk = rep.gpu_trunk_bytes();
-                let est_gpu = rep.est_gpu_bytes(self.max_ctx);
+                let est_gpu = rep.est_gpu_bytes(self.max_ctx, self.kv_quant);
                 let plan = MemoryTierPlan::compute(
                     gpu_trunk,
                     rep.expert_total_bytes,
@@ -2129,7 +2138,7 @@ impl LmxApp {
                     });
                     ui.add_space(8.0);
                     ui.columns(4, |c| {
-                        stat_cell(&mut c[0], &format!("KV Cache ({} ctx)", format_ctx(self.max_ctx)), &format_bytes(kv_bytes));
+                        stat_cell(&mut c[0], &format!("KV Cache ({} · {})", format_ctx(self.max_ctx), self.kv_quant.label()), &format_bytes(kv_bytes));
                         stat_cell(&mut c[1], "Est. GPU Total", &format_bytes(est_gpu));
                         stat_cell(&mut c[2], "Experts", &if rep.expert_count > 0 { format!("{} ({} active)", rep.expert_count, rep.expert_used) } else { "Dense".into() });
                         stat_cell(&mut c[3], "Shards / Tensors", &format!("{} (v{}) · {}", rep.shards, rep.version, rep.tensor_count));
@@ -2137,7 +2146,7 @@ impl LmxApp {
                     if tight_est {
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(format!("Warning: Est. GPU {} exceeds {} MiB VRAM budget — lower Context Length (try {} ctx) to avoid WDDM paging.", format_bytes(est_gpu), self.vram_budget_mb, format_ctx(rep.recommended_ctx())))
+                            RichText::new(format!("Warning: Est. GPU {} exceeds {} MiB VRAM budget — try Q4_0 KV or {} ctx to avoid WDDM paging.", format_bytes(est_gpu), self.vram_budget_mb, format_ctx(rep.recommended_ctx_for(self.kv_quant))))
                                 .font(body_font(12.0))
                                 .color(RUST),
                         );
@@ -2309,7 +2318,7 @@ impl LmxApp {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Diagnostics & Benchmarks").font(semibold(22.0)).color(TEXT));
-                    ui.label(RichText::new("Probe CUDA, compile 59 clean-room PTX kernels, verify oracles, and measure GDDR7 / PCIe / NVMe.").font(body_font(13.0)).color(TEXT_SEC));
+                    ui.label(RichText::new("Probe CUDA, compile 67 clean-room PTX kernels, verify oracles, and measure GDDR7 / PCIe / NVMe.").font(body_font(13.0)).color(TEXT_SEC));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let idle = !self.diag_busy && !self.generating && !self.loading;
@@ -2353,7 +2362,7 @@ impl LmxApp {
                     ui.columns(3, |c| {
                         stat_cell(&mut c[0], "GPU", &format!("{} ({} #{})", d.gpu_name, d.sm, d.device_index));
                         stat_cell(&mut c[1], "VRAM", &format!("{} / {}", format_bytes(d.free_vram), format_bytes(d.total_vram)));
-                        stat_cell(&mut c[2], "PTX JIT (59 kernels)", &format!("{:.1} ms", d.jit_ms));
+                        stat_cell(&mut c[2], "PTX JIT (67 kernels)", &format!("{:.1} ms", d.jit_ms));
                     });
                     ui.add_space(8.0);
                     ui.columns(3, |c| {
@@ -2443,11 +2452,48 @@ fn compute_rec_ctx_map(models: &[DiscoveredModel]) -> std::collections::HashMap<
     map
 }
 
+fn kv_quant_selector(
+    ui: &mut egui::Ui,
+    kv_quant: &mut KvQuant,
+    max_ctx: &mut usize,
+    ctx_user_override: bool,
+    inspect: Option<&InspectReport>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("KV Cache").font(body_font(11.6)).color(TEXT_SEC));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (q, lbl, tip) in [
+                (KvQuant::Q4_0, "Q4_0", "4-bit KV cache (~3.6x smaller than f16, unlocks 4K-8K+ ctx on 12 GiB)"),
+                (KvQuant::Q8_0, "Q8_0", "8-bit KV cache (~1.9x smaller than f16, near-lossless)"),
+                (KvQuant::F16, "F16", "Full FP16 KV cache (fastest fused path on Muse Glimmer)"),
+            ] {
+                let active = *kv_quant == q;
+                if ui.add(
+                    egui::Button::new(RichText::new(lbl).font(mono_font(10.0)).color(if active { LIME_INK } else { TEXT_SEC }))
+                        .fill(if active { LIME } else { SURFACE_IN })
+                        .stroke(Stroke::new(1.0_f32, if active { LIME } else { BORDER }))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(40.0, 20.0)),
+                ).on_hover_text(tip).clicked() {
+                    *kv_quant = q;
+                    if !ctx_user_override {
+                        if let Some(rep) = inspect {
+                            *max_ctx = rep.recommended_ctx_for(q);
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
 fn ctx_preset_row(
     ui: &mut egui::Ui,
     max_ctx: &mut usize,
     user_override: &mut bool,
     inspect: Option<&InspectReport>,
+    kv_quant: KvQuant,
     compact: bool,
 ) {
     let row_btn = |ui: &mut egui::Ui, lbl: &str, active: bool, w: f32| {
@@ -2460,7 +2506,7 @@ fn ctx_preset_row(
         )
     };
     let auto_btn = |ui: &mut egui::Ui, max_ctx: &mut usize, user_override: &mut bool, rep: &InspectReport, w: f32| {
-        let rec = rep.recommended_ctx();
+        let rec = rep.recommended_ctx_for(kv_quant);
         let is_auto = !*user_override;
         let lbl = if compact {
             "Auto".to_string()
