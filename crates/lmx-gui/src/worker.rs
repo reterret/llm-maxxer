@@ -27,6 +27,7 @@ pub struct LoadedModelInfo {
     pub gpu_name: String,
     pub sm: String,
     pub vram_used_mb: f64,
+    pub vram_free_mb: f64,
     pub vram_total_mb: f64,
     pub rss_mb: f64,
     pub ram_cap_mb: u64,
@@ -393,6 +394,7 @@ fn run_cuda_session(
                         let summary = eng.summary();
                         let (free_v, tot_v) = cuda_ctx.mem_info();
                         let vram_used_mb = (tot_v.saturating_sub(free_v)) as f64 / (1024.0 * 1024.0);
+                        let vram_free_mb = free_v as f64 / (1024.0 * 1024.0);
                         let vram_total_mb = tot_v as f64 / (1024.0 * 1024.0);
                         let is_hybrid = is_streaming_summary(&summary);
                         let info = LoadedModelInfo {
@@ -403,6 +405,7 @@ fn run_cuda_session(
                             gpu_name: cuda_ctx.info.name.clone(),
                             sm: format!("sm_{}{}", cuda_ctx.info.sm_major, cuda_ctx.info.sm_minor),
                             vram_used_mb,
+                            vram_free_mb,
                             vram_total_mb,
                             rss_mb: current_rss_bytes() as f64 / (1024.0 * 1024.0),
                             ram_cap_mb: opts.ram_cap_mb,
@@ -442,21 +445,24 @@ fn run_cuda_session(
                 };
                 let toks = eng.tokenizer.encode(&prompt, true);
                 let t0 = Instant::now();
+                let mut last_repaint = Instant::now();
                 let mut count = 0usize;
                 let mut was_cancelled = false;
 
                 let res = eng.generate(&toks, n_predict, sampler, |piece, _| {
                     count += 1;
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    emit(
-                        ev_tx,
-                        egui_ctx,
-                        WorkerEvent::GenToken {
-                            piece: piece.to_string(),
-                            elapsed_ms,
-                            tok_count: count,
-                        },
-                    );
+                    // Push every token immediately, but throttle OpenGL repaints to ~16 Hz so
+                    // GUI redraws don't fight CUDA GEMVs for RTX 5070 GDDR7 bandwidth.
+                    let _ = ev_tx.send(WorkerEvent::GenToken {
+                        piece: piece.to_string(),
+                        elapsed_ms,
+                        tok_count: count,
+                    });
+                    if count == 1 || last_repaint.elapsed() >= Duration::from_millis(60) {
+                        egui_ctx.request_repaint();
+                        last_repaint = Instant::now();
+                    }
                     if cancel.load(Ordering::Relaxed) {
                         was_cancelled = true;
                         false

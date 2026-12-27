@@ -26,6 +26,9 @@ pub struct InspectReport {
     pub total_tensor_bytes: u64,
     pub n_layers: usize,
     pub n_embd: usize,
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub embd_nvme_bytes: u64,
     pub expert_count: usize,
     pub expert_used: usize,
     pub num_loops: usize,
@@ -40,16 +43,35 @@ impl InspectReport {
     pub fn load(path: &Path) -> Result<Self, String> {
         let g = GgufFile::open(path)?;
         let (trunk_bytes, expert_total_bytes, total_experts, expert_slot_bytes) = g.split_trunk_and_experts();
+        let arch = g.arch().to_string();
+        let n_embd = g.get_arch_usize("embedding_length").unwrap_or(0);
+        let n_head = g.get_arch_usize("attention.head_count").unwrap_or(0);
+        let n_kv = g.get_arch_usize("attention.head_count_kv").unwrap_or(n_head);
+        let head_dim = g.get_arch_usize("attention.key_length").unwrap_or_else(|| {
+            if n_head > 0 { n_embd / n_head } else { 0 }
+        });
+        let embd_nvme_bytes = if arch == "muse-glimmer" {
+            g.tensors
+                .iter()
+                .find(|t| t.name == "token_embd.weight")
+                .map(|t| t.byte_len)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         Ok(Self {
             path: path.to_path_buf(),
             model_name: g.model_name().to_string(),
-            arch: g.arch().to_string(),
+            arch,
             version: g.version,
             shards: g.shard_paths.len(),
             tensor_count: g.tensors.len(),
             total_tensor_bytes: g.total_tensor_bytes,
             n_layers: g.get_arch_usize("block_count").unwrap_or(0),
-            n_embd: g.get_arch_usize("embedding_length").unwrap_or(0),
+            n_embd,
+            n_kv,
+            head_dim,
+            embd_nvme_bytes,
             expert_count: g.get_arch_usize("expert_count").unwrap_or(0),
             expert_used: g.get_arch_usize("expert_used_count").unwrap_or(0),
             num_loops: g.get_arch_usize("num_loops").unwrap_or(1),
@@ -59,6 +81,59 @@ impl InspectReport {
             total_experts,
             expert_slot_bytes,
         })
+    }
+
+    /// Trunk bytes that actually reside in GPU VRAM (subtracts NVMe-streamed `token_embd` on Muse Glimmer).
+    pub fn gpu_trunk_bytes(&self) -> u64 {
+        self.trunk_bytes.saturating_sub(self.embd_nvme_bytes)
+    }
+
+    /// Exact f16 K+V cache bytes allocated for a given `max_ctx`.
+    pub fn kv_bytes_for_ctx(&self, ctx: usize) -> u64 {
+        (self.n_layers as u64)
+            .saturating_mul(2)
+            .saturating_mul(self.n_kv as u64)
+            .saturating_mul(self.head_dim as u64)
+            .saturating_mul(ctx as u64)
+            .saturating_mul(2)
+    }
+
+    /// Estimated total GPU VRAM for dense/full-VRAM models including ~220 MiB CUDA scratch.
+    pub fn est_gpu_bytes(&self, ctx: usize) -> u64 {
+        const SCRATCH_BYTES: u64 = 220 * 1024 * 1024;
+        self.gpu_trunk_bytes()
+            .saturating_add(self.expert_total_bytes)
+            .saturating_add(self.kv_bytes_for_ctx(ctx))
+            .saturating_add(SCRATCH_BYTES)
+    }
+
+    /// Safe default context length tuned to avoid WDDM VRAM paging on 12 GiB desktop GPUs.
+    pub fn recommended_ctx(&self) -> usize {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let gpu_trunk = self.gpu_trunk_bytes();
+        if self.expert_count == 0 {
+            if gpu_trunk >= 8 * GIB + GIB / 2 {
+                1024
+            } else if gpu_trunk >= 7 * GIB {
+                2048
+            } else if gpu_trunk >= 5 * GIB {
+                4096
+            } else {
+                8192
+            }
+        } else if gpu_trunk >= 6 * GIB {
+            4096
+        } else {
+            8192
+        }
+    }
+}
+
+pub fn format_ctx(ctx: usize) -> String {
+    if ctx >= 1024 && ctx % 1024 == 0 {
+        format!("{}K", ctx / 1024)
+    } else {
+        ctx.to_string()
     }
 }
 
@@ -380,5 +455,43 @@ mod tests {
         assert!(!is_secondary_shard("model-00001-of-00004.gguf"));
         assert!(is_secondary_shard("model-00002-of-00004.gguf"));
         assert!(!is_secondary_shard("single.gguf"));
+    }
+
+    #[test]
+    fn estimates_kv_and_recommended_ctx() {
+        let muse = InspectReport {
+            path: PathBuf::from("muse.gguf"),
+            model_name: "Muse Glimmer".into(),
+            arch: "muse-glimmer".into(),
+            version: 3,
+            shards: 1,
+            tensor_count: 100,
+            total_tensor_bytes: 10_649_952_448,
+            n_layers: 52,
+            n_embd: 6656,
+            n_kv: 2,
+            head_dim: 256,
+            embd_nvme_bytes: 422 * 1024 * 1024,
+            expert_count: 0,
+            expert_used: 0,
+            num_loops: 1,
+            quant_hist: Vec::new(),
+            trunk_bytes: 10_145 * 1024 * 1024,
+            expert_total_bytes: 0,
+            total_experts: 0,
+            expert_slot_bytes: 0,
+        };
+        assert_eq!(muse.gpu_trunk_bytes(), (10_145 - 422) * 1024 * 1024);
+        assert_eq!(muse.kv_bytes_for_ctx(8192), 52 * 2 * 2 * 256 * 8192 * 2);
+        assert_eq!(muse.recommended_ctx(), 1024);
+        assert_eq!(format_ctx(512), "512");
+        assert_eq!(format_ctx(1024), "1K");
+        assert_eq!(format_ctx(8192), "8K");
+        assert_eq!(format_ctx(131_072), "128K");
+
+        let mut small = muse.clone();
+        small.trunk_bytes = 2 * 1024 * 1024 * 1024;
+        small.embd_nvme_bytes = 0;
+        assert_eq!(small.recommended_ctx(), 8192);
     }
 }

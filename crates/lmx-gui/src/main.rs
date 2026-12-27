@@ -19,7 +19,7 @@ use crate::theme::{
     RUST_BORDER, RUST_SOFT, SIDEBAR_BG, SURFACE, SURFACE_HI, SURFACE_IN, TEXT, TEXT_DIM, TEXT_SEC,
     VIOLET,
 };
-use crate::util::{discover_local_models, DiscoveredModel, InspectReport, UniversalThinkSplitter};
+use crate::util::{discover_local_models, format_ctx, DiscoveredModel, InspectReport, UniversalThinkSplitter};
 use crate::worker::{LoadedModelInfo, WorkerCmd, WorkerEvent, WorkerHandle};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, StrokeKind, Vec2};
 use lmx_core::planner::{current_rss_bytes, format_bytes, peak_rss_bytes, system_ram_bytes, MemoryTierPlan, TierConfig};
@@ -63,6 +63,7 @@ struct LmxApp {
     vram_budget_mb: u64,
     ram_cap_mb: u64,
     max_ctx: usize,
+    ctx_user_override: bool,
     direct_io: bool,
     use_chat_template: bool,
     n_predict: usize,
@@ -73,6 +74,7 @@ struct LmxApp {
 
     // Model state
     discovered: Vec<DiscoveredModel>,
+    model_rec_ctx: std::collections::HashMap<PathBuf, usize>,
     selected_path: Option<PathBuf>,
     inspect: Option<InspectReport>,
     inspect_error: Option<String>,
@@ -80,6 +82,7 @@ struct LmxApp {
     loading: bool,
     status_line: String,
     last_error: Option<String>,
+    dismissed_vram_warn_ctx: Option<usize>,
 
     // Chat state
     messages: Vec<UiMessage>,
@@ -88,6 +91,7 @@ struct LmxApp {
     splitter: UniversalThinkSplitter,
     tok_spark: Vec<f32>,
     live_tok_s: f32,
+    live_tok_count: usize,
     live_stats: Option<GenStats>,
 
     // Server state
@@ -109,6 +113,7 @@ struct LmxApp {
     bench_err: Option<String>,
 
     sys_total_ram: u64,
+    sidebar_footer_h: f32,
     frame_tick: u64,
 }
 
@@ -116,6 +121,7 @@ impl LmxApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_theme(&cc.egui_ctx);
         let discovered = discover_local_models();
+        let model_rec_ctx = compute_rec_ctx_map(&discovered);
         let selected_path = discovered.first().map(|m| m.path.clone());
         let (inspect, inspect_error) = match &selected_path {
             Some(p) => match InspectReport::load(p) {
@@ -124,18 +130,20 @@ impl LmxApp {
             },
             None => (None, None),
         };
+        let initial_ctx = inspect.as_ref().map(|r| r.recommended_ctx()).unwrap_or(2048);
         let (sys_total_ram, _) = system_ram_bytes();
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone());
 
         Self {
             worker,
             tab: Tab::Chat,
-            show_settings: false, // Clean spacious chat by default; toggleable Inspector drawer!
+            show_settings: true, // Keep telemetry, VRAM headroom & ctx controls immediately visible!
             dark_caption_applied: false,
             device: 0,
             vram_budget_mb: 10_600,
             ram_cap_mb: 512,
-            max_ctx: 8192,
+            max_ctx: initial_ctx,
+            ctx_user_override: false,
             direct_io: true,
             use_chat_template: true,
             n_predict: 256,
@@ -144,6 +152,7 @@ impl LmxApp {
             top_p: 0.95,
             repeat_penalty: 1.0,
             discovered,
+            model_rec_ctx,
             selected_path,
             inspect,
             inspect_error,
@@ -151,12 +160,14 @@ impl LmxApp {
             loading: false,
             status_line: "Ready".into(),
             last_error: None,
+            dismissed_vram_warn_ctx: None,
             messages: Vec::new(),
             composer: String::new(),
             generating: false,
             splitter: UniversalThinkSplitter::default(),
             tok_spark: Vec::new(),
             live_tok_s: 0.0,
+            live_tok_count: 0,
             live_stats: None,
             srv_host: "127.0.0.1".into(),
             srv_port: 8080,
@@ -173,6 +184,7 @@ impl LmxApp {
             bench: None,
             bench_err: None,
             sys_total_ram,
+            sidebar_footer_h: 120.0,
             frame_tick: 0,
         }
     }
@@ -184,6 +196,7 @@ impl LmxApp {
                 WorkerEvent::ModelLoaded { info, elapsed_s } => {
                     self.loading = false;
                     self.last_error = None;
+                    self.dismissed_vram_warn_ctx = None;
                     self.selected_path = Some(info.path.clone());
                     self.loaded = Some(info);
                     self.status_line = format!("Loaded in {elapsed_s:.2}s");
@@ -193,6 +206,9 @@ impl LmxApp {
                     self.generating = false;
                     self.loaded = None;
                     self.live_stats = None;
+                    self.live_tok_s = 0.0;
+                    self.live_tok_count = 0;
+                    self.dismissed_vram_warn_ctx = None;
                 }
                 WorkerEvent::ModelError(e) => {
                     self.loading = false;
@@ -203,6 +219,7 @@ impl LmxApp {
                     self.splitter = UniversalThinkSplitter::default();
                     self.tok_spark.clear();
                     self.live_tok_s = 0.0;
+                    self.live_tok_count = 0;
                     self.messages.push(UiMessage {
                         role: MsgRole::Assistant,
                         content: String::new(),
@@ -218,6 +235,7 @@ impl LmxApp {
                         last.reasoning.push_str(&r);
                         last.content.push_str(&a);
                     }
+                    self.live_tok_count = tok_count;
                     if tok_count > 1 && elapsed_ms > 1.0 {
                         let tps = ((tok_count - 1) as f64 / (elapsed_ms / 1000.0)) as f32;
                         self.live_tok_s = tps;
@@ -239,7 +257,14 @@ impl LmxApp {
                             last.show_reasoning = false;
                         }
                     }
+                    if let Some(ref mut info) = self.loaded {
+                        info.vram_used_mb = stats.vram_used_mb;
+                        info.vram_total_mb = stats.vram_total_mb;
+                        info.vram_free_mb = (stats.vram_total_mb - stats.vram_used_mb).max(0.0);
+                        info.rss_mb = stats.rss_mb;
+                    }
                     self.live_tok_s = stats.decode_tok_s as f32;
+                    self.live_tok_count = stats.generated_tokens;
                     self.live_stats = Some(stats);
                 }
                 WorkerEvent::GenError(e) => {
@@ -291,6 +316,9 @@ impl LmxApp {
         self.selected_path = Some(path.clone());
         match InspectReport::load(&path) {
             Ok(r) => {
+                if !self.ctx_user_override {
+                    self.max_ctx = r.recommended_ctx();
+                }
                 self.inspect = Some(r);
                 self.inspect_error = None;
             }
@@ -429,14 +457,14 @@ impl LmxApp {
                         paint_icon(ui.painter(), ir.shrink(2.0), Icon::Refresh, if resp.hovered() { TEXT } else { TEXT_DIM });
                         if resp.on_hover_text("Rescan local GGUF folders").clicked() {
                             self.discovered = discover_local_models();
+                            self.model_rec_ctx = compute_rec_ctx_map(&self.discovered);
                         }
                     });
                 });
                 ui.add_space(6.0);
 
-                // Compact clean model list sized strictly to leave room for the compact RSS card
-                let footer_reserve = if self.loaded.is_some() { 154.0 } else { 112.0 };
-                let list_h = (ui.available_height() - footer_reserve).max(90.0);
+                // Measure footer height dynamically so model list fits cleanly above it with zero magic numbers.
+                let list_h = (ui.available_height() - self.sidebar_footer_h - 10.0).max(80.0);
                 egui::ScrollArea::vertical().id_salt("sb_models").max_height(list_h).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let mut pick: Option<PathBuf> = None;
@@ -496,9 +524,10 @@ impl LmxApp {
                     }
                 });
 
-                // Push compact RSS card to bottom with exact fixed height (no stretching!)
-                let rem = (ui.available_height() - footer_reserve + 10.0).max(0.0);
+                // Pin compact RSS/VRAM footer strictly to the bottom of the sidebar using measured height.
+                let rem = (ui.available_height() - self.sidebar_footer_h).max(0.0);
                 ui.add_space(rem);
+                let footer_top = ui.cursor().min.y;
                 let rss_mb = current_rss_bytes() as f64 / (1024.0 * 1024.0);
                 let peak_mb = peak_rss_bytes() as f64 / (1024.0 * 1024.0);
                 surface_card().inner_margin(Margin::same(12)).show(ui, |ui| {
@@ -514,12 +543,24 @@ impl LmxApp {
                     );
                     if let Some(ref info) = self.loaded {
                         ui.add_space(2.0);
+                        let vram_col = if !info.is_hybrid && info.vram_free_mb < 250.0 {
+                            RUST
+                        } else if !info.is_hybrid && info.vram_free_mb < 500.0 {
+                            CYAN
+                        } else {
+                            LIME
+                        };
                         draw_progress_bar(
                             ui,
                             "VRAM",
                             &format!("{:.0}/{:.0} MiB", info.vram_used_mb, info.vram_total_mb),
                             (info.vram_used_mb / info.vram_total_mb.max(1.0)) as f32,
-                            LIME,
+                            vram_col,
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.0} MiB free · {} ctx", info.vram_free_mb, format_ctx(info.max_ctx)))
+                                .font(mono_font(10.0))
+                                .color(if !info.is_hybrid && info.vram_free_mb < 250.0 { RUST } else { TEXT_DIM }),
                         );
                         ui.add_space(2.0);
                         if ui.add_enabled(!self.generating && !self.loading, egui::Button::new(RichText::new("Unload Model").font(body_font(11.5)).color(TEXT_SEC)).fill(SURFACE_HI).stroke(Stroke::new(1.0_f32, BORDER)).min_size(Vec2::new(ui.available_width(), 26.0))).clicked() {
@@ -535,6 +576,10 @@ impl LmxApp {
                 });
                 ui.add_space(8.0);
                 ui.label(RichText::new("Public Domain · The Unlicense").font(body_font(10.0)).color(TEXT_DIM));
+                let measured = (ui.cursor().min.y - footer_top).max(60.0);
+                if (measured - self.sidebar_footer_h).abs() > 1.0 {
+                    self.sidebar_footer_h = measured;
+                }
             });
     }
 
@@ -582,14 +627,34 @@ impl LmxApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.tab == Tab::Chat {
-                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
                             let active = self.show_settings;
-                            ui.painter().rect_filled(r, CornerRadius::same(7), if active { SURFACE_HI } else if resp.hovered() { SURFACE } else { Color32::TRANSPARENT });
-                            if active {
-                                ui.painter().rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, BORDER_HI), StrokeKind::Inside);
-                            }
-                            paint_icon(ui.painter(), r.shrink(6.0), Icon::Panel, if active { LIME } else { TEXT_SEC });
-                            if resp.on_hover_text("Toggle Telemetry & Settings Drawer").clicked() {
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(92.0, 29.0), Sense::click());
+                            let bg = if active {
+                                LIME_SOFT
+                            } else if resp.hovered() {
+                                SURFACE_HI
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let border = if active { LIME_BORDER } else if resp.hovered() { BORDER_HI } else { BORDER };
+                            let fg = if active { LIME } else { TEXT_SEC };
+                            let p = ui.painter();
+                            p.rect_filled(r, CornerRadius::same(8), bg);
+                            p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                            paint_icon(
+                                p,
+                                egui::Rect::from_min_size(egui::Pos2::new(r.min.x + 10.0, r.center().y - 6.5), Vec2::splat(13.0)),
+                                Icon::Panel,
+                                fg,
+                            );
+                            p.text(
+                                egui::Pos2::new(r.min.x + 29.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "Inspector",
+                                semibold(12.0),
+                                fg,
+                            );
+                            if resp.on_hover_text("Toggle live telemetry, context length & sampling drawer").clicked() {
                                 self.show_settings = !self.show_settings;
                             }
                         }
@@ -598,6 +663,23 @@ impl LmxApp {
                             if self.browse_gguf().is_some() {
                                 self.tab = Tab::Models;
                             }
+                        }
+
+                        if self.generating || self.live_tok_s > 0.0 {
+                            let is_slow_dense = self.loaded.as_ref().is_some_and(|i| !i.is_hybrid) && self.live_tok_s > 0.0 && self.live_tok_s < 18.0;
+                            let (fg, bg, bd) = if is_slow_dense {
+                                (RUST, RUST_SOFT, RUST_BORDER)
+                            } else if self.live_tok_s >= 25.0 {
+                                (LIME, LIME_SOFT, LIME_BORDER)
+                            } else {
+                                (CYAN, CYAN_SOFT, CYAN_BORDER)
+                            };
+                            let txt = if self.generating && self.live_tok_s <= 0.0 {
+                                "PREFILL...".to_string()
+                            } else {
+                                format!("{:.1} tok/s", self.live_tok_s)
+                            };
+                            subtle_pill(ui, &txt, fg, bg, bd);
                         }
 
                         if self.srv_running {
@@ -634,8 +716,8 @@ impl LmxApp {
                             ui.label(RichText::new("tok/s").font(body_font(12.5)).color(TEXT_DIM));
                         });
                         ui.add_space(4.0);
-                        draw_sparkline(ui, &self.tok_spark, LIME, 52.0);
-                        ui.add_space(8.0);
+                        draw_sparkline(ui, &self.tok_spark, LIME, 40.0);
+                        ui.add_space(6.0);
                         if let Some(ref st) = self.live_stats {
                             let hit_tot = st.expert_vram_hits + st.expert_vram_misses;
                             let hit_s = if hit_tot > 0 {
@@ -643,13 +725,36 @@ impl LmxApp {
                             } else {
                                 "Full VRAM".into()
                             };
+                            let free_mb = (st.vram_total_mb - st.vram_used_mb).max(0.0);
+                            let free_col = if free_mb < 250.0 && hit_tot == 0 {
+                                RUST
+                            } else if free_mb < 500.0 && hit_tot == 0 {
+                                CYAN
+                            } else {
+                                LIME
+                            };
                             kv_row(ui, "Prefill", &format!("{:.1} tok/s", st.prefill_tok_s), TEXT);
                             kv_row(ui, "VRAM", &format!("{:.0}/{:.0} MiB", st.vram_used_mb, st.vram_total_mb), TEXT);
+                            kv_row(ui, "VRAM Free", &format!("{free_mb:.0} MiB"), free_col);
                             kv_row(ui, "Peak RSS", &format!("{:.1} MiB", st.peak_rss_mb), CYAN);
                             kv_row(ui, "Expert Hit", &hit_s, LIME);
                             kv_row(ui, "NVMe Read", &format!("{:.2} MiB", st.nvme_streamed_mb), RUST);
+                        } else if let Some(ref info) = self.loaded {
+                            let free_col = if !info.is_hybrid && info.vram_free_mb < 250.0 {
+                                RUST
+                            } else if !info.is_hybrid && info.vram_free_mb < 500.0 {
+                                CYAN
+                            } else {
+                                LIME
+                            };
+                            kv_row(ui, "VRAM", &format!("{:.0}/{:.0} MiB", info.vram_used_mb, info.vram_total_mb), TEXT);
+                            kv_row(ui, "VRAM Free", &format!("{:.0} MiB", info.vram_free_mb), free_col);
+                            kv_row(ui, "Loaded Ctx", &format_ctx(info.max_ctx), VIOLET);
+                            kv_row(ui, "Load RSS", &format!("{:.1} MiB", info.rss_mb), CYAN);
+                            ui.add_space(2.0);
+                            ui.label(RichText::new("Send a message to stream tok/s.").font(body_font(11.0)).color(TEXT_DIM));
                         } else {
-                            ui.label(RichText::new("Send a message to stream live telemetry.").font(body_font(11.5)).color(TEXT_DIM));
+                            ui.label(RichText::new("Load a model & send a message to stream telemetry.").font(body_font(11.5)).color(TEXT_DIM));
                         }
                     });
 
@@ -658,31 +763,46 @@ impl LmxApp {
                     ui.add_space(6.0);
                     surface_card().inner_margin(Margin::same(13)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        let prev_ctx = self.max_ctx;
+                        ui_slider_usize(ui, "s_ctx", "Context Length", &mut self.max_ctx, 512..=131_072, 512, "", VIOLET);
+                        if self.max_ctx != prev_ctx {
+                            self.ctx_user_override = true;
+                        }
+                        ctx_preset_row(ui, &mut self.max_ctx, &mut self.ctx_user_override, self.inspect.as_ref(), true);
+                        if let Some(ref rep) = self.inspect {
+                            let kv_b = rep.kv_bytes_for_ctx(self.max_ctx);
+                            let note = if rep.expert_count == 0 {
+                                format!("KV {} · Est. GPU {}", format_bytes(kv_b), format_bytes(rep.est_gpu_bytes(self.max_ctx)))
+                            } else {
+                                format!("KV {} · MoE hybrid pool", format_bytes(kv_b))
+                            };
+                            ui.label(RichText::new(note).font(mono_font(10.0)).color(TEXT_DIM));
+                        }
+                        ui.add_space(2.0);
                         ui_slider_u64(ui, "s_vram", "VRAM Budget", &mut self.vram_budget_mb, 2048..=24_576, 256, " MiB", LIME);
                         ui_slider_u64(ui, "s_ram", "Hard RAM Cap", &mut self.ram_cap_mb, 256..=4096, 64, " MiB", CYAN);
-                        ui_slider_usize(ui, "s_ctx", "Context Length", &mut self.max_ctx, 512..=131_072, 512, "", VIOLET);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                            for (lbl, val) in [("4K", 4096usize), ("8K", 8192), ("16K", 16_384), ("32K", 32_768), ("64K", 65_536), ("128K", 131_072)] {
-                                let active = self.max_ctx == val;
-                                if ui.add(
-                                    egui::Button::new(RichText::new(lbl).font(mono_font(10.0)).color(if active { LIME_INK } else { TEXT_SEC }))
-                                        .fill(if active { LIME } else { SURFACE_IN })
-                                        .stroke(Stroke::new(1.0_f32, if active { LIME } else { BORDER }))
-                                        .corner_radius(CornerRadius::same(5))
-                                        .min_size(Vec2::new(34.0, 20.0)),
-                                ).clicked() {
-                                    self.max_ctx = val;
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
                         ui_toggle(ui, &mut self.direct_io, "Direct-NVMe I/O");
                         ui_toggle(ui, &mut self.use_chat_template, "Chat Template");
                         if let Some(ref p) = self.selected_path.clone() {
-                            ui.add_space(6.0);
-                            if ui.add_enabled(!self.loading && !self.generating, egui::Button::new(RichText::new("Reload Model").font(semibold(12.2)).color(TEXT)).fill(SURFACE_HI).stroke(Stroke::new(1.0_f32, BORDER_HI)).min_size(Vec2::new(ui.available_width(), 29.0))).clicked() {
+                            let is_loaded = self.loaded.is_some();
+                            let needs_reload = self.loaded.as_ref().is_some_and(|l| l.max_ctx != self.max_ctx);
+                            ui.add_space(4.0);
+                            let label = if !is_loaded {
+                                format!("Load Selected ({} ctx)", format_ctx(self.max_ctx))
+                            } else if needs_reload {
+                                format!("Apply & Reload ({} ctx)", format_ctx(self.max_ctx))
+                            } else {
+                                "Reload Model".into()
+                            };
+                            let accent = needs_reload;
+                            let btn = egui::Button::new(RichText::new(label).font(semibold(12.0)).color(if accent { LIME_INK } else { TEXT }))
+                                .fill(if accent { LIME } else { SURFACE_HI })
+                                .stroke(Stroke::new(1.0_f32, if accent { LIME } else { BORDER_HI }))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(ui.available_width(), 29.0));
+                            if ui.add_enabled(!self.loading && !self.generating, btn).clicked() {
                                 self.load_model(p.clone());
                             }
                         }
@@ -747,14 +867,19 @@ impl LmxApp {
                                 }
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    if let Some(ref info) = self.loaded {
-                                        ui.label(
-                                            RichText::new(format!("{} · max {} tok · temp {:.2}", info.arch, self.n_predict, self.temperature))
-                                                .font(mono_font(10.8))
-                                                .color(TEXT_DIM),
-                                        );
+                                    let meta_lbl = if let Some(ref info) = self.loaded {
+                                        let mode = if self.temperature <= 1e-6 && self.repeat_penalty <= 1.0 { "greedy" } else { "sampled" };
+                                        format!("{} · {} ctx · max {} tok · {}", info.arch, format_ctx(info.max_ctx), self.n_predict, mode)
                                     } else {
-                                        ui.label(RichText::new("Enter to send · Shift+Enter newline").font(body_font(11.5)).color(TEXT_DIM));
+                                        format!("Enter to send · Shift+Enter newline · next ctx {}", format_ctx(self.max_ctx))
+                                    };
+                                    if ui.add(
+                                        egui::Button::new(RichText::new(meta_lbl).font(mono_font(10.6)).color(TEXT_DIM))
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
+                                            .frame(false),
+                                    ).on_hover_text("Click to toggle Inspector (context length & sampling)").clicked() {
+                                        self.show_settings = !self.show_settings;
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if self.generating {
@@ -809,6 +934,61 @@ impl LmxApp {
             ui.add_space(8.0);
         }
 
+        // Proactive WDDM VRAM-paging / slow-decode banner with 1-click fast reload.
+        if let Some(info) = self.loaded.clone() {
+            let slow_dense = self.live_stats.as_ref().is_some_and(|s| s.decode_tok_s > 0.0 && s.decode_tok_s < 18.0 && info.max_ctx > 512);
+            let tight_vram = !info.is_hybrid && info.vram_free_mb < 250.0 && info.max_ctx > 512;
+            let dismissed = self.dismissed_vram_warn_ctx == Some(info.max_ctx);
+            if !dismissed && !info.is_hybrid && (tight_vram || slow_dense) {
+                let mut reload_ctx: Option<usize> = None;
+                ui.horizontal(|ui| {
+                    ui.add_space(side_pad);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(max_col, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            accent_card(RUST_BORDER).fill(RUST_SOFT).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    let reason = if tight_vram {
+                                        format!("Tight VRAM ({:.0} MiB free @ {} ctx) — Windows WDDM may page weights to RAM.", info.vram_free_mb, format_ctx(info.max_ctx))
+                                    } else {
+                                        format!("Slow decode ({:.1} tok/s @ {} ctx) — lowering ctx frees VRAM and stops WDDM paging.", self.live_tok_s, format_ctx(info.max_ctx))
+                                    };
+                                    ui.label(RichText::new(reason).font(body_font(12.2)).color(Color32::from_rgb(255, 214, 190)));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ghost_button(ui, "Dismiss").clicked() {
+                                            self.dismissed_vram_warn_ctx = Some(info.max_ctx);
+                                        }
+                                        if !self.generating && !self.loading {
+                                            if info.max_ctx > 512 && ui.add(
+                                                egui::Button::new(RichText::new("Reload @ 512 ctx").font(semibold(11.5)).color(LIME_INK))
+                                                    .fill(LIME)
+                                                    .stroke(Stroke::NONE)
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .min_size(Vec2::new(0.0, 26.0)),
+                                            ).clicked() {
+                                                reload_ctx = Some(512);
+                                            }
+                                            if info.max_ctx > 1024 && secondary_button(ui, "1K ctx", 58.0).clicked() {
+                                                reload_ctx = Some(1024);
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        },
+                    );
+                });
+                ui.add_space(8.0);
+                if let Some(new_ctx) = reload_ctx {
+                    self.max_ctx = new_ctx;
+                    self.ctx_user_override = true;
+                    self.load_model(info.path);
+                }
+            }
+        }
+
         // Full remaining height scrollable centered feed
         egui::ScrollArea::vertical()
             .id_salt("chat_feed")
@@ -860,6 +1040,15 @@ impl LmxApp {
                                                         .font(mono_font(10.8))
                                                         .color(TEXT_DIM),
                                                     );
+                                                } else if self.generating && is_last && self.live_tok_s > 0.0 {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "streaming · {:.1} tok/s · {} tok",
+                                                            self.live_tok_s, self.live_tok_count
+                                                        ))
+                                                        .font(mono_font(10.8))
+                                                        .color(LIME),
+                                                    );
                                                 }
                                             });
 
@@ -903,59 +1092,77 @@ impl LmxApp {
     }
 
     fn ui_chat_welcome(&mut self, ui: &mut egui::Ui, max_col: f32) {
-        ui.add_space(48.0);
+        ui.add_space(28.0);
         ui.vertical_centered(|ui| {
-            draw_logo(ui, 56.0);
-            ui.add_space(16.0);
-            ui.label(RichText::new("Run big models on tiny RAM.").font(semibold(28.0)).color(TEXT));
+            draw_logo(ui, 52.0);
+            ui.add_space(14.0);
+            ui.label(RichText::new("Run big models on tiny RAM.").font(semibold(26.0)).color(TEXT));
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Native Blackwell PTX engine · Unbuffered Direct-NVMe streaming · Zero Electron")
-                    .font(body_font(13.5))
+                    .font(body_font(13.0))
                     .color(TEXT_SEC),
             );
         });
-        ui.add_space(34.0);
+        ui.add_space(28.0);
 
         if self.loaded.is_none() {
-            ui.label(RichText::new("QUICK LOAD").font(semibold(10.5)).color(TEXT_DIM));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("QUICK LOAD").font(semibold(10.5)).color(TEXT_DIM));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let hint = if self.ctx_user_override {
+                        format!("Manual ctx: {}", format_ctx(self.max_ctx))
+                    } else {
+                        "Auto-sized per model for VRAM".into()
+                    };
+                    ui.label(RichText::new(hint).font(mono_font(10.5)).color(TEXT_DIM));
+                });
+            });
             ui.add_space(8.0);
             let mut to_load: Option<PathBuf> = None;
-            let items: Vec<DiscoveredModel> = self.discovered.iter().take(4).cloned().collect();
+            let items: Vec<DiscoveredModel> = self.discovered.iter().take(5).cloned().collect();
             let _ = max_col;
-            for chunk in items.chunks(2) {
-                ui.columns(2, |cols| {
-                    for (ci, m) in chunk.iter().enumerate() {
-                        surface_card().inner_margin(Margin::symmetric(14, 13)).show(&mut cols[ci], |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.set_min_height(46.0);
-                            ui.horizontal_centered(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 3.0;
-                                    ui.label(RichText::new(truncate_chars(&m.display_name, 30)).font(semibold(13.0)).color(TEXT));
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        ui.label(RichText::new(format_bytes(m.size_bytes)).font(mono_font(11.0)).color(CYAN));
-                                        ui.label(RichText::new(format!("· {}", m.source)).font(body_font(11.0)).color(TEXT_DIM));
-                                    });
-                                });
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.add_enabled(
-                                        !self.loading,
-                                        egui::Button::new(RichText::new("Load").font(semibold(12.0)).color(LIME_INK))
-                                            .fill(LIME)
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(7))
-                                            .min_size(Vec2::new(56.0, 28.0)),
-                                    ).clicked() {
-                                        to_load = Some(m.path.clone());
-                                    }
-                                });
+            for m in &items {
+                let target_ctx = if self.ctx_user_override {
+                    self.max_ctx
+                } else {
+                    self.model_rec_ctx.get(&m.path).copied().unwrap_or(self.max_ctx)
+                };
+                let is_tight = m.size_bytes >= 8 * 1024 * 1024 * 1024;
+                surface_card().inner_margin(Margin::symmetric(16, 13)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_centered(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.label(RichText::new(&m.display_name).font(semibold(13.8)).color(TEXT));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new(format_bytes(m.size_bytes)).font(mono_font(11.0)).color(CYAN));
+                                ui.label(RichText::new(format!("· {}", m.source)).font(body_font(11.0)).color(TEXT_DIM));
                             });
                         });
-                    }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(
+                                !self.loading,
+                                egui::Button::new(RichText::new("Load").font(semibold(12.2)).color(LIME_INK))
+                                    .fill(LIME)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(68.0, 30.0)),
+                            ).clicked() {
+                                to_load = Some(m.path.clone());
+                            }
+                            ui.add_space(4.0);
+                            let (fg, bg, bd) = if is_tight {
+                                (VIOLET, Color32::from_rgb(30, 24, 46), Color32::from_rgb(76, 56, 118))
+                            } else {
+                                (TEXT_SEC, SURFACE_IN, BORDER)
+                            };
+                            subtle_pill(ui, &format!("{} ctx", format_ctx(target_ctx)), fg, bg, bd);
+                        });
+                    });
                 });
-                ui.add_space(10.0);
+                ui.add_space(8.0);
             }
             if let Some(p) = to_load {
                 self.load_model(p);
@@ -1012,6 +1219,7 @@ impl LmxApp {
                     }
                     if secondary_button(ui, "Rescan", 76.0).clicked() {
                         self.discovered = discover_local_models();
+                        self.model_rec_ctx = compute_rec_ctx_map(&self.discovered);
                     }
                 });
             });
@@ -1020,9 +1228,16 @@ impl LmxApp {
             surface_card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.columns(2, |cols| {
-                    ui_slider_u64(&mut cols[0], "m_vram", "VRAM Budget", &mut self.vram_budget_mb, 2048..=24_576, 256, " MiB", LIME);
+                    ui_slider_u64(&mut cols[0], "m_vram", "VRAM Budget (MoE pools)", &mut self.vram_budget_mb, 2048..=24_576, 256, " MiB", LIME);
                     ui_slider_u64(&mut cols[1], "m_ram", "Hard Host RAM Cap", &mut self.ram_cap_mb, 256..=4096, 64, " MiB", CYAN);
                 });
+                ui.add_space(8.0);
+                let prev_ctx = self.max_ctx;
+                ui_slider_usize(ui, "m_ctx", "Context Length", &mut self.max_ctx, 512..=131_072, 512, "", VIOLET);
+                if self.max_ctx != prev_ctx {
+                    self.ctx_user_override = true;
+                }
+                ctx_preset_row(ui, &mut self.max_ctx, &mut self.ctx_user_override, self.inspect.as_ref(), false);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.allocate_ui(Vec2::new(220.0, 20.0), |ui| {
@@ -1043,19 +1258,23 @@ impl LmxApp {
             }
 
             if let Some(rep) = self.inspect.clone() {
+                let kv_bytes = rep.kv_bytes_for_ctx(self.max_ctx);
+                let gpu_trunk = rep.gpu_trunk_bytes();
+                let est_gpu = rep.est_gpu_bytes(self.max_ctx);
                 let plan = MemoryTierPlan::compute(
-                    rep.trunk_bytes,
+                    gpu_trunk,
                     rep.expert_total_bytes,
                     rep.expert_slot_bytes,
                     rep.total_experts,
                     TierConfig {
                         vram_budget_bytes: self.vram_budget_mb * 1024 * 1024,
                         ram_cap_bytes: self.ram_cap_mb * 1024 * 1024,
-                        kv_reserve_bytes: 256 * 1024 * 1024,
-                        workspace_reserve_bytes: 256 * 1024 * 1024,
+                        kv_reserve_bytes: kv_bytes,
+                        workspace_reserve_bytes: 220 * 1024 * 1024,
                     },
                 );
-                accent_card(if plan.full_vram() { LIME_BORDER } else { CYAN_BORDER }).show(ui, |ui| {
+                let tight_est = rep.expert_count == 0 && est_gpu > (self.vram_budget_mb * 1024 * 1024);
+                accent_card(if tight_est { RUST_BORDER } else if plan.full_vram() { LIME_BORDER } else { CYAN_BORDER }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
@@ -1087,19 +1306,33 @@ impl LmxApp {
                     });
                     ui.add_space(8.0);
                     ui.columns(4, |c| {
-                        stat_cell(&mut c[0], "Shards", &format!("{} (GGUF v{})", rep.shards, rep.version));
-                        stat_cell(&mut c[1], "Tensors", &rep.tensor_count.to_string());
+                        stat_cell(&mut c[0], &format!("KV Cache ({} ctx)", format_ctx(self.max_ctx)), &format_bytes(kv_bytes));
+                        stat_cell(&mut c[1], "Est. GPU Total", &format_bytes(est_gpu));
                         stat_cell(&mut c[2], "Experts", &if rep.expert_count > 0 { format!("{} ({} active)", rep.expert_count, rep.expert_used) } else { "Dense".into() });
-                        stat_cell(&mut c[3], "Mode", if plan.full_vram() { "Full VRAM" } else { "Hybrid SSD" });
+                        stat_cell(&mut c[3], "Shards / Tensors", &format!("{} (v{}) · {}", rep.shards, rep.version, rep.tensor_count));
                     });
-                    ui.add_space(16.0);
-                    draw_tier_bar(ui, 30.0, plan.trunk_bytes, plan.vram_expert_bytes, plan.ram_expert_bytes, plan.nvme_only_bytes);
+                    if tight_est {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("Warning: Est. GPU {} exceeds {} MiB VRAM budget — lower Context Length (try {} ctx) to avoid WDDM paging.", format_bytes(est_gpu), self.vram_budget_mb, format_ctx(rep.recommended_ctx())))
+                                .font(body_font(12.0))
+                                .color(RUST),
+                        );
+                    }
+                    ui.add_space(14.0);
+                    draw_tier_bar(ui, 30.0, plan.trunk_bytes, plan.vram_expert_bytes, plan.ram_expert_bytes, plan.nvme_only_bytes + rep.embd_nvme_bytes);
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        legend_chip(ui, VIOLET, &format!("Trunk {}", format_bytes(plan.trunk_bytes)));
-                        legend_chip(ui, LIME, &format!("VRAM {} exp ({})", plan.vram_expert_slots, format_bytes(plan.vram_expert_bytes)));
-                        legend_chip(ui, CYAN, &format!("RAM {} exp ({})", plan.ram_expert_slots, format_bytes(plan.ram_expert_bytes)));
-                        legend_chip(ui, RUST, &format!("NVMe {} exp ({})", plan.nvme_only_experts, format_bytes(plan.nvme_only_bytes)));
+                        legend_chip(ui, VIOLET, &format!("VRAM Trunk {}", format_bytes(plan.trunk_bytes)));
+                        legend_chip(ui, CYAN, &format!("KV {}", format_bytes(kv_bytes)));
+                        if rep.embd_nvme_bytes > 0 {
+                            legend_chip(ui, RUST, &format!("NVMe Embd {}", format_bytes(rep.embd_nvme_bytes)));
+                        }
+                        if rep.expert_count > 0 {
+                            legend_chip(ui, LIME, &format!("VRAM {} exp ({})", plan.vram_expert_slots, format_bytes(plan.vram_expert_bytes)));
+                            legend_chip(ui, CYAN, &format!("RAM {} exp ({})", plan.ram_expert_slots, format_bytes(plan.ram_expert_bytes)));
+                            legend_chip(ui, RUST, &format!("NVMe {} exp ({})", plan.nvme_only_experts, format_bytes(plan.nvme_only_bytes)));
+                        }
                     });
                     ui.add_space(14.0);
                     ui.label(RichText::new("QUANTIZATION HISTOGRAM").font(semibold(10.0)).color(TEXT_DIM));
@@ -1377,6 +1610,103 @@ impl LmxApp {
     }
 }
 
+fn compute_rec_ctx_map(models: &[DiscoveredModel]) -> std::collections::HashMap<PathBuf, usize> {
+    let mut map = std::collections::HashMap::with_capacity(models.len());
+    for m in models {
+        if let Ok(rep) = InspectReport::load(&m.path) {
+            map.insert(m.path.clone(), rep.recommended_ctx());
+        }
+    }
+    map
+}
+
+fn ctx_preset_row(
+    ui: &mut egui::Ui,
+    max_ctx: &mut usize,
+    user_override: &mut bool,
+    inspect: Option<&InspectReport>,
+    compact: bool,
+) {
+    let row_btn = |ui: &mut egui::Ui, lbl: &str, active: bool, w: f32| {
+        ui.add(
+            egui::Button::new(RichText::new(lbl).font(mono_font(10.0)).color(if active { LIME_INK } else { TEXT_SEC }))
+                .fill(if active { LIME } else { SURFACE_IN })
+                .stroke(Stroke::new(1.0_f32, if active { LIME } else { BORDER }))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(w, 21.0)),
+        )
+    };
+    let auto_btn = |ui: &mut egui::Ui, max_ctx: &mut usize, user_override: &mut bool, rep: &InspectReport, w: f32| {
+        let rec = rep.recommended_ctx();
+        let is_auto = !*user_override;
+        let lbl = if compact {
+            "Auto".to_string()
+        } else {
+            format!("Auto ({})", format_ctx(rec))
+        };
+        if ui.add(
+            egui::Button::new(RichText::new(lbl).font(mono_font(10.0)).color(if is_auto { CYAN } else { TEXT_DIM }))
+                .fill(if is_auto { CYAN_SOFT } else { SURFACE_IN })
+                .stroke(Stroke::new(1.0_f32, if is_auto { CYAN_BORDER } else { BORDER }))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(w, 21.0)),
+        ).on_hover_text(format!("Reset to safe context ({}) tuned for 12 GiB desktop GPUs", format_ctx(rec))).clicked() {
+            *max_ctx = rec;
+            *user_override = false;
+        }
+    };
+
+    if compact {
+        // Balanced 2x5 grid inside 284px Inspector drawer (zero orphan chip, zero double-lime!)
+        let gap = 4.0_f32;
+        let cw = ((ui.available_width() - gap * 4.0) / 5.0).max(34.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (lbl, val) in [("512", 512usize), ("1K", 1024), ("2K", 2048), ("4K", 4096), ("8K", 8192)] {
+                if row_btn(ui, lbl, *max_ctx == val, cw).clicked() {
+                    *max_ctx = val;
+                    *user_override = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (lbl, val) in [("16K", 16_384usize), ("32K", 32_768), ("64K", 65_536), ("128K", 131_072)] {
+                if row_btn(ui, lbl, *max_ctx == val, cw).clicked() {
+                    *max_ctx = val;
+                    *user_override = true;
+                }
+            }
+            if let Some(rep) = inspect {
+                auto_btn(ui, max_ctx, user_override, rep, cw);
+            }
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            if let Some(rep) = inspect {
+                auto_btn(ui, max_ctx, user_override, rep, 76.0);
+            }
+            for (lbl, val) in [
+                ("512", 512usize),
+                ("1K", 1024),
+                ("2K", 2048),
+                ("4K", 4096),
+                ("8K", 8192),
+                ("16K", 16_384),
+                ("32K", 32_768),
+                ("64K", 65_536),
+                ("128K", 131_072),
+            ] {
+                if row_btn(ui, lbl, *max_ctx == val, 42.0).clicked() {
+                    *max_ctx = val;
+                    *user_override = true;
+                }
+            }
+        });
+    }
+}
+
 fn kv_row(ui: &mut egui::Ui, k: &str, v: &str, color: Color32) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(k).font(body_font(11.8)).color(TEXT_DIM));
@@ -1422,8 +1752,11 @@ impl eframe::App for LmxApp {
             let (t, _) = system_ram_bytes();
             self.sys_total_ram = t;
         }
-        if self.generating || self.loading || self.diag_busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(45));
+        if self.loading || self.diag_busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        } else if self.generating {
+            // Worker throttles GenToken repaints to ~16 Hz; keep a gentle fallback for prefill spinner.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         // Sidebar FIRST (full height), then TopBar + Settings Drawer + Chat Composer, then CentralPanel!
