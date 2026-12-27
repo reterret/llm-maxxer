@@ -3,12 +3,23 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod code;
 mod diagnostics;
+mod storage;
 mod theme;
 mod util;
 mod worker;
 
+use crate::code::{
+    detect_language, extract_code_blocks, format_code_stats, highlight_code_layout, lang_accent,
+    lang_display_name, lang_extension, line_numbers_text, parse_message_segments,
+    render_inline_prose, CodeBlock, Segment, SUPPORTED_LANGS,
+};
 use crate::diagnostics::{DoctorReport, GuiBenchReport, OracleResult};
+use crate::storage::{
+    chat_to_markdown, derive_chat_title, format_relative_time, load_saved_chats, new_chat_id,
+    now_unix_secs, save_saved_chats, SavedChat, SavedMessage, SavedMsgStats,
+};
 use crate::theme::{
     accent_card, apply_theme, body_font, danger_button, draw_logo, draw_progress_bar,
     draw_sparkline, draw_tier_bar, enable_dark_titlebar, ghost_button, ghost_icon_button,
@@ -38,6 +49,12 @@ enum Tab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarSection {
+    Chats,
+    Models,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MsgRole {
     User,
     Assistant,
@@ -48,14 +65,16 @@ struct UiMessage {
     content: String,
     reasoning: String,
     show_reasoning: bool,
-    stats: Option<GenStats>,
+    stats: Option<SavedMsgStats>,
     cancelled: bool,
 }
 
 struct LmxApp {
     worker: WorkerHandle,
     tab: Tab,
+    sidebar_section: SidebarSection,
     show_settings: bool,
+    show_canvas: bool,
     dark_caption_applied: bool,
 
     // Settings / RunOptions
@@ -93,6 +112,23 @@ struct LmxApp {
     live_tok_s: f32,
     live_tok_count: usize,
     live_stats: Option<GenStats>,
+
+    // Saved chats state
+    saved_chats: Vec<SavedChat>,
+    active_chat_id: Option<String>,
+    chat_seq: u64,
+    renaming_chat_id: Option<String>,
+    rename_buf: String,
+
+    // Canvas state
+    canvas_title: String,
+    canvas_lang: String,
+    canvas_code: String,
+    canvas_edit_mode: bool,
+    canvas_auto_detect: bool,
+    canvas_source: Option<(usize, usize)>, // (msg_idx, block_idx)
+    copied_tag: Option<(String, std::time::Instant)>,
+    toast: Option<(String, std::time::Instant)>,
 
     // Server state
     srv_host: String,
@@ -132,12 +168,20 @@ impl LmxApp {
         };
         let initial_ctx = inspect.as_ref().map(|r| r.recommended_ctx()).unwrap_or(2048);
         let (sys_total_ram, _) = system_ram_bytes();
+        let saved_chats = load_saved_chats();
+        let sidebar_section = if saved_chats.is_empty() {
+            SidebarSection::Models
+        } else {
+            SidebarSection::Chats
+        };
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone());
 
         Self {
             worker,
             tab: Tab::Chat,
+            sidebar_section,
             show_settings: true, // Keep telemetry, VRAM headroom & ctx controls immediately visible!
+            show_canvas: false,
             dark_caption_applied: false,
             device: 0,
             vram_budget_mb: 10_600,
@@ -169,6 +213,19 @@ impl LmxApp {
             live_tok_s: 0.0,
             live_tok_count: 0,
             live_stats: None,
+            saved_chats,
+            active_chat_id: None,
+            chat_seq: 1,
+            renaming_chat_id: None,
+            rename_buf: String::new(),
+            canvas_title: "Scratchpad".into(),
+            canvas_lang: "rust".into(),
+            canvas_code: String::new(),
+            canvas_edit_mode: false,
+            canvas_auto_detect: true,
+            canvas_source: None,
+            copied_tag: None,
+            toast: None,
             srv_host: "127.0.0.1".into(),
             srv_port: 8080,
             srv_running: false,
@@ -251,7 +308,11 @@ impl LmxApp {
                     if let Some(last) = self.messages.last_mut() {
                         last.reasoning.push_str(&r);
                         last.content.push_str(&a);
-                        last.stats = Some(stats.clone());
+                        last.stats = Some(SavedMsgStats {
+                            decode_tok_s: stats.decode_tok_s,
+                            generated_tokens: stats.generated_tokens,
+                            rss_mb: stats.rss_mb,
+                        });
                         last.cancelled = cancelled;
                         if !last.reasoning.is_empty() && !last.content.is_empty() {
                             last.show_reasoning = false;
@@ -266,10 +327,12 @@ impl LmxApp {
                     self.live_tok_s = stats.decode_tok_s as f32;
                     self.live_tok_count = stats.generated_tokens;
                     self.live_stats = Some(stats);
+                    self.sync_active_chat_to_disk();
                 }
                 WorkerEvent::GenError(e) => {
                     self.generating = false;
                     self.last_error = Some(e);
+                    self.sync_active_chat_to_disk();
                 }
                 WorkerEvent::ServerState { running, addr, requests, last_log, error } => {
                     self.srv_running = running;
@@ -377,6 +440,26 @@ impl LmxApp {
             stats: None,
             cancelled: false,
         });
+        if self.active_chat_id.is_none() {
+            self.chat_seq = self.chat_seq.wrapping_add(1);
+            let now = now_unix_secs();
+            let id = new_chat_id(self.chat_seq);
+            let title = derive_chat_title(trimmed);
+            let model_name = self.loaded.as_ref().map(|i| i.model_name.clone()).unwrap_or_default();
+            self.saved_chats.insert(
+                0,
+                SavedChat {
+                    id: id.clone(),
+                    title,
+                    model_name,
+                    created_at: now,
+                    updated_at: now,
+                    messages: Vec::new(),
+                },
+            );
+            self.active_chat_id = Some(id);
+        }
+        self.sync_active_chat_to_disk();
         let chat_msgs: Vec<ChatMessage> = self
             .messages
             .iter()
@@ -403,6 +486,249 @@ impl LmxApp {
             },
         });
         self.composer.clear();
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), std::time::Instant::now()));
+    }
+
+    fn copy_with_feedback(&mut self, ctx: &egui::Context, tag: String, text: String) {
+        ctx.copy_text(text);
+        self.copied_tag = Some((tag, std::time::Instant::now()));
+    }
+
+    fn is_copied(&self, tag: &str) -> bool {
+        self.copied_tag
+            .as_ref()
+            .is_some_and(|(t, at)| t == tag && at.elapsed().as_secs_f32() < 1.6)
+    }
+
+    fn sync_active_chat_to_disk(&mut self) {
+        let Some(id) = self.active_chat_id.clone() else {
+            return;
+        };
+        if self.messages.is_empty() {
+            return;
+        }
+        let now = now_unix_secs();
+        let saved_msgs: Vec<SavedMessage> = self
+            .messages
+            .iter()
+            .map(|m| SavedMessage {
+                role: match m.role {
+                    MsgRole::User => "user".into(),
+                    MsgRole::Assistant => "assistant".into(),
+                },
+                content: m.content.clone(),
+                reasoning: m.reasoning.clone(),
+                show_reasoning: m.show_reasoning,
+                cancelled: m.cancelled,
+                stats: m.stats.clone(),
+            })
+            .collect();
+        let model_name = self.loaded.as_ref().map(|i| i.model_name.clone()).unwrap_or_default();
+        if let Some(pos) = self.saved_chats.iter().position(|c| c.id == id) {
+            let chat = &mut self.saved_chats[pos];
+            chat.messages = saved_msgs;
+            chat.updated_at = now;
+            if chat.model_name.is_empty() && !model_name.is_empty() {
+                chat.model_name = model_name;
+            }
+            if pos > 0 {
+                let item = self.saved_chats.remove(pos);
+                self.saved_chats.insert(0, item);
+            }
+        }
+        if let Err(e) = save_saved_chats(&self.saved_chats) {
+            self.last_error = Some(format!("Could not save chat history: {e}"));
+        }
+    }
+
+    fn start_new_chat(&mut self) {
+        if self.generating {
+            return;
+        }
+        self.sync_active_chat_to_disk();
+        self.messages.clear();
+        self.active_chat_id = None;
+        self.composer.clear();
+        self.tok_spark.clear();
+        self.live_tok_s = 0.0;
+        self.live_tok_count = 0;
+        self.live_stats = None;
+        self.canvas_source = None;
+        self.renaming_chat_id = None;
+        self.last_error = None;
+        self.tab = Tab::Chat;
+        self.set_toast("Started new chat");
+    }
+
+    fn open_saved_chat(&mut self, id: &str) {
+        if self.generating {
+            return;
+        }
+        self.sync_active_chat_to_disk();
+        let Some(chat) = self.saved_chats.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        self.messages = chat
+            .messages
+            .into_iter()
+            .map(|m| UiMessage {
+                role: if m.role == "user" { MsgRole::User } else { MsgRole::Assistant },
+                content: m.content,
+                reasoning: m.reasoning,
+                show_reasoning: m.show_reasoning,
+                stats: m.stats,
+                cancelled: m.cancelled,
+            })
+            .collect();
+        self.active_chat_id = Some(chat.id);
+        self.tok_spark.clear();
+        self.live_tok_s = 0.0;
+        self.live_tok_count = 0;
+        self.live_stats = None;
+        self.canvas_source = None;
+        self.last_error = None;
+        self.tab = Tab::Chat;
+    }
+
+    fn delete_saved_chat(&mut self, id: &str) {
+        if self.generating && self.active_chat_id.as_deref() == Some(id) {
+            return;
+        }
+        self.saved_chats.retain(|c| c.id != id);
+        if self.active_chat_id.as_deref() == Some(id) {
+            self.messages.clear();
+            self.active_chat_id = None;
+            self.canvas_source = None;
+            self.tok_spark.clear();
+        }
+        if self.renaming_chat_id.as_deref() == Some(id) {
+            self.renaming_chat_id = None;
+        }
+        let _ = save_saved_chats(&self.saved_chats);
+        self.set_toast("Deleted saved chat");
+    }
+
+    fn export_active_chat_md(&mut self) {
+        if self.messages.is_empty() {
+            return;
+        }
+        self.sync_active_chat_to_disk();
+        let fallback_title = self
+            .messages
+            .iter()
+            .find(|m| m.role == MsgRole::User)
+            .map(|m| derive_chat_title(&m.content))
+            .unwrap_or_else(|| "llm-maxxer-chat".into());
+        let chat = self
+            .active_chat_id
+            .as_deref()
+            .and_then(|id| self.saved_chats.iter().find(|c| c.id == id))
+            .cloned()
+            .unwrap_or_else(|| SavedChat {
+                id: "export".into(),
+                title: fallback_title.clone(),
+                model_name: self.loaded.as_ref().map(|i| i.model_name.clone()).unwrap_or_default(),
+                created_at: now_unix_secs(),
+                updated_at: now_unix_secs(),
+                messages: self
+                    .messages
+                    .iter()
+                    .map(|m| SavedMessage {
+                        role: match m.role {
+                            MsgRole::User => "user".into(),
+                            MsgRole::Assistant => "assistant".into(),
+                        },
+                        content: m.content.clone(),
+                        reasoning: m.reasoning.clone(),
+                        show_reasoning: m.show_reasoning,
+                        cancelled: m.cancelled,
+                        stats: m.stats.clone(),
+                    })
+                    .collect(),
+            });
+        let safe_name = sanitize_filename(&chat.title);
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Export Chat as Markdown")
+            .set_file_name(format!("{safe_name}.md"))
+            .add_filter("Markdown", &["md"])
+            .save_file()
+        {
+            match std::fs::write(&path, chat_to_markdown(&chat)) {
+                Ok(_) => self.set_toast(format!(
+                    "Exported {}",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("chat.md")
+                )),
+                Err(e) => self.last_error = Some(format!("Export failed: {e}")),
+            }
+        }
+    }
+
+    fn all_chat_code_blocks(&self) -> Vec<(usize, usize, CodeBlock)> {
+        let mut out = Vec::new();
+        for (mi, m) in self.messages.iter().enumerate() {
+            if m.role == MsgRole::Assistant {
+                for (bi, b) in extract_code_blocks(&m.content).into_iter().enumerate() {
+                    out.push((mi, bi, b));
+                }
+            }
+        }
+        out
+    }
+
+    fn open_in_canvas(&mut self, ctx: &egui::Context, msg_idx: usize, block_idx: usize, blk: CodeBlock) {
+        self.canvas_title = format!("{} snippet #{}", lang_display_name(&blk.lang), block_idx + 1);
+        self.canvas_lang = blk.lang;
+        self.canvas_code = blk.code;
+        self.canvas_source = Some((msg_idx, block_idx));
+        self.canvas_auto_detect = false;
+        self.canvas_edit_mode = false;
+        self.show_canvas = true;
+        if ctx.screen_rect().width() < 1520.0 {
+            self.show_settings = false;
+        }
+    }
+
+    fn toggle_canvas(&mut self, ctx: &egui::Context) {
+        self.show_canvas = !self.show_canvas;
+        if self.show_canvas {
+            if ctx.screen_rect().width() < 1520.0 {
+                self.show_settings = false;
+            }
+            // If Canvas is empty, auto-populate the latest detected code block from this chat!
+            if self.canvas_code.is_empty() {
+                if let Some((mi, bi, blk)) = self.all_chat_code_blocks().into_iter().last() {
+                    self.canvas_title = format!("{} snippet #{}", lang_display_name(&blk.lang), bi + 1);
+                    self.canvas_lang = blk.lang;
+                    self.canvas_code = blk.code;
+                    self.canvas_source = Some((mi, bi));
+                    self.canvas_auto_detect = false;
+                }
+            }
+        }
+    }
+
+    fn save_canvas_to_file(&mut self) {
+        let ext = lang_extension(&self.canvas_lang);
+        let base = sanitize_filename(&self.canvas_title);
+        let fname = format!("{base}.{ext}");
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Save Canvas File")
+            .set_file_name(&fname)
+            .add_filter(lang_display_name(&self.canvas_lang), &[ext])
+            .add_filter("All Files", &["*"])
+            .save_file()
+        {
+            match std::fs::write(&path, &self.canvas_code) {
+                Ok(_) => self.set_toast(format!(
+                    "Saved {}",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or(&fname)
+                )),
+                Err(e) => self.last_error = Some(format!("Save failed: {e}")),
+            }
+        }
     }
 
     /// Full-height sleek left sidebar (no topbar stretching over it!)
@@ -449,80 +775,261 @@ impl LmxApp {
                     self.tab = Tab::Diagnostics;
                 }
 
-                ui.add_space(18.0);
+                ui.add_space(12.0);
+                // Prominent New Chat button with vector Icon::Plus
+                let new_w = ui.available_width();
+                let (nr, n_resp) = ui.allocate_exact_size(Vec2::new(new_w, 32.0), if self.generating { Sense::hover() } else { Sense::click() });
+                let n_bg = if self.generating {
+                    SURFACE_IN
+                } else if n_resp.hovered() {
+                    Color32::from_rgb(33, 52, 18)
+                } else {
+                    LIME_SOFT
+                };
+                let n_fg = if self.generating { TEXT_DIM } else { LIME };
+                let p = ui.painter();
+                p.rect_filled(nr, CornerRadius::same(8), n_bg);
+                p.rect_stroke(nr, CornerRadius::same(8), Stroke::new(1.0_f32, if self.generating { BORDER } else { LIME_BORDER }), StrokeKind::Inside);
+                paint_icon(p, egui::Rect::from_min_size(egui::Pos2::new(nr.center().x - 42.0, nr.center().y - 6.5), Vec2::splat(13.0)), Icon::Plus, n_fg);
+                p.text(egui::Pos2::new(nr.center().x - 23.0, nr.center().y), egui::Align2::LEFT_CENTER, "New Chat", semibold(12.4), n_fg);
+                if !self.generating && n_resp.on_hover_text("Start a fresh conversation (current chat stays saved)").clicked() {
+                    self.start_new_chat();
+                }
+
+                ui.add_space(14.0);
+                // Clean segmented Chats | Models switcher so both lists get generous height!
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("MODELS").font(semibold(10.0)).color(TEXT_DIM));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (ir, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                        paint_icon(ui.painter(), ir.shrink(2.0), Icon::Refresh, if resp.hovered() { TEXT } else { TEXT_DIM });
-                        if resp.on_hover_text("Rescan local GGUF folders").clicked() {
-                            self.discovered = discover_local_models();
-                            self.model_rec_ctx = compute_rec_ctx_map(&self.discovered);
+                    let gap = 4.0_f32;
+                    let sw = ((ui.available_width() - gap) * 0.5).max(60.0);
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (sec, label) in [
+                        (SidebarSection::Chats, format!("Chats ({})", self.saved_chats.len())),
+                        (SidebarSection::Models, format!("Models ({})", self.discovered.len())),
+                    ] {
+                        let active = self.sidebar_section == sec;
+                        if ui.add(
+                            egui::Button::new(RichText::new(label).font(semibold(10.8)).color(if active { TEXT } else { TEXT_DIM }))
+                                .fill(if active { SURFACE_HI } else { SURFACE_IN })
+                                .stroke(Stroke::new(1.0_f32, if active { BORDER_HI } else { BORDER }))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(sw, 26.0)),
+                        ).clicked() {
+                            self.sidebar_section = sec;
                         }
-                    });
+                    }
                 });
                 ui.add_space(6.0);
 
-                // Measure footer height dynamically so model list fits cleanly above it with zero magic numbers.
+                if self.sidebar_section == SidebarSection::Models {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("LOCAL CHECKPOINTS").font(semibold(9.8)).color(TEXT_DIM));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (ir, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                            paint_icon(ui.painter(), ir.shrink(2.0), Icon::Refresh, if resp.hovered() { TEXT } else { TEXT_DIM });
+                            if resp.on_hover_text("Rescan local GGUF folders").clicked() {
+                                self.discovered = discover_local_models();
+                                self.model_rec_ctx = compute_rec_ctx_map(&self.discovered);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+
+                // Measure footer height dynamically so sidebar lists fit cleanly above it with zero magic numbers.
                 let list_h = (ui.available_height() - self.sidebar_footer_h - 10.0).max(80.0);
-                egui::ScrollArea::vertical().id_salt("sb_models").max_height(list_h).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let mut pick: Option<PathBuf> = None;
-                    for m in &self.discovered {
-                        let is_loaded = self.loaded.as_ref().map(|l| l.path == m.path).unwrap_or(false);
-                        let is_sel = self.selected_path.as_ref().map(|p| p == &m.path).unwrap_or(false);
-                        let w = ui.available_width();
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click());
-                        let bg = if is_loaded {
-                            LIME_SOFT
-                        } else if is_sel {
-                            SURFACE
-                        } else if resp.hovered() {
-                            Color32::from_rgb(17, 21, 29)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let stroke = if is_loaded {
-                            Stroke::new(1.0_f32, LIME_BORDER)
-                        } else {
-                            Stroke::NONE
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, CornerRadius::same(8), bg);
-                        if stroke != Stroke::NONE {
-                            p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+                match self.sidebar_section {
+                    SidebarSection::Chats => {
+                        let now = now_unix_secs();
+                        let mut open_id: Option<String> = None;
+                        let mut del_id: Option<String> = None;
+                        let mut start_rename: Option<(String, String)> = None;
+                        let mut commit_rename = false;
+                        let mut cancel_rename = false;
+
+                        egui::ScrollArea::vertical().id_salt("sb_chats").max_height(list_h).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            if self.saved_chats.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("No saved chats yet.\nSend a message to auto-save conversations locally.").font(body_font(11.2)).color(TEXT_DIM));
+                            }
+                            for c in &self.saved_chats {
+                                let is_active = self.active_chat_id.as_deref() == Some(c.id.as_str());
+                                let is_renaming = self.renaming_chat_id.as_deref() == Some(c.id.as_str());
+
+                                if is_renaming {
+                                    egui::Frame::new()
+                                        .fill(SURFACE_HI)
+                                        .stroke(Stroke::new(1.0_f32, LIME_BORDER))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(8, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            let te = ui.add(
+                                                egui::TextEdit::singleline(&mut self.rename_buf)
+                                                    .font(body_font(12.0))
+                                                    .desired_width(ui.available_width()),
+                                            );
+                                            te.request_focus();
+                                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                                commit_rename = true;
+                                            } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                cancel_rename = true;
+                                            }
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("Save").clicked() {
+                                                    commit_rename = true;
+                                                }
+                                                if ui.small_button("Cancel").clicked() {
+                                                    cancel_rename = true;
+                                                }
+                                            });
+                                        });
+                                    continue;
+                                }
+
+                                let bg = if is_active { LIME_SOFT } else { Color32::TRANSPARENT };
+                                let border = if is_active { LIME_BORDER } else { Color32::TRANSPARENT };
+                                let resp = egui::Frame::new()
+                                    .fill(bg)
+                                    .stroke(Stroke::new(1.0_f32, border))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            if is_active {
+                                                status_dot(ui, LIME, 6.0);
+                                            }
+                                            let title_lbl = truncate_chars(&c.title, if is_active { 17 } else { 20 });
+                                            let t_resp = ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(title_lbl)
+                                                        .font(semibold(11.9))
+                                                        .color(if is_active { LIME } else { TEXT }),
+                                                )
+                                                .sense(Sense::click()),
+                                            );
+                                            if t_resp.on_hover_text(&c.title).clicked() {
+                                                open_id = Some(c.id.clone());
+                                            }
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                let (dr, d_resp) = ui.allocate_exact_size(Vec2::splat(17.0), Sense::click());
+                                                paint_icon(ui.painter(), dr.shrink(2.0), Icon::Trash, if d_resp.hovered() { RED } else { TEXT_DIM });
+                                                if d_resp.on_hover_text("Delete chat").clicked() {
+                                                    del_id = Some(c.id.clone());
+                                                }
+                                                let (er, e_resp) = ui.allocate_exact_size(Vec2::splat(17.0), Sense::click());
+                                                paint_icon(ui.painter(), er.shrink(2.0), Icon::Edit, if e_resp.hovered() { TEXT } else { TEXT_DIM });
+                                                if e_resp.on_hover_text("Rename chat").clicked() {
+                                                    start_rename = Some((c.id.clone(), c.title.clone()));
+                                                }
+                                            });
+                                        });
+                                        let meta = format!(
+                                            "{} msg · {}",
+                                            c.messages.len(),
+                                            format_relative_time(c.updated_at, now)
+                                        );
+                                        let m_resp = ui.add(
+                                            egui::Label::new(RichText::new(meta).font(body_font(10.2)).color(TEXT_DIM))
+                                                .sense(Sense::click()),
+                                        );
+                                        if m_resp.clicked() {
+                                            open_id = Some(c.id.clone());
+                                        }
+                                    })
+                                    .response;
+                                if resp.hovered() && !is_active {
+                                    ui.painter().rect_stroke(resp.rect, CornerRadius::same(8), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+                                }
+                            }
+                        });
+
+                        if commit_rename {
+                            if let Some(id) = self.renaming_chat_id.take() {
+                                let new_t = self.rename_buf.trim().to_string();
+                                if !new_t.is_empty() {
+                                    if let Some(c) = self.saved_chats.iter_mut().find(|x| x.id == id) {
+                                        c.title = new_t;
+                                        let _ = save_saved_chats(&self.saved_chats);
+                                    }
+                                }
+                            }
+                        } else if cancel_rename {
+                            self.renaming_chat_id = None;
                         }
-                        if is_loaded {
-                            p.circle_filled(egui::Pos2::new(rect.min.x + 11.0, rect.min.y + 15.0), 3.0, LIME);
+                        if let Some((id, cur)) = start_rename {
+                            self.renaming_chat_id = Some(id);
+                            self.rename_buf = cur;
                         }
-                        let tx = if is_loaded { rect.min.x + 20.0 } else { rect.min.x + 10.0 };
-                        let short = truncate_chars(&m.display_name, if is_loaded { 23 } else { 27 });
-                        p.text(
-                            egui::Pos2::new(tx, rect.min.y + 15.0),
-                            egui::Align2::LEFT_CENTER,
-                            short,
-                            semibold(12.0),
-                            if is_loaded { LIME } else { TEXT },
-                        );
-                        p.text(
-                            egui::Pos2::new(tx, rect.min.y + 30.0),
-                            egui::Align2::LEFT_CENTER,
-                            format!("{} · {}", format_bytes(m.size_bytes), m.source),
-                            body_font(10.5),
-                            TEXT_DIM,
-                        );
-                        if resp.clicked() {
-                            pick = Some(m.path.clone());
+                        if let Some(id) = del_id {
+                            self.delete_saved_chat(&id);
+                        } else if let Some(id) = open_id {
+                            self.open_saved_chat(&id);
                         }
                     }
-                    if let Some(path) = pick {
-                        self.inspect_path(path);
-                        self.tab = Tab::Models;
+                    SidebarSection::Models => {
+                        egui::ScrollArea::vertical().id_salt("sb_models").max_height(list_h).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let mut pick: Option<PathBuf> = None;
+                            for m in &self.discovered {
+                                let is_loaded = self.loaded.as_ref().map(|l| l.path == m.path).unwrap_or(false);
+                                let is_sel = self.selected_path.as_ref().map(|p| p == &m.path).unwrap_or(false);
+                                let w = ui.available_width();
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click());
+                                let bg = if is_loaded {
+                                    LIME_SOFT
+                                } else if is_sel {
+                                    SURFACE
+                                } else if resp.hovered() {
+                                    Color32::from_rgb(17, 21, 29)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let stroke = if is_loaded {
+                                    Stroke::new(1.0_f32, LIME_BORDER)
+                                } else {
+                                    Stroke::NONE
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, CornerRadius::same(8), bg);
+                                if stroke != Stroke::NONE {
+                                    p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+                                }
+                                if is_loaded {
+                                    p.circle_filled(egui::Pos2::new(rect.min.x + 11.0, rect.min.y + 15.0), 3.0, LIME);
+                                }
+                                let tx = if is_loaded { rect.min.x + 20.0 } else { rect.min.x + 10.0 };
+                                let short = truncate_chars(&m.display_name, if is_loaded { 23 } else { 27 });
+                                p.text(
+                                    egui::Pos2::new(tx, rect.min.y + 15.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    short,
+                                    semibold(12.0),
+                                    if is_loaded { LIME } else { TEXT },
+                                );
+                                p.text(
+                                    egui::Pos2::new(tx, rect.min.y + 30.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    format!("{} · {}", format_bytes(m.size_bytes), m.source),
+                                    body_font(10.5),
+                                    TEXT_DIM,
+                                );
+                                if resp.clicked() {
+                                    pick = Some(m.path.clone());
+                                }
+                            }
+                            if let Some(path) = pick {
+                                self.inspect_path(path);
+                                self.tab = Tab::Models;
+                            }
+                            if self.discovered.is_empty() {
+                                ui.label(RichText::new("No models found yet.\nClick Open GGUF to add one.").font(body_font(11.5)).color(TEXT_DIM));
+                            }
+                        });
                     }
-                    if self.discovered.is_empty() {
-                        ui.label(RichText::new("No models found yet.\nClick Open GGUF to add one.").font(body_font(11.5)).color(TEXT_DIM));
-                    }
-                });
+                }
 
                 // Pin compact RSS/VRAM footer strictly to the bottom of the sidebar using measured height.
                 let rem = (ui.available_height() - self.sidebar_footer_h).max(0.0);
@@ -627,35 +1134,27 @@ impl LmxApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.tab == Tab::Chat {
-                            let active = self.show_settings;
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(92.0, 29.0), Sense::click());
-                            let bg = if active {
-                                LIME_SOFT
-                            } else if resp.hovered() {
-                                SURFACE_HI
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let border = if active { LIME_BORDER } else if resp.hovered() { BORDER_HI } else { BORDER };
-                            let fg = if active { LIME } else { TEXT_SEC };
-                            let p = ui.painter();
-                            p.rect_filled(r, CornerRadius::same(8), bg);
-                            p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, border), StrokeKind::Inside);
-                            paint_icon(
-                                p,
-                                egui::Rect::from_min_size(egui::Pos2::new(r.min.x + 10.0, r.center().y - 6.5), Vec2::splat(13.0)),
-                                Icon::Panel,
-                                fg,
-                            );
-                            p.text(
-                                egui::Pos2::new(r.min.x + 29.0, r.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                "Inspector",
-                                semibold(12.0),
-                                fg,
-                            );
-                            if resp.on_hover_text("Toggle live telemetry, context length & sampling drawer").clicked() {
+                            if topbar_toggle_pill(ui, Icon::Panel, "Inspector", self.show_settings, LIME, LIME_SOFT, LIME_BORDER)
+                                .on_hover_text("Toggle live telemetry, context length & sampling drawer")
+                                .clicked()
+                            {
                                 self.show_settings = !self.show_settings;
+                                if self.show_settings && ctx.screen_rect().width() < 1520.0 {
+                                    self.show_canvas = false;
+                                }
+                            }
+
+                            let code_count = self.all_chat_code_blocks().len();
+                            let canvas_lbl = if code_count > 0 {
+                                format!("Canvas ({code_count})")
+                            } else {
+                                "Canvas".into()
+                            };
+                            if topbar_toggle_pill(ui, Icon::Code, &canvas_lbl, self.show_canvas, CYAN, CYAN_SOFT, CYAN_BORDER)
+                                .on_hover_text("Open pure-Rust Code Canvas (preview, edit & save detected code)")
+                                .clicked()
+                            {
+                                self.toggle_canvas(ctx);
                             }
                         }
 
@@ -682,9 +1181,240 @@ impl LmxApp {
                             subtle_pill(ui, &txt, fg, bg, bd);
                         }
 
+                        if let Some((ref msg, at)) = self.toast {
+                            if at.elapsed().as_secs_f32() < 2.6 {
+                                subtle_pill(ui, msg, LIME, LIME_SOFT, LIME_BORDER);
+                            }
+                        }
+
                         if self.srv_running {
                             subtle_pill(ui, &format!("API {}", self.srv_addr), LIME, LIME_SOFT, LIME_BORDER);
                         }
+                    });
+                });
+            });
+    }
+
+    /// Right-hand resizable pure-Rust Code Canvas (preview, edit, auto-detect, copy & save).
+    fn ui_canvas_panel(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Chat || !self.show_canvas {
+            return;
+        }
+        // Keep linked streaming code blocks synced live in Canvas!
+        let mut is_live_source = false;
+        if let Some((mi, bi)) = self.canvas_source {
+            if let Some(m) = self.messages.get(mi) {
+                if let Some(blk) = extract_code_blocks(&m.content).into_iter().nth(bi) {
+                    if self.generating && mi + 1 == self.messages.len() {
+                        is_live_source = !blk.closed;
+                        self.canvas_code = blk.code;
+                        self.canvas_lang = blk.lang;
+                    }
+                }
+            }
+        }
+        let artifacts = self.all_chat_code_blocks();
+
+        egui::SidePanel::right("lmx_canvas_panel")
+            .resizable(true)
+            .default_width(470.0)
+            .width_range(340.0..=820.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDEBAR_BG)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(Margin::symmetric(14, 14)),
+            )
+            .show(ctx, |ui| {
+                // Header
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    paint_icon(ui.painter(), ir, Icon::Code, CYAN);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.canvas_title)
+                            .font(semibold(13.5))
+                            .frame(false)
+                            .desired_width((ui.available_width() - 120.0).max(80.0)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (cr, c_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                        if c_resp.hovered() {
+                            ui.painter().rect_filled(cr, CornerRadius::same(6), SURFACE_HI);
+                        }
+                        paint_icon(ui.painter(), cr.shrink(5.0), Icon::Close, if c_resp.hovered() { TEXT } else { TEXT_SEC });
+                        if c_resp.on_hover_text("Close Canvas").clicked() {
+                            self.show_canvas = false;
+                        }
+                        if is_live_source {
+                            subtle_pill(ui, "LIVE", LIME, LIME_SOFT, LIME_BORDER);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                // Artifact switcher strip (jump between detected code blocks or start a blank scratchpad)
+                if !artifacts.is_empty() {
+                    egui::ScrollArea::horizontal().id_salt("canvas_artifacts").show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            for (ai, (mi, bi, blk)) in artifacts.iter().enumerate() {
+                                let selected = self.canvas_source == Some((*mi, *bi));
+                                let lbl = format!("#{} {}", ai + 1, lang_display_name(&blk.lang));
+                                if ui.add(
+                                    egui::Button::new(RichText::new(lbl).font(mono_font(10.2)).color(if selected { CYAN } else { TEXT_SEC }))
+                                        .fill(if selected { CYAN_SOFT } else { SURFACE_IN })
+                                        .stroke(Stroke::new(1.0_f32, if selected { CYAN_BORDER } else { BORDER }))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(0.0, 22.0)),
+                                ).clicked() {
+                                    self.canvas_title = format!("{} snippet #{}", lang_display_name(&blk.lang), ai + 1);
+                                    self.canvas_lang = blk.lang.clone();
+                                    self.canvas_code = blk.code.clone();
+                                    self.canvas_source = Some((*mi, *bi));
+                                    self.canvas_auto_detect = false;
+                                }
+                            }
+                            if ui.add(
+                                egui::Button::new(RichText::new("+ Blank").font(mono_font(10.2)).color(TEXT_SEC))
+                                    .fill(SURFACE_IN)
+                                    .stroke(Stroke::new(1.0_f32, BORDER))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(0.0, 22.0)),
+                            ).clicked() {
+                                self.canvas_title = "Scratchpad".into();
+                                self.canvas_code.clear();
+                                self.canvas_lang = "text".into();
+                                self.canvas_source = None;
+                                self.canvas_auto_detect = true;
+                                self.canvas_edit_mode = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+
+                // Toolbar: Preview/Edit | Language | Copy | Save
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (edit_flag, lbl) in [(false, "Preview"), (true, "Edit")] {
+                        let active = self.canvas_edit_mode == edit_flag;
+                        if ui.add(
+                            egui::Button::new(RichText::new(lbl).font(semibold(11.2)).color(if active { LIME_INK } else { TEXT_SEC }))
+                                .fill(if active { LIME } else { SURFACE })
+                                .stroke(Stroke::new(1.0_f32, if active { LIME } else { BORDER }))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(56.0, 25.0)),
+                        ).clicked() {
+                            self.canvas_edit_mode = edit_flag;
+                        }
+                    }
+
+                    egui::ComboBox::from_id_salt("canvas_lang_cb")
+                        .width(96.0)
+                        .selected_text(RichText::new(if self.canvas_auto_detect {
+                            format!("Auto ({})", lang_display_name(&self.canvas_lang))
+                        } else {
+                            lang_display_name(&self.canvas_lang).to_string()
+                        }).font(mono_font(10.5)).color(TEXT))
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(self.canvas_auto_detect, "Auto-detect").clicked() {
+                                self.canvas_auto_detect = true;
+                                self.canvas_lang = detect_language(&self.canvas_code, None);
+                            }
+                            for &lang in SUPPORTED_LANGS {
+                                if ui.selectable_label(!self.canvas_auto_detect && self.canvas_lang == lang, lang_display_name(lang)).clicked() {
+                                    self.canvas_auto_detect = false;
+                                    self.canvas_lang = lang.to_string();
+                                }
+                            }
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if compact_icon_btn(ui, Icon::Save, "Save", TEXT, SURFACE_HI, BORDER_HI)
+                            .on_hover_text("Save Canvas content to a file")
+                            .clicked()
+                        {
+                            self.save_canvas_to_file();
+                        }
+                        let copied = self.is_copied("canvas");
+                        let copy_btn = if copied {
+                            compact_icon_btn(ui, Icon::Copy, "Copied", LIME_INK, LIME, LIME)
+                        } else {
+                            compact_icon_btn(ui, Icon::Copy, "Copy", TEXT_SEC, SURFACE, BORDER)
+                        };
+                        if copy_btn.clicked() {
+                            let txt = self.canvas_code.clone();
+                            self.copy_with_feedback(ctx, "canvas".into(), txt);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                // Main code viewport (reserve space for frame vertical margin + footer bar)
+                let frame_h = (ui.available_height() - 32.0).max(160.0);
+                let inner_h = (frame_h - 24.0).max(120.0);
+                egui::Frame::new()
+                    .fill(SURFACE_IN)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(inner_h);
+                        ui.set_max_height(inner_h);
+                        egui::ScrollArea::both()
+                            .id_salt("canvas_body_scroll")
+                            .max_height(inner_h)
+                            .show(ui, |ui| {
+                                if self.canvas_edit_mode {
+                                    let prev_len = self.canvas_code.len();
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.canvas_code)
+                                            .font(mono_font(12.2))
+                                            .frame(false)
+                                            .desired_width(ui.available_width().max(420.0))
+                                            .code_editor()
+                                            .hint_text(RichText::new("Paste or write code here — language auto-detects live...").color(TEXT_DIM)),
+                                    );
+                                    if self.canvas_auto_detect && self.canvas_code.len() != prev_len {
+                                        self.canvas_lang = detect_language(&self.canvas_code, None);
+                                    }
+                                    if self.canvas_source.is_some() && self.canvas_code.len() != prev_len {
+                                        self.canvas_source = None; // detached as user-edited scratchpad
+                                    }
+                                } else if self.canvas_code.is_empty() {
+                                    ui.add_space(24.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(RichText::new("No code loaded in Canvas yet.").font(body_font(13.0)).color(TEXT_SEC));
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new("Ask the model for code, click Canvas on any code block,\nor switch to Edit to paste your own.").font(body_font(11.5)).color(TEXT_DIM));
+                                        ui.add_space(10.0);
+                                        if secondary_button(ui, "Start Editing", 104.0).clicked() {
+                                            self.canvas_edit_mode = true;
+                                        }
+                                    });
+                                } else {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 12.0;
+                                        let lines = line_numbers_text(self.canvas_code.lines().count());
+                                        ui.label(RichText::new(lines).font(mono_font(12.0)).color(TEXT_DIM));
+                                        let job = highlight_code_layout(&self.canvas_code, &self.canvas_lang, mono_font(12.0));
+                                        ui.add(egui::Label::new(job).selectable(true).wrap_mode(egui::TextWrapMode::Extend));
+                                    });
+                                    ui.add_space(10.0);
+                                }
+                            });
+                    });
+
+                ui.add_space(6.0);
+                // Footer stats
+                ui.horizontal(|ui| {
+                    status_dot(ui, lang_accent(&self.canvas_lang), 6.0);
+                    ui.label(RichText::new(format_code_stats(&self.canvas_code, &self.canvas_lang)).font(mono_font(10.2)).color(TEXT_DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mode = if self.canvas_edit_mode { "EDITING" } else { "READ-ONLY" };
+                        ui.label(RichText::new(mode).font(mono_font(9.6)).color(TEXT_DIM));
                     });
                 });
             });
@@ -867,11 +1597,18 @@ impl LmxApp {
                                 }
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
+                                    let compact_meta = !self.messages.is_empty() && !self.generating;
                                     let meta_lbl = if let Some(ref info) = self.loaded {
                                         let mode = if self.temperature <= 1e-6 && self.repeat_penalty <= 1.0 { "greedy" } else { "sampled" };
-                                        format!("{} · {} ctx · max {} tok · {}", info.arch, format_ctx(info.max_ctx), self.n_predict, mode)
+                                        if compact_meta {
+                                            format!("{} · {} ctx · {mode}", info.arch, format_ctx(info.max_ctx))
+                                        } else {
+                                            format!("{} · {} ctx · max {} tok · {mode}", info.arch, format_ctx(info.max_ctx), self.n_predict)
+                                        }
+                                    } else if compact_meta {
+                                        format!("Enter to send · {} ctx", format_ctx(self.max_ctx))
                                     } else {
-                                        format!("Enter to send · Shift+Enter newline · next ctx {}", format_ctx(self.max_ctx))
+                                        format!("Enter to send · Shift+Enter newline · {} ctx", format_ctx(self.max_ctx))
                                     };
                                     if ui.add(
                                         egui::Button::new(RichText::new(meta_lbl).font(mono_font(10.6)).color(TEXT_DIM))
@@ -890,9 +1627,11 @@ impl LmxApp {
                                             submit = true;
                                         }
                                         if !self.messages.is_empty() && !self.generating {
-                                            if ghost_button(ui, "Clear").clicked() {
-                                                self.messages.clear();
-                                                self.tok_spark.clear();
+                                            if ghost_button(ui, "New").on_hover_text("Start a new chat (keeps current chat saved)").clicked() {
+                                                self.start_new_chat();
+                                            }
+                                            if ghost_button(ui, "Export .md").on_hover_text("Save conversation as Markdown").clicked() {
+                                                self.export_active_chat_md();
                                             }
                                         }
                                     });
@@ -1006,83 +1745,167 @@ impl LmxApp {
                             } else {
                                 ui.add_space(10.0);
                                 let msg_len = self.messages.len();
+                                let mut pending_canvas: Option<(usize, usize, CodeBlock)> = None;
+                                let mut pending_copy: Option<(String, String)> = None;
                                 for idx in 0..msg_len {
                                     let is_last = idx + 1 == msg_len;
-                                    let m = &mut self.messages[idx];
-                                    match m.role {
-                                        MsgRole::User => {
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                                                egui::Frame::new()
-                                                    .fill(Color32::from_rgb(25, 34, 49))
-                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 56, 78)))
-                                                    .corner_radius(CornerRadius::same(14))
-                                                    .inner_margin(Margin::symmetric(16, 11))
-                                                    .show(ui, |ui| {
-                                                        ui.set_max_width((max_col * 0.72).max(200.0));
-                                                        ui.add(egui::Label::new(RichText::new(&m.content).font(body_font(14.0)).color(TEXT)).wrap());
-                                                    });
-                                            });
-                                        }
-                                        MsgRole::Assistant => {
-                                            // Clean unboxed editorial prose directly on canvas!
-                                            ui.horizontal(|ui| {
-                                                status_dot(ui, LIME, 8.0);
-                                                ui.label(RichText::new("LLM Maxxer").font(semibold(12.5)).color(TEXT));
-                                                if m.cancelled {
-                                                    subtle_pill(ui, "STOPPED", RUST, RUST_SOFT, RUST_BORDER);
-                                                }
-                                                if let Some(ref st) = m.stats {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{:.1} tok/s · {} tok · {:.0} MiB RSS",
-                                                            st.decode_tok_s, st.generated_tokens, st.rss_mb
-                                                        ))
-                                                        .font(mono_font(10.8))
-                                                        .color(TEXT_DIM),
-                                                    );
-                                                } else if self.generating && is_last && self.live_tok_s > 0.0 {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "streaming · {:.1} tok/s · {} tok",
-                                                            self.live_tok_s, self.live_tok_count
-                                                        ))
-                                                        .font(mono_font(10.8))
-                                                        .color(LIME),
-                                                    );
-                                                }
-                                            });
+                                    let is_user = self.messages[idx].role == MsgRole::User;
+                                    if is_user {
+                                        let content_snapshot = self.messages[idx].content.clone();
+                                        let segs = parse_message_segments(&content_snapshot);
+                                        let has_code = segs.iter().any(|s| matches!(s, Segment::Code(_)));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                            egui::Frame::new()
+                                                .fill(Color32::from_rgb(25, 34, 49))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 56, 78)))
+                                                .corner_radius(CornerRadius::same(14))
+                                                .inner_margin(Margin::symmetric(16, 11))
+                                                .show(ui, |ui| {
+                                                    ui.set_max_width((max_col * 0.78).max(220.0));
+                                                    if !has_code {
+                                                        ui.add(egui::Label::new(RichText::new(&content_snapshot).font(body_font(14.0)).color(TEXT)).wrap());
+                                                    } else {
+                                                        for (si, seg) in segs.into_iter().enumerate() {
+                                                            match seg {
+                                                                Segment::Prose(p) => {
+                                                                    render_inline_prose(ui, &p, 13.8);
+                                                                    ui.add_space(4.0);
+                                                                }
+                                                                Segment::Code(blk) => {
+                                                                    let tag = format!("u-{idx}-{si}");
+                                                                    let copied = self.is_copied(&tag);
+                                                                    let (do_copy, do_canvas) = draw_code_card(ui, &blk, false, copied, &tag);
+                                                                    if do_copy {
+                                                                        pending_copy = Some((tag, blk.code.clone()));
+                                                                    }
+                                                                    if do_canvas {
+                                                                        pending_canvas = Some((idx, si, blk));
+                                                                    }
+                                                                    ui.add_space(4.0);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                    } else {
+                                        let segs = parse_message_segments(&self.messages[idx].content);
+                                        let code_total = segs.iter().filter(|s| matches!(s, Segment::Code(_))).count();
+                                        let cancelled = self.messages[idx].cancelled;
+                                        let stats = self.messages[idx].stats.clone();
+                                        let reasoning_len = self.messages[idx].reasoning.len();
+                                        let content_empty = self.messages[idx].content.is_empty();
 
-                                            if !m.reasoning.is_empty() {
-                                                ui.add_space(6.0);
-                                                let label = if m.show_reasoning { "Hide thinking" } else { "Show thinking" };
-                                                if ui.add(egui::Button::new(RichText::new(format!("{label} ({} chars)", m.reasoning.len())).font(semibold(11.5)).color(VIOLET)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
-                                                    m.show_reasoning = !m.show_reasoning;
-                                                }
-                                                if m.show_reasoning {
-                                                    egui::Frame::new()
-                                                        .fill(SURFACE_IN)
-                                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 44, 82)))
-                                                        .corner_radius(CornerRadius::same(8))
-                                                        .inner_margin(Margin::symmetric(14, 10))
-                                                        .show(ui, |ui| {
-                                                            ui.set_width(ui.available_width());
-                                                            ui.add(egui::Label::new(RichText::new(&m.reasoning).font(body_font(12.5)).color(TEXT_SEC)).wrap());
-                                                        });
+                                        // Clean unboxed editorial prose directly on canvas!
+                                        ui.horizontal(|ui| {
+                                            status_dot(ui, LIME, 8.0);
+                                            ui.label(RichText::new("LLM Maxxer").font(semibold(12.5)).color(TEXT));
+                                            if cancelled {
+                                                subtle_pill(ui, "STOPPED", RUST, RUST_SOFT, RUST_BORDER);
+                                            }
+                                            if code_total > 0 {
+                                                let lbl = if code_total == 1 {
+                                                    "1 code block".to_string()
+                                                } else {
+                                                    format!("{code_total} code blocks")
+                                                };
+                                                if ui.add(
+                                                    egui::Button::new(RichText::new(lbl).font(mono_font(10.0)).color(CYAN))
+                                                        .fill(CYAN_SOFT)
+                                                        .stroke(Stroke::new(1.0_f32, CYAN_BORDER))
+                                                        .corner_radius(CornerRadius::same(12))
+                                                        .min_size(Vec2::new(0.0, 20.0)),
+                                                ).on_hover_text("Open latest code block in Canvas").clicked() {
+                                                    if let Some((bi, blk)) = segs.iter().filter_map(|s| match s {
+                                                        Segment::Code(b) => Some(b.clone()),
+                                                        _ => None,
+                                                    }).enumerate().last() {
+                                                        pending_canvas = Some((idx, bi, blk));
+                                                    }
                                                 }
                                             }
+                                            if let Some(ref st) = stats {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{:.1} tok/s · {} tok · {:.0} MiB RSS",
+                                                        st.decode_tok_s, st.generated_tokens, st.rss_mb
+                                                    ))
+                                                    .font(mono_font(10.8))
+                                                    .color(TEXT_DIM),
+                                                );
+                                            } else if self.generating && is_last && self.live_tok_s > 0.0 {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "streaming · {:.1} tok/s · {} tok",
+                                                        self.live_tok_s, self.live_tok_count
+                                                    ))
+                                                    .font(mono_font(10.8))
+                                                    .color(LIME),
+                                                );
+                                            }
+                                        });
 
+                                        if reasoning_len > 0 {
                                             ui.add_space(6.0);
-                                            if m.content.is_empty() && m.reasoning.is_empty() && self.generating && is_last {
-                                                ui.horizontal(|ui| {
-                                                    ui.spinner();
-                                                    ui.label(RichText::new("Prefilling & streaming tokens...").font(body_font(13.0)).color(TEXT_SEC));
-                                                });
-                                            } else {
-                                                ui.add(egui::Label::new(RichText::new(&m.content).font(body_font(14.5)).color(TEXT)).selectable(true).wrap());
+                                            let show_r = self.messages[idx].show_reasoning;
+                                            let label = if show_r { "Hide thinking" } else { "Show thinking" };
+                                            if ui.add(egui::Button::new(RichText::new(format!("{label} ({reasoning_len} chars)")).font(semibold(11.5)).color(VIOLET)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
+                                                self.messages[idx].show_reasoning = !show_r;
+                                            }
+                                            if self.messages[idx].show_reasoning {
+                                                egui::Frame::new()
+                                                    .fill(SURFACE_IN)
+                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 44, 82)))
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .inner_margin(Margin::symmetric(14, 10))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(ui.available_width());
+                                                        ui.add(egui::Label::new(RichText::new(&self.messages[idx].reasoning).font(body_font(12.5)).color(TEXT_SEC)).wrap());
+                                                    });
+                                            }
+                                        }
+
+                                        ui.add_space(6.0);
+                                        if content_empty && reasoning_len == 0 && self.generating && is_last {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(RichText::new("Prefilling & streaming tokens...").font(body_font(13.0)).color(TEXT_SEC));
+                                            });
+                                        } else {
+                                            let mut block_idx = 0usize;
+                                            for seg in segs {
+                                                match seg {
+                                                    Segment::Prose(p) => {
+                                                        if !p.trim().is_empty() {
+                                                            render_inline_prose(ui, p.trim_matches('\n'), 14.3);
+                                                            ui.add_space(8.0);
+                                                        }
+                                                    }
+                                                    Segment::Code(blk) => {
+                                                        let live = !blk.closed && self.generating && is_last;
+                                                        let tag = format!("a-{idx}-{block_idx}");
+                                                        let copied = self.is_copied(&tag);
+                                                        let (do_copy, do_canvas) = draw_code_card(ui, &blk, live, copied, &tag);
+                                                        if do_copy {
+                                                            pending_copy = Some((tag, blk.code.clone()));
+                                                        }
+                                                        if do_canvas {
+                                                            pending_canvas = Some((idx, block_idx, blk));
+                                                        }
+                                                        block_idx += 1;
+                                                        ui.add_space(10.0);
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                     ui.add_space(22.0);
+                                }
+                                if let Some((tag, text)) = pending_copy {
+                                    self.copy_with_feedback(ui.ctx(), tag, text);
+                                }
+                                if let Some((mi, bi, blk)) = pending_canvas {
+                                    self.open_in_canvas(ui.ctx(), mi, bi, blk);
                                 }
                             }
                         },
@@ -1707,6 +2530,173 @@ fn ctx_preset_row(
     }
 }
 
+fn compact_icon_btn(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    fg: Color32,
+    fill: Color32,
+    border: Color32,
+) -> egui::Response {
+    let w = (label.chars().count() as f32 * 6.5 + 32.0).max(58.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::click());
+    let bg = if resp.hovered() && fill != LIME { SURFACE_HI } else { fill };
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(6), bg);
+    p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    paint_icon(
+        p,
+        egui::Rect::from_min_size(egui::Pos2::new(r.min.x + 8.0, r.center().y - 5.5), Vec2::splat(11.0)),
+        icon,
+        fg,
+    );
+    p.text(
+        egui::Pos2::new(r.min.x + 23.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        semibold(11.0),
+        fg,
+    );
+    resp
+}
+
+fn topbar_toggle_pill(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    active: bool,
+    fg_active: Color32,
+    bg_active: Color32,
+    border_active: Color32,
+) -> egui::Response {
+    let text_w = label.chars().count() as f32 * 6.8;
+    let w = (text_w + 38.0).max(78.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 29.0), Sense::click());
+    let bg = if active {
+        bg_active
+    } else if resp.hovered() {
+        SURFACE_HI
+    } else {
+        Color32::TRANSPARENT
+    };
+    let border = if active {
+        border_active
+    } else if resp.hovered() {
+        BORDER_HI
+    } else {
+        BORDER
+    };
+    let fg = if active { fg_active } else { TEXT_SEC };
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(8), bg);
+    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    paint_icon(
+        p,
+        egui::Rect::from_min_size(egui::Pos2::new(r.min.x + 10.0, r.center().y - 6.5), Vec2::splat(13.0)),
+        icon,
+        fg,
+    );
+    p.text(
+        egui::Pos2::new(r.min.x + 28.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        semibold(11.8),
+        fg,
+    );
+    resp
+}
+
+/// Obsidian syntax-highlighted code card with language badge, Copy, and Open in Canvas actions.
+/// Returns `(copy_clicked, open_canvas_clicked)`.
+fn draw_code_card(
+    ui: &mut egui::Ui,
+    blk: &CodeBlock,
+    streaming: bool,
+    copied: bool,
+    salt: &str,
+) -> (bool, bool) {
+    let mut copy_clicked = false;
+    let mut canvas_clicked = false;
+    let accent = lang_accent(&blk.lang);
+    let lines_n = blk.code.lines().count().max(1);
+
+    egui::Frame::new()
+        .fill(SURFACE_IN)
+        .stroke(Stroke::new(1.0_f32, if streaming { CYAN_BORDER } else { BORDER_HI }))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Header strip
+            egui::Frame::new()
+                .fill(Color32::from_rgb(18, 23, 32))
+                .corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 })
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, accent, 7.0);
+                        ui.label(RichText::new(lang_display_name(&blk.lang)).font(semibold(11.5)).color(TEXT));
+                        ui.label(RichText::new(format!("· {lines_n} {}", if lines_n == 1 { "line" } else { "lines" })).font(mono_font(10.0)).color(TEXT_DIM));
+                        if streaming {
+                            subtle_pill(ui, "STREAMING", CYAN, CYAN_SOFT, CYAN_BORDER);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui.add(
+                                egui::Button::new(RichText::new("Canvas").font(semibold(10.6)).color(CYAN))
+                                    .fill(CYAN_SOFT)
+                                    .stroke(Stroke::new(1.0_f32, CYAN_BORDER))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(Vec2::new(52.0, 21.0)),
+                            ).on_hover_text("Open in Code Canvas to preview, edit, or save").clicked() {
+                                canvas_clicked = true;
+                            }
+                            if ui.add(
+                                egui::Button::new(RichText::new(if copied { "Copied!" } else { "Copy" }).font(semibold(10.6)).color(if copied { LIME_INK } else { TEXT_SEC }))
+                                    .fill(if copied { LIME } else { SURFACE })
+                                    .stroke(Stroke::new(1.0_f32, if copied { LIME } else { BORDER }))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(Vec2::new(48.0, 21.0)),
+                            ).clicked() {
+                                copy_clicked = true;
+                            }
+                        });
+                    });
+                });
+
+            // Code body with subtle line numbers + horizontal scroll
+            egui::Frame::new()
+                .fill(SURFACE_IN)
+                .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 10, se: 10 })
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    egui::ScrollArea::horizontal().id_salt(salt).show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.label(RichText::new(line_numbers_text(lines_n)).font(mono_font(12.0)).color(Color32::from_rgb(70, 82, 102)));
+                            let job = highlight_code_layout(&blk.code, &blk.lang, mono_font(12.0));
+                            ui.add(egui::Label::new(job).selectable(true).wrap_mode(egui::TextWrapMode::Extend));
+                        });
+                    });
+                });
+        });
+
+    (copy_clicked, canvas_clicked)
+}
+
+fn sanitize_filename(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "snippet".into()
+    } else {
+        trimmed.chars().take(40).collect()
+    }
+}
+
 fn kv_row(ui: &mut egui::Ui, k: &str, v: &str, color: Color32) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(k).font(body_font(11.8)).color(TEXT_DIM));
@@ -1759,9 +2749,10 @@ impl eframe::App for LmxApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        // Sidebar FIRST (full height), then TopBar + Settings Drawer + Chat Composer, then CentralPanel!
+        // Sidebar FIRST (full height), then TopBar + Canvas / Settings Drawer + Chat Composer, then CentralPanel!
         self.ui_sidebar(ctx);
         self.ui_topbar(ctx);
+        self.ui_canvas_panel(ctx);
         self.ui_settings_drawer(ctx);
         self.ui_composer_panel(ctx);
 

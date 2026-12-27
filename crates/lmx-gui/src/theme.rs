@@ -347,6 +347,13 @@ pub enum Icon {
     Panel,
     Send,
     Stop,
+    Code,
+    Plus,
+    Copy,
+    Save,
+    Trash,
+    Edit,
+    Close,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -421,6 +428,46 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         Icon::Stop => {
             let b = Rect::from_center_size(c, Vec2::splat(r * 1.15));
             painter.rect_filled(b, CornerRadius::same(2), color);
+        }
+        Icon::Code => {
+            // Crisp </> glyph
+            painter.line_segment([Pos2::new(c.x - r * 0.48, c.y - r * 0.52), Pos2::new(c.x - r * 0.95, c.y)], st);
+            painter.line_segment([Pos2::new(c.x - r * 0.95, c.y), Pos2::new(c.x - r * 0.48, c.y + r * 0.52)], st);
+            painter.line_segment([Pos2::new(c.x + r * 0.48, c.y - r * 0.52), Pos2::new(c.x + r * 0.95, c.y)], st);
+            painter.line_segment([Pos2::new(c.x + r * 0.95, c.y), Pos2::new(c.x + r * 0.48, c.y + r * 0.52)], st);
+            painter.line_segment([Pos2::new(c.x - r * 0.16, c.y + r * 0.68), Pos2::new(c.x + r * 0.16, c.y - r * 0.68)], st);
+        }
+        Icon::Plus => {
+            painter.line_segment([Pos2::new(c.x - r * 0.68, c.y), Pos2::new(c.x + r * 0.68, c.y)], st);
+            painter.line_segment([Pos2::new(c.x, c.y - r * 0.68), Pos2::new(c.x, c.y + r * 0.68)], st);
+        }
+        Icon::Copy => {
+            let back = Rect::from_center_size(Pos2::new(c.x - r * 0.22, c.y - r * 0.22), Vec2::splat(r * 1.15));
+            let front = Rect::from_center_size(Pos2::new(c.x + r * 0.22, c.y + r * 0.22), Vec2::splat(r * 1.15));
+            painter.rect_stroke(back, CornerRadius::same(2), Stroke::new(1.3_f32, color), StrokeKind::Middle);
+            painter.rect_filled(front, CornerRadius::same(2), SURFACE);
+            painter.rect_stroke(front, CornerRadius::same(2), Stroke::new(1.3_f32, color), StrokeKind::Middle);
+        }
+        Icon::Save => {
+            painter.line_segment([Pos2::new(c.x, c.y - r * 0.72), Pos2::new(c.x, c.y + r * 0.28)], st);
+            painter.line_segment([Pos2::new(c.x - r * 0.42, c.y - r * 0.12), Pos2::new(c.x, c.y + r * 0.3)], st);
+            painter.line_segment([Pos2::new(c.x + r * 0.42, c.y - r * 0.12), Pos2::new(c.x, c.y + r * 0.3)], st);
+            painter.line_segment([Pos2::new(c.x - r * 0.72, c.y + r * 0.68), Pos2::new(c.x + r * 0.72, c.y + r * 0.68)], st);
+        }
+        Icon::Trash => {
+            let body = Rect::from_min_max(Pos2::new(c.x - r * 0.56, c.y - r * 0.32), Pos2::new(c.x + r * 0.56, c.y + r * 0.75));
+            painter.rect_stroke(body, CornerRadius::same(2), Stroke::new(1.35_f32, color), StrokeKind::Middle);
+            painter.line_segment([Pos2::new(c.x - r * 0.78, c.y - r * 0.35), Pos2::new(c.x + r * 0.78, c.y - r * 0.35)], st);
+            painter.line_segment([Pos2::new(c.x - r * 0.28, c.y - r * 0.68), Pos2::new(c.x + r * 0.28, c.y - r * 0.68)], st);
+        }
+        Icon::Edit => {
+            painter.line_segment([Pos2::new(c.x - r * 0.65, c.y + r * 0.65), Pos2::new(c.x + r * 0.55, c.y - r * 0.55)], st);
+            painter.line_segment([Pos2::new(c.x + r * 0.32, c.y - r * 0.78), Pos2::new(c.x + r * 0.78, c.y - r * 0.32)], st);
+            painter.line_segment([Pos2::new(c.x - r * 0.72, c.y + r * 0.72), Pos2::new(c.x - r * 0.22, c.y + r * 0.62)], Stroke::new(1.2_f32, color));
+        }
+        Icon::Close => {
+            painter.line_segment([Pos2::new(c.x - r * 0.58, c.y - r * 0.58), Pos2::new(c.x + r * 0.58, c.y + r * 0.58)], st);
+            painter.line_segment([Pos2::new(c.x + r * 0.58, c.y - r * 0.58), Pos2::new(c.x - r * 0.58, c.y + r * 0.58)], st);
         }
     }
 }
