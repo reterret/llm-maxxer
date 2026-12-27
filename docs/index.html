@@ -62,6 +62,70 @@
   <main id="top">
     <!-- HERO -->
     <section class="hero wrap">
+      <div class="neural-orbit" aria-hidden="true">
+        <div class="orbit-glow"></div>
+        <svg class="neural-mesh" viewBox="0 0 640 640" fill="none">
+          <defs>
+            <linearGradient id="neural-g1" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8CFF00" stop-opacity="0.45"/>
+              <stop offset="50%" stop-color="#22D3EE" stop-opacity="0.32"/>
+              <stop offset="100%" stop-color="#0082FB" stop-opacity="0.45"/>
+            </linearGradient>
+            <linearGradient id="neural-g2" x1="100%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.38"/>
+              <stop offset="55%" stop-color="#FF6B2B" stop-opacity="0.34"/>
+              <stop offset="100%" stop-color="#8CFF00" stop-opacity="0.28"/>
+            </linearGradient>
+          </defs>
+          <circle cx="320" cy="320" r="290" stroke="url(#neural-g1)" stroke-width="1" stroke-dasharray="6 10"/>
+          <circle cx="320" cy="320" r="218" stroke="url(#neural-g2)" stroke-width="1" stroke-dasharray="3 8"/>
+          <circle cx="320" cy="320" r="144" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
+          <!-- Neural synapse chords linking the 4 orbital poles -->
+          <path d="M320 30 Q435 190 610 320" stroke="url(#neural-g1)" stroke-width="1"/>
+          <path d="M610 320 Q435 450 320 610" stroke="url(#neural-g2)" stroke-width="1"/>
+          <path d="M320 610 Q205 450 30 320" stroke="url(#neural-g1)" stroke-width="1"/>
+          <path d="M30 320 Q205 190 320 30" stroke="url(#neural-g2)" stroke-width="1"/>
+          <line x1="320" y1="30" x2="320" y2="610" stroke="rgba(255,255,255,0.05)" stroke-width="1"/>
+          <line x1="30" y1="320" x2="610" y2="320" stroke="rgba(255,255,255,0.05)" stroke-width="1"/>
+          <path d="M115 115 Q320 265 525 115" stroke="rgba(34,211,238,0.18)" stroke-width="1"/>
+          <path d="M115 525 Q320 375 525 525" stroke="rgba(255,107,43,0.18)" stroke-width="1"/>
+          <!-- Synaptic nodes -->
+          <circle cx="474" cy="166" r="3" fill="#22D3EE" opacity="0.75"/>
+          <circle cx="474" cy="474" r="3" fill="#FF6B2B" opacity="0.75"/>
+          <circle cx="166" cy="474" r="3" fill="#0082FB" opacity="0.8"/>
+          <circle cx="166" cy="166" r="3" fill="#8CFF00" opacity="0.75"/>
+          <circle cx="320" cy="102" r="2.5" fill="#8CFF00" opacity="0.55"/>
+          <circle cx="538" cy="320" r="2.5" fill="#22D3EE" opacity="0.55"/>
+          <circle cx="320" cy="538" r="2.5" fill="#FF6B2B" opacity="0.55"/>
+          <circle cx="102" cy="320" r="2.5" fill="#0082FB" opacity="0.55"/>
+        </svg>
+
+        <div class="orbit-ring-counter"></div>
+
+        <div class="orbit-track">
+          <div class="orbit-node node-qwen">
+            <div class="orbit-badge">
+              <img src="assets/qwen.svg" alt="" width="28" height="28" />
+            </div>
+          </div>
+          <div class="orbit-node node-deepseek">
+            <div class="orbit-badge">
+              <img src="assets/deepseek.svg" alt="" width="28" height="28" />
+            </div>
+          </div>
+          <div class="orbit-node node-mistral">
+            <div class="orbit-badge">
+              <img src="assets/mistral.svg" alt="" width="28" height="28" />
+            </div>
+          </div>
+          <div class="orbit-node node-meta">
+            <div class="orbit-badge">
+              <img src="assets/meta.svg" alt="" width="28" height="28" />
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="pill-row reveal">
         <span class="pill lime"><span class="dot pulse"></span>40 Clean-Room sm_120 PTX Kernels</span>
         <span class="pill cyan"><span class="dot"></span>CLI + OpenAI API + Native Desktop App</span>

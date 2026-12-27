@@ -202,7 +202,103 @@ header.scrolled {
 }
 
 /* Hero */
-.hero { padding: 72px 0 48px; text-align: center; }
+.hero {
+  position: relative;
+  padding: 72px 0 48px;
+  text-align: center;
+  overflow: visible;
+}
+.hero > :not(.neural-orbit) {
+  position: relative;
+  z-index: 1;
+}
+
+/* Subtle Rotating Neural Circle Backdrop (4 frontier model logos) */
+.neural-orbit {
+  position: absolute;
+  top: -18px;
+  left: 50%;
+  width: min(88vw, 640px);
+  height: min(88vw, 640px);
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.44;
+  mask-image: radial-gradient(circle at center, rgba(0, 0, 0, 0.35) 0%, rgba(0, 0, 0, 0.92) 56%, rgba(0, 0, 0, 0) 76%);
+  -webkit-mask-image: radial-gradient(circle at center, rgba(0, 0, 0, 0.35) 0%, rgba(0, 0, 0, 0.92) 56%, rgba(0, 0, 0, 0) 76%);
+}
+
+.orbit-glow {
+  position: absolute;
+  inset: 14%;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(34, 211, 238, 0.14) 0%, rgba(140, 255, 0, 0.08) 42%, transparent 72%);
+  filter: blur(26px);
+}
+
+.neural-mesh {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  animation: orbit-spin 56s linear infinite;
+}
+
+.orbit-ring-counter {
+  position: absolute;
+  inset: 16%;
+  border-radius: 50%;
+  border: 1px dashed rgba(140, 255, 0, 0.2);
+  animation: orbit-spin-rev 38s linear infinite;
+}
+
+.orbit-track {
+  position: absolute;
+  inset: 0;
+  animation: orbit-spin 42s linear infinite;
+}
+
+.orbit-node {
+  position: absolute;
+  width: 56px;
+  height: 56px;
+  margin: -28px 0 0 -28px;
+}
+.node-qwen { top: 4.6%; left: 50%; }
+.node-deepseek { top: 50%; left: 95.4%; }
+.node-mistral { top: 95.4%; left: 50%; }
+.node-meta { top: 50%; left: 4.6%; }
+
+.orbit-badge {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(245, 248, 255, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  box-shadow: 0 0 28px rgba(34, 211, 238, 0.25), 0 8px 22px rgba(0, 0, 0, 0.45);
+  animation: orbit-spin-rev 42s linear infinite;
+}
+.node-qwen .orbit-badge { box-shadow: 0 0 28px rgba(8, 45, 255, 0.35), 0 8px 22px rgba(0, 0, 0, 0.45); }
+.node-deepseek .orbit-badge { box-shadow: 0 0 28px rgba(34, 211, 238, 0.38), 0 8px 22px rgba(0, 0, 0, 0.45); }
+.node-mistral .orbit-badge { box-shadow: 0 0 28px rgba(255, 107, 43, 0.38), 0 8px 22px rgba(0, 0, 0, 0.45); }
+.node-meta .orbit-badge { box-shadow: 0 0 28px rgba(0, 130, 251, 0.42), 0 8px 22px rgba(0, 0, 0, 0.45); }
+
+.orbit-badge img {
+  width: 28px;
+  height: 28px;
+  display: block;
+}
+
+@keyframes orbit-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes orbit-spin-rev {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(-360deg); }
+}
 
 .pill-row { display: flex; justify-content: center; flex-wrap: wrap; gap: 10px; margin-bottom: 26px; }
 .pill {
@@ -833,7 +929,7 @@ footer { margin-top: 40px; border-top: 1px solid var(--line); padding: 40px 0 54
 .reveal.in { opacity: 1; transform: translateY(0); }
 @media (prefers-reduced-motion: reduce) {
   .reveal { opacity: 1; transform: none; transition: none; }
-  .orb, .flow-packet, .pulse { animation: none !important; }
+  .orb, .flow-packet, .pulse, .neural-mesh, .orbit-ring-counter, .orbit-track, .orbit-badge { animation: none !important; }
 }
 
 /* Responsive */
@@ -856,4 +952,7 @@ footer { margin-top: 40px; border-top: 1px solid var(--line); padding: 40px 0 54
   .desktop-badges div { border-right: none; border-bottom: 1px solid var(--line); }
   .desktop-badges div:last-child { border-bottom: none; }
   .bar-row { grid-template-columns: 108px 1fr 84px; }
+  .neural-orbit { top: 8px; opacity: 0.28; }
+  .orbit-node { width: 42px; height: 42px; margin: -21px 0 0 -21px; }
+  .orbit-badge img { width: 22px; height: 22px; }
 }
