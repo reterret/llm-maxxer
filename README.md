@@ -8,7 +8,8 @@
 
 A pure-Rust local dense and MoE LLM inference engine tuned for **NVIDIA RTX 5070 (Blackwell `sm_120`, 12 GiB VRAM)** with **unbuffered Direct-NVMe SSD streaming** and a **strictly bounded host RAM ceiling**.
 
-- **Zero `nvcc` / Zero CUDA Toolkit** — dynamically loads `nvcuda.dll` / `libcuda.so.1` and JIT-compiles **59 clean-room PTX kernels** directly in the NVIDIA driver (~361 ms cold / ~4.5 ms cached).
+- **Zero `nvcc` / Zero CUDA Toolkit** — dynamically loads `nvcuda.dll` / `libcuda.so.1` and JIT-compiles **120 clean-room Blackwell `sm_120` PTX kernels** directly in the NVIDIA driver (~12.4 ms cached): INT8 Tensor Core `mma.sync.m16n8k32` MMQ (all 12 quant formats, per-quant tuned `N_CTA`), barrier-free register-only Flash-Decoding (`head_dim = 128`, `f16`/`q8_0`/`q4_0`), SWAR zero-bank-conflict `dp4a` GEMVs, batched prefill norms/RoPE/KV, and CUDA Graphs.
+- **Lossless Speculative Decoding & KV Quantization** — built-in zero-VRAM Prompt Lookup Decoding (PLD) with exact batched GPU verification (disable with `--no-spec`), plus `f16` / `q8_0` / `q4_0` KV cache quantization (`--kv`).
 - **Zero Python / Zero C++ / Zero `llama.cpp` subprocess** — lean CLI (~1.2 MB release binary, 3 dependencies) **plus** a native pure-Rust desktop app (`crates/lmx-gui`, `eframe`/`egui` — zero Electron, zero WebView2).
 - **Tiny Host RAM** — opens GGUF shards with `FILE_FLAG_NO_BUFFERING` / `O_DIRECT` (4 MiB aligned bounce buffer), tracks live process RSS, and caps `BoundedRamPool` to stay under `--ram-cap-mb` (default `512 MiB`).
 - **Public Domain** — released freely under [The Unlicense](LICENSE).
@@ -21,30 +22,29 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 
 | Model | Disk Size | Placement | Prefill | Decode | VRAM Used | Host RSS / Peak | NVMe Streamed |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Nanbeige 4.3 3B Uncensored** (dense looped 22×2 = 44L, `Q4_K_M`) | 2.39 GiB | Full VRAM | 68.8 tok/s | **59.67 tok/s** | 3,848 MiB | 142.6 / 146.2 MiB | 0.42 MiB |
-| **Mistral 5 Nano 95B-A7B `pruned148`** (33 GDP + 7 MQA, `IQ2_XXS`/`Q2_K`) | 8.97 GiB | Full VRAM (3,996/3,996 experts) | 42.8 tok/s | **41.09 tok/s** | 10,842 MiB | **273.4 / 289.9 MiB** | 0.38 MiB |
-| **Mistral 5 Nano 95B-A7B `pruned256`** (256 experts, exceeds VRAM) | 13.50 GiB | Hybrid (4,030/6,912, **90.7% hit**) | 3.7 tok/s | **15.19 tok/s** | 10,913 MiB | **512.3 / 513.9 MiB** | 1,097.8 MiB (unbuffered) |
-| **Muse Glimmer 1.5 30B Uncensored** (52L dense, `IQ3_S`/`IQ4_XS`/`Q5_K`) | 9.91 GiB | Full VRAM + NVMe `token_embd` | 43.9 tok/s | **42.11 tok/s\*** | 11,679 MiB | **239.8 / 239.8 MiB** | 0.34 MiB (unbuffered) |
+| **Nanbeige 4.3 3B Uncensored** (dense looped 22×2 = 44L, `Q4_K_M`, 438 ctx) | 2.39 GiB | Full VRAM | **1,166.3 tok/s** | **76.87 tok/s** (87.69 Q4 KV) | 3,874 MiB | 155.6 / 155.6 MiB | 1.30 MiB |
+| **Nanbeige 4.3 3B Uncensored** (code echo, 107 tok, lossless PLD 30/43) | 2.39 GiB | Full VRAM | **1,111.8 tok/s** | **124.53 tok/s** (bit-exact) | 3,874 MiB | 156.2 / 156.2 MiB | 0.94 MiB |
+| **Muse Glimmer 1.5 30B Uncensored** (52L dense, `IQ3_S_RCO`, 6 / 430 ctx) | 9.91 GiB | Full VRAM + NVMe `token_embd` | **316.9 tok/s** | **48.40–48.66 tok/s** (40.90 @ 430 ctx) | 11,633 MiB | **227.1 / 228.5 MiB** | 0.20–1.09 MiB |
+| **Muse Glimmer 1.5 30B Uncensored** (430 tok repeat, lossless PLD 53/58) | 9.91 GiB | Full VRAM + NVMe `token_embd` | **316.0 tok/s** | **75.00 tok/s\*** (bit-exact) | 11,633 MiB | **228.7 / 228.7 MiB** | 1.20 MiB |
+| **Mistral 5 Nano 95B-A7B `pruned148`**† (33 GDP + 7 MQA, `IQ2_XXS`/`Q2_K`) | 8.97 GiB | Full VRAM (3,996/3,996 experts) | 42.8 tok/s | **41.09 tok/s** | 10,842 MiB | **273.4 / 289.9 MiB** | 0.38 MiB |
+| **Mistral 5 Nano 95B-A7B `pruned256`**† (256 experts, exceeds VRAM) | 13.50 GiB | Hybrid (4,030/6,912, **90.7% hit**) | 3.7 tok/s | **15.19 tok/s** | 10,913 MiB | **512.3 / 513.9 MiB** | 1,097.8 MiB (unbuffered) |
 
-*\*42.11 tok/s raw / 39.39 tok/s chat (45.5 tok/s prefill) after `dp4a` Q8-activation 32w/t kernels, CUDA Graphs, and fused `rmsnorm_add_norm_q8_32` + `qkv_norm_rope_kv_dpos` (up from 18.91 tok/s baseline — **2.23× faster**); drops under heavy shared desktop Windows WDDM VRAM pressure (3.2–10.9 tok/s when background apps push VRAM near 12 GiB).*
+*\*Physics note on single-token decode: an RTX 5070 measures `582.7 GB/s` GDDR7 copy (`672.0 GB/s` theoretical), so single-token (`B=1`) dense decode of `Muse Glimmer 1.5` (`10.19 GB` active weights) is hard-bounded by memory bandwidth at **`57.2 tok/s`** measured (`65.9 tok/s` theoretical). Short single-token decode now hits **`48.40–48.66 tok/s`** (~85% of the copy roof; up from `18.91 tok/s` FP32 baseline). Multi-fold speedups come from Blackwell INT8 Tensor Core MMQ (**`17.0×` faster** Nanbeige prefill: `68.8 → 1,166.3 tok/s`; **`7.2×` faster** Muse Glimmer prefill: `43.9 → 316.9 tok/s`), barrier-free Flash-Decoding (**`2.27×`** long-ctx decode: `18.04 → 40.90 tok/s`), and lossless Speculative PLD (**`75.00 tok/s`** on Muse Glimmer repeat — breaking past the `B=1` GDDR7 bandwidth wall with bit-exact output!).*
+*†Prior baseline measurements captured before the Tensor Core / Flash-Decoding / PLD upgrade; checkpoints not present on disk during the latest run.*
 
-### Microbenchmarks (`llm-maxxer bench`, cold `19968×6656` streaming & `4096×3072`)
+### Microbenchmarks (`llm-maxxer bench`, cold `19968×6656`)
 
-- GDDR7 copy (`64 MiB v4`): **580.1 GB/s**
-- Pinned PCIe H2D DMA (`32 MiB`): **13.70 GB/s**
+- GDDR7 copy (`64 MiB v4`): **582.7 GB/s**
+- Pinned PCIe H2D DMA (`32 MiB`): **13.99 GB/s**
 - Direct-NVMe unbuffered read (`4 MiB` bounce buffer): **0.50–1.21 GB/s**
-- `GEMV Q5_K (19968×6656 dp4a)`: **154.5 µs** (**591.5 GB/s** eff.)
-- `GEMV IQ4_XS (19968×6656 dp4a)`: **120.7 µs** (**585.1 GB/s** eff.)
-- `GEMV IQ3_S (19968×6656 dp4a)`: **98.3 µs** (**581.4 GB/s** eff.)
-- `GEMV IQ3_XXS (19968×6656 dp4a)`: **94.9 µs** (**536.6 GB/s** eff.)
-- `GEMV IQ2_S (19968×6656 dp4a)`: **82.7 µs** (**514.9 GB/s** eff.)
-- `GEMV IQ2_XS (19968×6656 dp4a)`: **86.3 µs** (**445.6 GB/s** eff.)
-- `GEMV IQ2_XXS (19968×6656 dp4a)`: **80.7 µs** (**424.9 GB/s** eff.)
-- `GEMV Q6_K (4096×3072)`: **21.9 µs** (**471.3 GB/s** eff.)
-- `GEMV Q8_0 (4096×3072)`: **29.4 µs** (**455.3 GB/s** eff.)
-- `GEMV Q4_K (4096×3072)`: **17.0 µs** (**417.1 GB/s** eff.)
-- `GEMV Q2_K (4096×3072)`: **21.4 µs** (**193.4 GB/s** eff.)
-- **55/55 PTX kernel oracle checks PASSED** on RTX 5070 (`llm-maxxer test-kernels`, including odd-row `13×768` & fused Muse Glimmer oracles).
+- **`B=1` SWAR `dp4a` GEMV (12/12 quant formats, `536.8–617.8 GB/s` eff.):**
+  - `Q8_0`: **228.6 µs (617.8 GB/s)** • `Q6_K`: **180.7 µs (603.7 GB/s)** • `IQ3_XXS`: **84.5 µs (602.6 GB/s)** • `IQ2_S`: **71.6 µs (595.2 GB/s)**
+  - `Q5_K`: **154.0 µs (593.4 GB/s)** • `IQ4_XS`: **120.6 µs (585.8 GB/s)** • `Q4_0`: **128.7 µs (581.2 GB/s)** • `Q4_K`: **128.7 µs (581.0 GB/s)**
+  - `IQ2_XS`: **66.6 µs (577.0 GB/s)** • `Q2_K`: **76.8 µs (567.8 GB/s)** • `IQ2_XXS`: **60.5 µs (566.6 GB/s)** • `IQ3_S`: **106.4 µs (536.8 GB/s)**
+- **`B=64` Blackwell INT8 Tensor Core MMQ (`mma.sync.m16n8k32`, per-quant `N_CTA` 16/32/64, up to `4.67×` faster than `dp4a`):**
+  - `IQ4_XS`: **572.8 µs** • `Q4_0`: **625.1 µs** • `IQ2_XXS`: **645.8 µs** • `Q4_K`: **666.7 µs** • `Q5_K`: **675.1 µs** • `Q2_K`: **706.8 µs**
+  - `IQ3_XXS`: **731.0 µs** • `IQ2_XS`: **786.8 µs** • `Q6_K`: **879.3 µs** • `IQ3_S`: **921.8 µs** • `Q8_0`: **922.6 µs** • `IQ2_S`: **1,122.5 µs**
+- **110/110 PTX kernel oracle checks PASSED** on RTX 5070 in **both** Tensor Core (`mmq_*_tc`) and `LMX_NO_TC=1` (`dp4a`) modes (`llm-maxxer test-kernels`, including Flash-Decoding `attn_prefill_batch_{f16,q8_0,q4_0}` at `0.00e0` max error).
 
 ---
 
@@ -53,7 +53,7 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 | Family | GGUF Arch | Details | Status |
 | :--- | :--- | :--- | :--- |
 | **Mistral 5 Nano (95B-A7B)** | `nemochonk` | 3-stream Hyper-Connections, 33 Gated Delta Product (`r=3`) + 7 MQA (no RoPE), clamped `(16 * tanh(relu(x)/16))^2`, GPU-resident `gdp_gates_f32`, latent MoE + tight packing / Zipf dynamic pool | **Live RTX 5070 verified** (BOS `[1]` matches `llama-server` 5/5 within 0.02–0.05 logits) |
-| **Muse Glimmer 1.5 30B Uncensored** | `muse-glimmer` | 52L dense, QK-norm, SWA 2048 + NoPE full layers, sigmoid attention gate, sandwich post-norms (`eps=1e-8`), `logit_scale` + tanh softcap, Direct-NVMe `token_embd`, CUDA Graphs + Q8 `dp4a` + fused QKV/post-norm kernels, native `to=self`/`to=user` chat channels | **Live RTX 5070 verified** (**42.11 tok/s** raw / **39.39 tok/s** chat, 229–240 MiB RAM) |
+| **Muse Glimmer 1.5 30B Uncensored** | `muse-glimmer` | 52L dense, QK-norm, SWA 2048 + NoPE full layers, sigmoid attention gate, sandwich post-norms (`eps=1e-8`), `logit_scale` + tanh softcap, Direct-NVMe `token_embd`, Tensor Core MMQ + Flash-Decoding `hd128` + SWAR `dp4a` + PLD + CUDA Graphs | **Live RTX 5070 verified** (**316.9 tok/s** prefill, **48.4–48.7 tok/s** short / **75.0 tok/s** repeat PLD, 229 MiB RAM) |
 | **Dense & Looped** | `nanbeige`, `llama`, `qwen2`, `qwen3`, `mistral`, `gemma`, `gemma2` | SwiGLU dense runner, GQA, NeoX/interleaved RoPE, multi-loop weight reuse (`num_loops`) | **Live RTX 5070 verified** (`Nanbeige 4.3 3B`) |
 | **Qwen4 35B A3B (Official & Uncensored)** | `qwen4exp`, `qwen35moe` | Low-rank HC (no separate `output_norm`), Gated DeltaNet with sigmoid output gate & `1/sqrt(d)` scaling, QSA attention, Direct-NVMe Engram PLE XOR n-gram rolling hash (EOS-safe window), SwiGLU MoE + sigmoid shared expert | **Architecture, spec & kernel verified** (no local GGUF checkpoint present on test machine) |
 | **DeepSeek / Qwen / Mixtral MoE** | `deepseek2`, `qwen3moe`, `qwen2moe`, `mixtral`, `lfm2moe` | Sigmoid + score-bias routing, shared experts, leading dense blocks, 3-tier Direct-NVMe streaming (standard GQA; MLA KV compression planned) | **Architecture & unit verified** (no local GGUF checkpoint present on test machine) |
@@ -64,7 +64,7 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 
 - `crates/lmx-core` — 15 quant formats (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS` w/ exact GGML IQ grid & sign LUTs), CPU reference math, RSS probes, `MemoryTierPlan`.
 - `crates/lmx-io` — GGUF v2/v3 parser w/ multi-shard discovery, unbuffered `DirectFileReader`, `BoundedRamPool`, SentencePiece & byte-BPE tokenizer + chat templates.
-- `crates/lmx-cuda` — Dynamic CUDA Driver API wrapper (`nvcuda.dll`/`libcuda.so.1`), dual streams, 34 clean-room Blackwell `sm_120` PTX kernels (fallback `sm_80`), `VramExpertPool`, GPU benchmarks.
+- `crates/lmx-cuda` — Dynamic CUDA Driver API wrapper (`nvcuda.dll`/`libcuda.so.1`), dual streams, **120 clean-room Blackwell `sm_120` PTX kernels** (fallback `sm_80`) including INT8 Tensor Core `mma.sync.m16n8k32` MMQ (`ptx_mma.rs`), batched prefill + barrier-free Flash-Decoding `hd128` (`ptx_batch.rs`), `VramExpertPool`, GPU benchmarks.
 - `crates/lmx-models` — Native runners (`dense`, `nemochonk`, `qwen4exp`, `moe_generic`), sampler, unified `Engine`.
 - `crates/lmx-cli` — `doctor`, `bench`, `test-kernels`, `inspect`, `run`, `chat`, `serve` (OpenAI-compatible HTTP API with SSE streaming).
 - `crates/lmx-gui` — **`llm-maxxer-desktop`** pure-Rust native GUI (`eframe`/`egui`, glow backend, zero Electron/WebView2): Chat Studio (with collapsible `<think>` / `[THINK]` reasoning + tok/s sparkline), Models & 3-Tier Inspector, OpenAI API Server toggle, and Diagnostics/Bench studio.
@@ -83,7 +83,7 @@ cargo build --release --workspace
 ./target/release/llm-maxxer-desktop
 # (or: cargo run --release -p lmx-gui)
 
-# Inspect GPU & run all 34 clean-room PTX kernel oracles
+# Inspect GPU & run all 110 clean-room PTX kernel oracles (120 kernels)
 ./target/release/llm-maxxer doctor
 ./target/release/llm-maxxer test-kernels
 ./target/release/llm-maxxer bench --file path/to/model.gguf

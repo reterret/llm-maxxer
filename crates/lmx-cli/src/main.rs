@@ -39,6 +39,7 @@ OPTIONS:
   --repeat-penalty <F>     Repeat penalty (default: 1.0 = disabled for fast greedy)
   --ctx <N>                Max context length (default: 8192)
   --kv <TYPE>              KV cache quant: f16 | q8_0 | q4_0 (default: f16)
+  --no-spec                Disable lossless Prompt Lookup speculative decoding
   --vram-mb <N>            VRAM budget in MiB (default: 10600)
   --ram-cap-mb <N>         Hard host RAM pool ceiling in MiB (default: 512)
   --chat                   Apply model chat template in `run`
@@ -96,7 +97,7 @@ fn cmd_doctor(device: i32) -> Result<(), String> {
     }
     let t0 = Instant::now();
     let _k = GpuKernels::compile(&ctx)?;
-    println!("PTX JIT  : 67 clean-room kernels compiled in {:.1} ms (zero nvcc!)", t0.elapsed().as_secs_f64() * 1000.0);
+    println!("PTX JIT  : 120 clean-room kernels compiled in {:.1} ms (zero nvcc!)", t0.elapsed().as_secs_f64() * 1000.0);
     Ok(())
 }
 
@@ -448,7 +449,12 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
         }
         let use_q8 = matches!(
             qt,
-            QuantType::Q5_K
+            QuantType::Q2_K
+                | QuantType::Q4_0
+                | QuantType::Q4_K
+                | QuantType::Q5_K
+                | QuantType::Q6_K
+                | QuantType::Q8_0
                 | QuantType::IQ2_XXS
                 | QuantType::IQ2_XS
                 | QuantType::IQ2_S
@@ -566,7 +572,11 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
                 let hi = match qt {
                     QuantType::IQ2_XXS => (b_off % 66) == 1,
                     QuantType::Q2_K => (b_off % 84) == 81 || (b_off % 84) == 83,
+                    QuantType::Q4_K => (b_off % 144) == 1 || (b_off % 144) == 3,
                     QuantType::Q5_K => (b_off % 176) == 1 || (b_off % 176) == 3,
+                    QuantType::Q6_K => (b_off % 210) == 209,
+                    QuantType::Q8_0 => (b_off % 34) == 1,
+                    QuantType::Q4_0 => (b_off % 18) == 1,
                     _ => false,
                 };
                 *byte = if hi { 0x30 } else { (seed >> 24) as u8 };
@@ -577,7 +587,7 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
             let dy = ctx.alloc(r * 4)?;
             k.gemv(qt, dw.ptr, dxv.ptr, dy.ptr, r, c)?;
             let mut xr = vec![0.0f32; c];
-            let use_q8 = matches!(qt, QuantType::Q5_K | QuantType::IQ2_XXS);
+            let use_q8 = matches!(qt, QuantType::Q2_K | QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K | QuantType::Q8_0 | QuantType::Q4_0 | QuantType::IQ2_XXS);
             if use_q8 {
                 for (xi, xo) in xv.chunks(32).zip(xr.chunks_mut(32)) {
                     let amax = xi.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
@@ -616,7 +626,12 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
             QuantType::IQ3_XXS,
             QuantType::IQ3_S,
             QuantType::IQ4_XS,
+            QuantType::Q2_K,
+            QuantType::Q4_K,
             QuantType::Q5_K,
+            QuantType::Q6_K,
+            QuantType::Q8_0,
+            QuantType::Q4_0,
         ] {
             let rb = qt.row_bytes(odd_c);
             let mut raw = vec![0u8; rb * odd_r];
@@ -631,7 +646,12 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
                     QuantType::IQ3_XXS => (b_off % 98) == 1,
                     QuantType::IQ3_S => (b_off % 110) == 1,
                     QuantType::IQ4_XS => (b_off % 136) == 1,
+                    QuantType::Q2_K => (b_off % 84) == 81 || (b_off % 84) == 83,
+                    QuantType::Q4_K => (b_off % 144) == 1 || (b_off % 144) == 3,
                     QuantType::Q5_K => (b_off % 176) == 1 || (b_off % 176) == 3,
+                    QuantType::Q6_K => (b_off % 210) == 209,
+                    QuantType::Q8_0 => (b_off % 34) == 1,
+                    QuantType::Q4_0 => (b_off % 18) == 1,
                     _ => false,
                 };
                 *byte = if hi { 0x30 } else { (seed >> 24) as u8 };
@@ -844,6 +864,186 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
     }
     check_close("gdn_step_f32", &ctx.download_vec_f32(&dog, gh * gv)?, &want_gdn, 1e-4)?;
 
+    // 8. Phase 2 Batched Prefill / Speculative Verify Oracles (all 12 dp4a GEMMs + batch norms/rope/kv/attn)
+    {
+        let b_r = 19usize;
+        let b_c = 768usize;
+        for batch in [8usize, 13usize, 37usize] {
+            let xv: Vec<f32> = (0..batch * b_c)
+                .map(|i| (i as f32 * 0.037).sin() * 0.35 + (i as f32 * 0.011).cos() * 0.15)
+                .collect();
+            let mut xr = vec![0.0f32; batch * b_c];
+            for b in 0..batch {
+                for (xi, xo) in xv[b * b_c..(b + 1) * b_c].chunks(32).zip(xr[b * b_c..(b + 1) * b_c].chunks_mut(32)) {
+                    let amax = xi.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let d = amax / 127.0;
+                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    for (a, bv) in xi.iter().zip(xo.iter_mut()) {
+                        *bv = ((a * inv).round_ties_even().clamp(-127.0, 127.0)) * d;
+                    }
+                }
+            }
+            let dxv = ctx.upload_vec_f32(&xv)?;
+            k.quantize_q8_32_batch(dxv.ptr, b_c, batch)?;
+            for qt in [
+                QuantType::IQ2_XXS,
+                QuantType::IQ2_XS,
+                QuantType::IQ2_S,
+                QuantType::IQ3_XXS,
+                QuantType::IQ3_S,
+                QuantType::IQ4_XS,
+                QuantType::Q2_K,
+                QuantType::Q4_K,
+                QuantType::Q5_K,
+                QuantType::Q6_K,
+                QuantType::Q8_0,
+                QuantType::Q4_0,
+            ] {
+                let rb = qt.row_bytes(b_c);
+                let mut raw = vec![0u8; rb * b_r];
+                let mut seed = 0x1234_5678_9ABC_DEF0_u64 ^ (qt as u64 * 0x2227) ^ (batch as u64);
+                for (idx, byte) in raw.iter_mut().enumerate() {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let b_off = idx % rb;
+                    let hi = match qt {
+                        QuantType::IQ2_XXS => (b_off % 66) == 1,
+                        QuantType::IQ2_XS => (b_off % 74) == 1,
+                        QuantType::IQ2_S => (b_off % 82) == 1,
+                        QuantType::IQ3_XXS => (b_off % 98) == 1,
+                        QuantType::IQ3_S => (b_off % 110) == 1,
+                        QuantType::IQ4_XS => (b_off % 136) == 1,
+                        QuantType::Q2_K => (b_off % 84) == 81 || (b_off % 84) == 83,
+                        QuantType::Q4_K => (b_off % 144) == 1 || (b_off % 144) == 3,
+                        QuantType::Q5_K => (b_off % 176) == 1 || (b_off % 176) == 3,
+                        QuantType::Q6_K => (b_off % 210) == 209,
+                        QuantType::Q8_0 => (b_off % 34) == 1,
+                        QuantType::Q4_0 => (b_off % 18) == 1,
+                        _ => false,
+                    };
+                    *byte = if hi { 0x30 } else { (seed >> 24) as u8 };
+                }
+                let dw = ctx.upload_bytes(&raw)?;
+                let dy = ctx.alloc(batch * b_r * 4)?;
+                k.gemm_prequant(qt, dw.ptr, dxv.ptr, dy.ptr, b_r, b_c, batch)?;
+                let mut want = vec![0.0f32; batch * b_r];
+                for b in 0..batch {
+                    for ri in 0..b_r {
+                        want[b * b_r + ri] = dot_quant_f32(qt, &raw[ri * rb..(ri + 1) * rb], &xr[b * b_c..(b + 1) * b_c]);
+                    }
+                }
+                let got = ctx.download_vec_f32(&dy, batch * b_r)?;
+                check_close(&format!("gemm_{}_b{}x{}x{}", qt.name(), batch, b_r, b_c), &got, &want, 5e-2)?;
+            }
+        }
+
+        // Batched sandwich rmsnorm_add_norm_q8_32_batch_f32 + rope_batch_f32
+        let (bb, fc) = (5usize, 512usize);
+        let fx: Vec<f32> = (0..bb * fc).map(|i| (i as f32 * 0.043).sin() * 1.1).collect();
+        let fp: Vec<f32> = (0..bb * fc).map(|i| (i as f32 * 0.067).cos() * 0.8).collect();
+        let fpost: Vec<f32> = (0..fc).map(|i| 0.5 + (i as f32 * 0.03).sin() * 0.4).collect();
+        let fpre: Vec<f32> = (0..fc).map(|i| 0.8 + (i as f32 * 0.02).cos() * 0.3).collect();
+        let mut want_x = vec![0.0f32; bb * fc];
+        let mut want_xq = vec![0.0f32; bb * fc];
+        for b in 0..bb {
+            let mut pn = vec![0.0f32; fc];
+            rmsnorm(&fp[b * fc..(b + 1) * fc], &fpost, 1e-8, &mut pn);
+            for i in 0..fc {
+                want_x[b * fc + i] = fx[b * fc + i] + pn[i];
+            }
+            let mut xp = vec![0.0f32; fc];
+            rmsnorm(&want_x[b * fc..(b + 1) * fc], &fpre, 1e-5, &mut xp);
+            for (xi, xo) in xp.chunks(32).zip(want_xq[b * fc..(b + 1) * fc].chunks_mut(32)) {
+                let amax = xi.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let d = amax / 127.0;
+                let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                for (a, bv) in xi.iter().zip(xo.iter_mut()) {
+                    *bv = ((a * inv).round_ties_even().clamp(-127.0, 127.0)) * d;
+                }
+            }
+        }
+        let d_fx = ctx.upload_vec_f32(&fx)?;
+        let d_fp = ctx.upload_vec_f32(&fp)?;
+        let d_fpost = ctx.upload_vec_f32(&fpost)?;
+        let d_fpre = ctx.upload_vec_f32(&fpre)?;
+        k.rmsnorm_add_norm_q8_32_batch_f32(d_fx.ptr, d_fp.ptr, d_fpost.ptr, d_fpre.ptr, fc, 1e-8, 1e-5, bb)?;
+        check_close("rmsnorm_add_norm_q8_batch(x)", &ctx.download_vec_f32(&d_fx, bb * fc)?, &want_x, 1e-4)?;
+        let rb4 = QuantType::Q4_K.row_bytes(fc);
+        let mut raw4 = vec![0u8; rb4 * 8];
+        let mut sd = 0xDEAD_1234_5678_u64;
+        for (idx, byte) in raw4.iter_mut().enumerate() {
+            sd = sd.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let bo = idx % rb4;
+            *byte = if (bo % 144) == 1 || (bo % 144) == 3 { 0x30 } else { (sd >> 24) as u8 };
+        }
+        let dw4 = ctx.upload_bytes(&raw4)?;
+        let dy4 = ctx.alloc(bb * 8 * 4)?;
+        k.gemm_prequant(QuantType::Q4_K, dw4.ptr, d_fx.ptr, dy4.ptr, 8, fc, bb)?;
+        let mut want4 = vec![0.0f32; bb * 8];
+        for b in 0..bb {
+            for ri in 0..8 {
+                want4[b * 8 + ri] = dot_quant_f32(QuantType::Q4_K, &raw4[ri * rb4..(ri + 1) * rb4], &want_xq[b * fc..(b + 1) * fc]);
+            }
+        }
+        check_close("rmsnorm_add_norm_q8_batch(dot)", &ctx.download_vec_f32(&dy4, bb * 8)?, &want4, 5e-2)?;
+
+        // rope_batch_f32
+        for neox in [false, true] {
+            let (nh, hd, sp) = (4usize, 128usize, 7usize);
+            let rv: Vec<f32> = (0..bb * nh * hd).map(|i| (i as f32 * 0.05).sin()).collect();
+            let dr = ctx.upload_vec_f32(&rv)?;
+            k.rope_batch_f32(dr.ptr, hd, nh, sp, hd, 500_000.0, neox, bb)?;
+            let mut want_r = rv.clone();
+            for b in 0..bb {
+                for hi in 0..nh {
+                    let off = (b * nh + hi) * hd;
+                    apply_rope_head(&mut want_r[off..off + hd], sp + b, hd, 500_000.0, neox);
+                }
+            }
+            check_close(&format!("rope_batch(neox={neox})"), &ctx.download_vec_f32(&dr, bb * nh * hd)?, &want_r, 1e-4)?;
+        }
+
+        // kv_store_batch_q + attn_prefill_batch_q vs sequential decode (f16, q8_0, q4_0 + SWA window!)
+        let (nh, nk, hd, max_c, sp, b_at) = (4usize, 2usize, 128usize, 32usize, 6usize, 5usize);
+        let sc = 1.0 / (hd as f32).sqrt();
+        for kvq in [KvQuant::F16, KvQuant::Q8_0, KvQuant::Q4_0] {
+            for win in [0usize, 4usize] {
+                let kb = kvq.cache_bytes(max_c, nk, hd);
+                let kc_s = ctx.alloc(kb)?;
+                let vc_s = ctx.alloc(kb)?;
+                let kc_b = ctx.alloc(kb)?;
+                let vc_b = ctx.alloc(kb)?;
+                let k_all: Vec<f32> = (0..(sp + b_at) * nk * hd).map(|i| (i as f32 * 0.071).sin() * 0.8).collect();
+                let v_all: Vec<f32> = (0..(sp + b_at) * nk * hd).map(|i| (i as f32 * 0.093).cos() * 0.7).collect();
+                let q_bat: Vec<f32> = (0..b_at * nh * hd).map(|i| (i as f32 * 0.053).sin() * 0.9).collect();
+                let dk_all = ctx.upload_vec_f32(&k_all)?;
+                let dv_all = ctx.upload_vec_f32(&v_all)?;
+                let dq_bat = ctx.upload_vec_f32(&q_bat)?;
+                // Sequential reference
+                let mut want_a = vec![0.0f32; b_at * nh * hd];
+                let d_out_s = ctx.alloc(nh * hd * 4)?;
+                for t in 0..(sp + b_at) {
+                    k.kv_store_q(kvq, kc_s.ptr, vc_s.ptr, dk_all.ptr + (t * nk * hd * 4) as u64, dv_all.ptr + (t * nk * hd * 4) as u64, nk, hd, max_c, t)?;
+                    if t >= sp {
+                        let b = t - sp;
+                        k.attn_decode_q(kvq, d_out_s.ptr, dq_bat.ptr + (b * nh * hd * 4) as u64, kc_s.ptr, vc_s.ptr, nh, nk, hd, t + 1, sc, win)?;
+                        want_a[b * nh * hd..(b + 1) * nh * hd].copy_from_slice(&ctx.download_vec_f32(&d_out_s, nh * hd)?);
+                    }
+                }
+                // Batched: prefix + batch store + causal prefill attention
+                k.kv_store_batch_q(kvq, kc_b.ptr, vc_b.ptr, dk_all.ptr, dv_all.ptr, nk, hd, max_c, 0, sp)?;
+                k.kv_store_batch_q(kvq, kc_b.ptr, vc_b.ptr, dk_all.ptr + (sp * nk * hd * 4) as u64, dv_all.ptr + (sp * nk * hd * 4) as u64, nk, hd, max_c, sp, b_at)?;
+                let d_out_b = ctx.alloc(b_at * nh * hd * 4)?;
+                k.attn_prefill_batch_q(kvq, d_out_b.ptr, dq_bat.ptr, kc_b.ptr, vc_b.ptr, nh, nk, hd, sp, b_at, sc, win)?;
+                check_close(
+                    &format!("attn_prefill_batch_{}_w{}", kvq.label(), win),
+                    &ctx.download_vec_f32(&d_out_b, b_at * nh * hd)?,
+                    &want_a,
+                    1e-4,
+                )?;
+            }
+        }
+    }
+
     println!("ALL PTX KERNEL ORACLES PASSED on {}!", ctx.info.name);
     Ok(())
 }
@@ -883,6 +1083,14 @@ fn print_stats(st: &GenStats) {
         "  NVMe IO : {:.2} MiB read (unbuffered={})",
         st.nvme_streamed_mb, st.unbuffered_io
     );
+    if st.spec_drafted > 0 {
+        eprintln!(
+            "  SpecPLD : {}/{} drafts accepted ({:.0}%)",
+            st.spec_accepted,
+            st.spec_drafted,
+            (st.spec_accepted as f64) * 100.0 / (st.spec_drafted as f64)
+        );
+    }
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, String), String> {
@@ -1062,6 +1270,7 @@ fn run_main() -> Result<(), String> {
         None => KvQuant::F16,
     };
     let direct_io = !has_flag(rest, &["--no-direct-io"]);
+    let speculative = !has_flag(rest, &["--no-spec"]);
     let as_json = has_flag(rest, &["--json"]);
 
     match cmd {
@@ -1084,7 +1293,7 @@ fn run_main() -> Result<(), String> {
 
             let ctx = CudaContext::new(device)?;
             let kernels = GpuKernels::compile(&ctx)?;
-            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io, kv_quant };
+            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io, kv_quant, speculative };
             let t_load = Instant::now();
             let mut engine = Engine::load(&ctx, &kernels, &model, opts)?;
             eprintln!("Loaded in {:.2}s: {}", t_load.elapsed().as_secs_f64(), engine.summary());
@@ -1121,7 +1330,7 @@ fn run_main() -> Result<(), String> {
             let temp: f32 = flag_val(rest, &["--temp"]).and_then(|v| v.parse().ok()).unwrap_or(0.6);
             let ctx = CudaContext::new(device)?;
             let kernels = GpuKernels::compile(&ctx)?;
-            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io, kv_quant };
+            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io, kv_quant, speculative };
             let mut engine = Engine::load(&ctx, &kernels, &model, opts)?;
             println!("LLM Maxxer Chat — {}", engine.summary());
             println!("Type 'exit' to quit.\n");
@@ -1163,7 +1372,7 @@ fn run_main() -> Result<(), String> {
             let port: u16 = flag_val(rest, &["--port"]).and_then(|v| v.parse().ok()).unwrap_or(8080);
             let ctx = CudaContext::new(device)?;
             let kernels = GpuKernels::compile(&ctx)?;
-            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io, kv_quant };
+            let opts = RunOptions { max_ctx, vram_budget_mb: vram_mb, ram_cap_mb, direct_io, kv_quant, speculative };
             let mut engine = Engine::load(&ctx, &kernels, &model, opts)?;
             cmd_serve(&mut engine, &host, port)
         }

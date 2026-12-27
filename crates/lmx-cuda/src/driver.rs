@@ -337,7 +337,10 @@ impl CudaContext {
         self.api.check(
             unsafe { (self.api.cuMemcpyHtoD_v2)(dst, src.as_ptr() as *const c_void, src.len()) },
             "cuMemcpyHtoD",
-        )
+        )?;
+        // Non-blocking `compute_stream`/`dma_stream` do NOT order against legacy stream 0;
+        // sync stream 0 so uploads >64 KiB are strictly visible before subsequent launches.
+        self.api.check(unsafe { (self.api.cuStreamSynchronize)(ptr::null_mut()) }, "sync_h2d")
     }
 
     pub fn download_sync(&self, dst: &mut [u8], src: CuDevicePtr) -> Result<(), String> {
@@ -355,10 +358,12 @@ impl CudaContext {
         if bytes == 0 {
             return Ok(());
         }
+        self.sync_compute()?;
         self.api.check(
             unsafe { (self.api.cuMemcpyDtoD_v2)(dst, src, bytes) },
             "cuMemcpyDtoD",
-        )
+        )?;
+        self.api.check(unsafe { (self.api.cuStreamSynchronize)(ptr::null_mut()) }, "sync_d2d")
     }
 
     pub fn upload_async(&self, dst: CuDevicePtr, src: *const u8, bytes: usize, stream: CuStream) -> Result<(), String> {

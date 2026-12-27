@@ -1,4 +1,4 @@
-//! Hardware Doctor, 67-kernel clean-room PTX oracle suite, and GPU/NVMe microbenchmarks
+//! Hardware Doctor, 120-kernel clean-room PTX oracle suite, and GPU/NVMe microbenchmarks
 //! executed safely on the dedicated inference worker thread.
 
 use lmx_core::math::{apply_rope_head, l2_norm_inplace, relu_sqr, rmsnorm, sigmoid, silu, softmax_inplace, softplus};

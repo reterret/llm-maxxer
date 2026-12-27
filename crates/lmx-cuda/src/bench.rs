@@ -71,12 +71,18 @@ pub fn run_gpu_benchmarks(ctx: &CudaContext, kernels: &GpuKernels) -> Result<Ben
     } else {
         (4096usize, 3072usize)
     };
-    let x = ctx.upload_vec_f32(&vec![0.1f32; cols])?;
-    let y = ctx.alloc(rows * 4)?;
+    let bench_gemm = std::env::var("LMX_BENCH_GEMM").ok().and_then(|v| v.parse::<usize>().ok());
+    let x = ctx.upload_vec_f32(&vec![0.1f32; cols * bench_gemm.unwrap_or(1)])?;
+    let y = ctx.alloc(rows * 4 * bench_gemm.unwrap_or(1))?;
     let mut gemvs = Vec::new();
     let qts: &[QuantType] = if large {
         &[
+            QuantType::Q4_K,
             QuantType::Q5_K,
+            QuantType::Q6_K,
+            QuantType::Q2_K,
+            QuantType::Q8_0,
+            QuantType::Q4_0,
             QuantType::IQ2_XXS,
             QuantType::IQ2_XS,
             QuantType::IQ2_S,
@@ -91,6 +97,7 @@ pub fn run_gpu_benchmarks(ctx: &CudaContext, kernels: &GpuKernels) -> Result<Ben
             QuantType::Q6_K,
             QuantType::Q2_K,
             QuantType::Q8_0,
+            QuantType::Q4_0,
             QuantType::IQ2_XXS,
             QuantType::IQ2_XS,
             QuantType::IQ2_S,
@@ -132,7 +139,12 @@ pub fn run_gpu_benchmarks(ctx: &CudaContext, kernels: &GpuKernels) -> Result<Ben
         };
         let preq = matches!(
             qt,
-            QuantType::Q5_K
+            QuantType::Q4_K
+                | QuantType::Q5_K
+                | QuantType::Q6_K
+                | QuantType::Q2_K
+                | QuantType::Q8_0
+                | QuantType::Q4_0
                 | QuantType::IQ2_XXS
                 | QuantType::IQ2_XS
                 | QuantType::IQ2_S
@@ -141,7 +153,10 @@ pub fn run_gpu_benchmarks(ctx: &CudaContext, kernels: &GpuKernels) -> Result<Ben
                 | QuantType::IQ4_XS
         );
         // Warmup
-        if preq {
+        if let Some(bg) = bench_gemm {
+            kernels.quantize_q8_32_batch(x.ptr, cols, bg)?;
+            kernels.gemm_prequant(qt, w.ptr, x.ptr, y.ptr, rows, cols, bg)?;
+        } else if preq {
             kernels.quantize_q8_32(x.ptr, cols)?;
             kernels.gemv_prequant(qt, w.ptr, x.ptr, y.ptr, rows, cols)?;
         } else {
@@ -155,7 +170,9 @@ pub fn run_gpu_benchmarks(ctx: &CudaContext, kernels: &GpuKernels) -> Result<Ben
                 (Some(b), 1) => b.ptr,
                 _ => w.ptr,
             };
-            if preq {
+            if let Some(bg) = bench_gemm {
+                kernels.gemm_prequant(qt, wp, x.ptr, y.ptr, rows, cols, bg)?;
+            } else if preq {
                 kernels.gemv_prequant(qt, wp, x.ptr, y.ptr, rows, cols)?;
             } else {
                 kernels.gemv(qt, wp, x.ptr, y.ptr, rows, cols)?;
@@ -165,7 +182,7 @@ pub fn run_gpu_benchmarks(ctx: &CudaContext, kernels: &GpuKernels) -> Result<Ben
         ctx.sync_event(ev1)?;
         let ms = ctx.event_elapsed_ms(ev0, ev1)? as f64;
         let us = (ms * 1000.0) / (g_iters as f64);
-        let total_b = ((rb * rows) as f64) + ((cols * 4) as f64);
+        let total_b = ((rb * rows) as f64) + ((cols * 4 * bench_gemm.unwrap_or(1)) as f64);
         let eff_gbs = total_b / (us * 1000.0);
         gemvs.push(GemvBench {
             quant: qt.name(),
@@ -176,6 +193,9 @@ pub fn run_gpu_benchmarks(ctx: &CudaContext, kernels: &GpuKernels) -> Result<Ben
         });
     }
 
+    if bench_gemm.is_some() {
+        eprintln!("REGS(gemm): {}", kernels.gemm_reg_stats());
+    }
     ctx.destroy_event(ev0);
     ctx.destroy_event(ev1);
 

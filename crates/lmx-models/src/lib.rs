@@ -6,5 +6,6 @@ pub mod nemochonk;
 pub mod qwen4exp;
 pub mod sampler;
 
+pub use dense::BatchLogits;
 pub use engine::{Engine, GenStats, RunOptions};
 pub use sampler::{Sampler, SamplerConfig};

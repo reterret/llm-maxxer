@@ -422,6 +422,7 @@ impl LmxApp {
                 ram_cap_mb: self.ram_cap_mb,
                 direct_io: self.direct_io,
                 kv_quant: self.kv_quant,
+                speculative: true,
             },
         });
     }
@@ -2318,7 +2319,7 @@ impl LmxApp {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Diagnostics & Benchmarks").font(semibold(22.0)).color(TEXT));
-                    ui.label(RichText::new("Probe CUDA, compile 67 clean-room PTX kernels, verify oracles, and measure GDDR7 / PCIe / NVMe.").font(body_font(13.0)).color(TEXT_SEC));
+                    ui.label(RichText::new("Probe CUDA, compile 120 clean-room PTX kernels, verify oracles, and measure GDDR7 / PCIe / NVMe.").font(body_font(13.0)).color(TEXT_SEC));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let idle = !self.diag_busy && !self.generating && !self.loading;
@@ -2362,7 +2363,7 @@ impl LmxApp {
                     ui.columns(3, |c| {
                         stat_cell(&mut c[0], "GPU", &format!("{} ({} #{})", d.gpu_name, d.sm, d.device_index));
                         stat_cell(&mut c[1], "VRAM", &format!("{} / {}", format_bytes(d.free_vram), format_bytes(d.total_vram)));
-                        stat_cell(&mut c[2], "PTX JIT (67 kernels)", &format!("{:.1} ms", d.jit_ms));
+                        stat_cell(&mut c[2], "PTX JIT (120 kernels)", &format!("{:.1} ms", d.jit_ms));
                     });
                     ui.add_space(8.0);
                     ui.columns(3, |c| {

@@ -127,7 +127,7 @@
       </div>
 
       <div class="pill-row reveal">
-        <span class="pill lime"><span class="dot pulse"></span>59 Clean-Room sm_120 PTX Kernels</span>
+        <span class="pill lime"><span class="dot pulse"></span>120 Clean-Room sm_120 PTX Kernels</span>
         <span class="pill cyan"><span class="dot"></span>CLI + OpenAI API + Native Desktop App</span>
         <span class="pill rust"><span class="dot"></span>Public Domain &bull; The Unlicense</span>
       </div>
@@ -394,7 +394,7 @@ cargo build --release -p lmx-gui
       <div class="sec-head reveal">
         <div class="sec-kicker">Architecture</div>
         <h2>Three memory tiers. Zero RAM bloat.</h2>
-        <p>LLM Maxxer loads <code>nvcuda.dll</code> / <code>libcuda.so.1</code> directly, JIT-compiles 59 clean-room <code>sm_120</code> PTX kernels (with Q8 <code>dp4a</code> &amp; CUDA Graphs) in milliseconds, and bypasses the OS page cache with unbuffered Direct-NVMe reads.</p>
+        <p>LLM Maxxer loads <code>nvcuda.dll</code> / <code>libcuda.so.1</code> directly, JIT-compiles 120 clean-room <code>sm_120</code> PTX kernels (INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ, Flash-Decoding <code>hd128</code>, SWAR <code>dp4a</code> &amp; CUDA Graphs) in milliseconds, and bypasses the OS page cache with unbuffered Direct-NVMe reads.</p>
       </div>
 
       <!-- Animated dataflow diagram -->
@@ -419,7 +419,7 @@ cargo build --release -p lmx-gui
         <div class="flow-link" aria-hidden="true">
           <span class="flow-track"></span>
           <span class="flow-packet p-cyan"></span>
-          <span class="flow-label mono">PCIe H2D &bull; 13.89 GB/s</span>
+          <span class="flow-label mono">PCIe H2D &bull; 13.99 GB/s</span>
         </div>
         <div class="flow-node vram-node">
           <span class="flow-tag lime">TIER 1 &bull; RTX 5070 GDDR7</span>
@@ -430,13 +430,13 @@ cargo build --release -p lmx-gui
         <div class="flow-link" aria-hidden="true">
           <span class="flow-track"></span>
           <span class="flow-packet p-lime"></span>
-          <span class="flow-label mono">582.0 GB/s copy v4</span>
+          <span class="flow-label mono">582.7 GB/s copy v4</span>
         </div>
         <div class="flow-node ptx-node">
           <span class="flow-tag violet">BLACKWELL sm_120</span>
-          <strong>59 PTX Kernels</strong>
-          <span class="mono">779 ms JIT</span>
-          <small>Zero nvcc &bull; 40/40 oracles</small>
+          <strong>120 PTX Kernels</strong>
+          <span class="mono">12.4 ms cached</span>
+          <small>Zero nvcc &bull; 110/110 oracles</small>
         </div>
       </div>
 
@@ -536,32 +536,37 @@ cargo build --release -p lmx-gui
           <h3>End-to-End Decode Speed</h3>
           <div class="bars bench-bars">
             <div class="bar-row">
-              <span class="mono">Nanbeige 3B</span>
+              <span class="mono">Nanbeige PLD</span>
               <div class="bar-track"><div class="bar-fill fill-lime" data-width="100%"></div></div>
-              <span class="mono lime">67.4 tok/s*</span>
+              <span class="mono lime">124.5 tok/s</span>
             </div>
             <div class="bar-row">
-              <span class="mono">Nanbeige CLI</span>
-              <div class="bar-track"><div class="bar-fill fill-lime" data-width="88.5%"></div></div>
-              <span class="mono">59.7 tok/s</span>
+              <span class="mono">Nanbeige 3B</span>
+              <div class="bar-track"><div class="bar-fill fill-lime" data-width="61.7%"></div></div>
+              <span class="mono">76.9 tok/s</span>
             </div>
             <div class="bar-row">
-              <span class="mono">M5 Nano 148</span>
-              <div class="bar-track"><div class="bar-fill fill-cyan" data-width="60.9%"></div></div>
-              <span class="mono">41.1 tok/s</span>
+              <span class="mono">Muse 1.5 PLD</span>
+              <div class="bar-track"><div class="bar-fill fill-cyan" data-width="60.2%"></div></div>
+              <span class="mono">75.0 tok/s*</span>
             </div>
             <div class="bar-row">
               <span class="mono">Muse 1.5 30B</span>
-              <div class="bar-track"><div class="bar-fill fill-cyan" data-width="28.0%"></div></div>
-              <span class="mono">42.1 tok/s&dagger;</span>
+              <div class="bar-track"><div class="bar-fill fill-cyan" data-width="38.9%"></div></div>
+              <span class="mono">48.4 tok/s&dagger;</span>
+            </div>
+            <div class="bar-row">
+              <span class="mono">M5 Nano 148</span>
+              <div class="bar-track"><div class="bar-fill fill-cyan" data-width="33.0%"></div></div>
+              <span class="mono">41.1 tok/s&ddagger;</span>
             </div>
             <div class="bar-row">
               <span class="mono">M5 Nano 256</span>
-              <div class="bar-track"><div class="bar-fill fill-rust" data-width="22.5%"></div></div>
-              <span class="mono">15.2 tok/s</span>
+              <div class="bar-track"><div class="bar-fill fill-rust" data-width="12.2%"></div></div>
+              <span class="mono">15.2 tok/s&ddagger;</span>
             </div>
           </div>
-          <p class="note">*67.44 tok/s via <code>llm-maxxer serve</code>. &dagger;<code>Muse Glimmer 1.5</code> hits 42.11 tok/s raw / 39.39 tok/s chat (43.9&ndash;45.5 tok/s prefill, <strong>2.23&times;</strong> faster than 18.91 tok/s FP32 baseline) via Q8 <code>dp4a</code> 32w/t kernels, CUDA Graphs &amp; fused norms; drops under Windows WDDM VRAM pressure (3.2&ndash;10.9 tok/s when background apps fill 12 GiB).</p>
+          <p class="note">*Lossless Speculative PLD (bit-exact, 53/58 accepted) breaks past the single-token GDDR7 copy roof (<code>582.7 / 10.19 = 57.2 tok/s</code>). &dagger;Single-token <code>Muse Glimmer 1.5</code> short decode hits <code>48.40&ndash;48.66 tok/s</code> (<code>40.90 tok/s</code> @ 430 ctx; <strong>316.9 tok/s</strong> Tensor Core prefill, <strong>7.2&times;</strong> vs 43.9 tok/s baseline); drops under heavy Windows WDDM VRAM pressure. &ddagger;Prior baseline before Tensor Core / Flash-Decoding / PLD upgrade.</p>
         </div>
 
         <div class="card cyan">
@@ -609,67 +614,68 @@ cargo build --release -p lmx-gui
           </thead>
           <tbody>
             <tr>
-              <td><strong>Nanbeige 4.3 3B Uncensored</strong><br /><span class="sub-cell">Dense looped 22&times;2 = 44L &bull; Q4_K_M</span></td>
+              <td><strong>Nanbeige 4.3 3B Uncensored</strong><br /><span class="sub-cell">Dense looped 22&times;2 = 44L &bull; Q4_K_M &bull; 438 ctx / Code PLD</span></td>
               <td class="mono">2.39 GiB</td>
               <td>Full VRAM</td>
-              <td class="mono">68.8 tok/s</td>
-              <td class="mono lime"><strong>59.67 tok/s</strong></td>
-              <td class="mono">3,848 MiB</td>
-              <td class="mono">142.6 / 146.2 MiB</td>
-              <td class="mono">0.42 MiB</td>
+              <td class="mono lime"><strong>1,166.3 tok/s</strong></td>
+              <td class="mono lime"><strong>76.9 / 124.5* tok/s</strong></td>
+              <td class="mono">3,874 MiB</td>
+              <td class="mono">155.6 / 156.2 MiB</td>
+              <td class="mono">1.30 MiB</td>
             </tr>
             <tr>
-              <td><strong>Mistral 5 Nano 95B-A7B (pruned148)</strong><br /><span class="sub-cell">33 GDP + 7 MQA &bull; IQ2_XXS / Q2_K</span></td>
+              <td><strong>Muse Glimmer 1.5 30B Uncensored</strong><br /><span class="sub-cell">52L dense &bull; SWA 2048 &bull; IQ3_S_RCO &bull; 6/430 ctx / Repeat PLD</span></td>
+              <td class="mono">9.91 GiB</td>
+              <td>Full VRAM + NVMe embd</td>
+              <td class="mono cyan"><strong>316.9 tok/s</strong></td>
+              <td class="mono cyan"><strong>48.4 / 75.0* tok/s</strong></td>
+              <td class="mono">11,633 MiB</td>
+              <td class="mono">227.1 / 228.7 MiB</td>
+              <td class="mono">1.09 MiB</td>
+            </tr>
+            <tr>
+              <td><strong>Mistral 5 Nano 95B-A7B (pruned148)&ddagger;</strong><br /><span class="sub-cell">33 GDP + 7 MQA &bull; IQ2_XXS / Q2_K</span></td>
               <td class="mono">8.97 GiB</td>
               <td>Full VRAM (3,996/3,996)</td>
               <td class="mono">42.8 tok/s</td>
-              <td class="mono lime"><strong>41.09 tok/s</strong></td>
+              <td class="mono"><strong>41.09 tok/s</strong></td>
               <td class="mono">10,842 MiB</td>
               <td class="mono">273.4 / 289.9 MiB</td>
               <td class="mono">0.38 MiB</td>
             </tr>
             <tr>
-              <td><strong>Mistral 5 Nano 95B-A7B (pruned256)</strong><br /><span class="sub-cell">256 experts &bull; exceeds 12 GiB VRAM</span></td>
+              <td><strong>Mistral 5 Nano 95B-A7B (pruned256)&ddagger;</strong><br /><span class="sub-cell">256 experts &bull; exceeds 12 GiB VRAM</span></td>
               <td class="mono">13.50 GiB</td>
               <td>Hybrid (4,030/6,912, 90.7% hit)</td>
               <td class="mono">3.7 tok/s</td>
-              <td class="mono cyan"><strong>15.19 tok/s</strong></td>
+              <td class="mono"><strong>15.19 tok/s</strong></td>
               <td class="mono">10,913 MiB</td>
               <td class="mono">512.3 / 513.9 MiB</td>
               <td class="mono">1,097.8 MiB</td>
-            </tr>
-            <tr>
-              <td><strong>Muse Glimmer 1.5 30B Uncensored</strong><br /><span class="sub-cell">52L dense &bull; SWA 2048 &bull; IQ3_S / IQ4_XS / Q5_K</span></td>
-              <td class="mono">9.91 GiB</td>
-              <td>Full VRAM + NVMe embd</td>
-              <td class="mono">43.9 tok/s</td>
-              <td class="mono cyan"><strong>42.11 tok/s&dagger;</strong></td>
-              <td class="mono">11,679 MiB</td>
-              <td class="mono">239.8 / 239.8 MiB</td>
-              <td class="mono">0.34 MiB</td>
             </tr>
           </tbody>
         </table>
       </div>
 
       <div class="card reveal">
-        <span class="badge">Clean-Room Blackwell PTX &bull; Cold 19968&times;6656 dp4a &amp; 4096&times;3072 GEMV</span>
+        <span class="badge">Clean-Room Blackwell PTX &bull; Cold 19968&times;6656 SWAR dp4a (12/12 Quants) &amp; Tensor Core MMQ</span>
         <h3 style="margin-bottom:18px">Effective Quantized Memory Bandwidth (RTX 5070)</h3>
         <div class="bars bench-bars">
-          <div class="bar-row"><span class="mono">GEMV Q5_K</span><div class="bar-track"><div class="bar-fill" data-width="88.0%"></div></div><span class="mono">591.5 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GEMV IQ4_XS</span><div class="bar-track"><div class="bar-fill" data-width="87.1%"></div></div><span class="mono">585.1 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GEMV IQ3_S</span><div class="bar-track"><div class="bar-fill" data-width="86.5%"></div></div><span class="mono">581.4 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GDDR7 Copy v4</span><div class="bar-track"><div class="bar-fill" data-width="86.3%"></div></div><span class="mono">580.1 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GEMV IQ3_XXS</span><div class="bar-track"><div class="bar-fill" data-width="79.9%"></div></div><span class="mono">536.6 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GEMV IQ2_S</span><div class="bar-track"><div class="bar-fill" data-width="76.6%"></div></div><span class="mono">514.9 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GEMV Q6_K</span><div class="bar-track"><div class="bar-fill" data-width="70.1%"></div></div><span class="mono">471.3 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GEMV Q8_0</span><div class="bar-track"><div class="bar-fill" data-width="67.8%"></div></div><span class="mono">455.3 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GEMV IQ2_XS</span><div class="bar-track"><div class="bar-fill" data-width="66.3%"></div></div><span class="mono">445.6 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GEMV IQ2_XXS</span><div class="bar-track"><div class="bar-fill" data-width="63.2%"></div></div><span class="mono">424.9 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GEMV Q4_K</span><div class="bar-track"><div class="bar-fill" data-width="62.1%"></div></div><span class="mono">417.1 GB/s</span></div>
-          <div class="bar-row"><span class="mono">GEMV Q2_K</span><div class="bar-track"><div class="bar-fill" data-width="28.8%"></div></div><span class="mono">193.4 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV Q8_0</span><div class="bar-track"><div class="bar-fill" data-width="91.9%"></div></div><span class="mono">617.8 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV Q6_K</span><div class="bar-track"><div class="bar-fill" data-width="89.8%"></div></div><span class="mono">603.7 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV IQ3_XXS</span><div class="bar-track"><div class="bar-fill" data-width="89.7%"></div></div><span class="mono">602.6 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV IQ2_S</span><div class="bar-track"><div class="bar-fill" data-width="88.6%"></div></div><span class="mono">595.2 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV Q5_K</span><div class="bar-track"><div class="bar-fill" data-width="88.3%"></div></div><span class="mono">593.4 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV IQ4_XS</span><div class="bar-track"><div class="bar-fill" data-width="87.2%"></div></div><span class="mono">585.8 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GDDR7 Copy v4</span><div class="bar-track"><div class="bar-fill" data-width="86.7%"></div></div><span class="mono">582.7 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV Q4_0</span><div class="bar-track"><div class="bar-fill" data-width="86.5%"></div></div><span class="mono">581.2 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV Q4_K</span><div class="bar-track"><div class="bar-fill" data-width="86.5%"></div></div><span class="mono">581.0 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV IQ2_XS</span><div class="bar-track"><div class="bar-fill" data-width="85.9%"></div></div><span class="mono">577.0 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV Q2_K</span><div class="bar-track"><div class="bar-fill" data-width="84.5%"></div></div><span class="mono">567.8 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV IQ2_XXS</span><div class="bar-track"><div class="bar-fill" data-width="84.3%"></div></div><span class="mono">566.6 GB/s</span></div>
+          <div class="bar-row"><span class="mono">GEMV IQ3_S</span><div class="bar-track"><div class="bar-fill" data-width="79.9%"></div></div><span class="mono">536.8 GB/s</span></div>
         </div>
-        <p class="note">Scaled against 672.0&nbsp;GB/s theoretical RTX 5070 peak. <code>Q5_K</code>/<code>IQ*</code> use 32w/t Q8-activation <code>dp4a.s32.s32</code> measured on cold <code>19968&times;6656</code> matrices (<code>LMX_BENCH_LARGE=1</code>); <code>Q6_K</code>/<code>Q8_0</code>/<code>Q4_K</code>/<code>Q2_K</code> measured at <code>4096&times;3072</code>. Pinned PCIe H2D DMA: <code>13.70 GB/s</code> (32&nbsp;MiB) &bull; PTX JIT: <code>4.5 ms</code> cached (59 kernels, zero <code>nvcc</code>) &bull; 55/55 GPU oracles passed.</p>
+        <p class="note">Scaled against 672.0&nbsp;GB/s theoretical RTX 5070 peak. All 12/12 formats use zero-bank-conflict SWAR <code>dp4a.s32.s32</code> measured on cold <code>19968&times;6656</code> matrices (<code>LMX_BENCH_LARGE=1</code>); batched <code>B=64</code> prefill runs clean-room INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ (<code>572.8&ndash;1,122.5 &mu;s</code>, up to <strong>4.67&times;</strong> faster than <code>dp4a</code>). Pinned PCIe H2D DMA: <code>13.99 GB/s</code> (32&nbsp;MiB) &bull; PTX JIT: <code>12.4 ms</code> cached (120 kernels, zero <code>nvcc</code>) &bull; 110/110 GPU oracles passed in both TC &amp; <code>dp4a</code> modes.</p>
       </div>
     </section>
 

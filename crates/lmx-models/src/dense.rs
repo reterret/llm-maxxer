@@ -3,9 +3,36 @@
 
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
-use lmx_cuda::{CudaContext, CudaGraph, GpuBuf, GpuKernels, PinnedBuf};
+use lmx_cuda::{CudaContext, CudaGraph, GpuBuf, GpuKernels, PinnedBuf, MAX_BATCH_Q8};
 use lmx_io::{DirectFileReader, GgufFile, TensorInfo};
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchLogits {
+    None,
+    Last,
+    All,
+}
+
+pub(crate) fn choose_max_batch(free_vram: u64, per_tok_bytes: usize, hi_thresh_mb: u64) -> usize {
+    if let Ok(v) = std::env::var("LMX_BATCH") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            return n.clamp(1, MAX_BATCH_Q8);
+        }
+    }
+    let mb = 1024 * 1024u64;
+    if free_vram > hi_thresh_mb * mb + (64 * per_tok_bytes) as u64 {
+        MAX_BATCH_Q8
+    } else if free_vram > 128 * mb + (32 * per_tok_bytes) as u64 {
+        32
+    } else if free_vram > 64 * mb + (16 * per_tok_bytes) as u64 {
+        16
+    } else {
+        8
+    }
+}
+
+pub(crate) const MAX_VERIFY_TOKENS: usize = 8;
 
 pub struct GpuWeight<'a> {
     pub buf: GpuBuf<'a>,
@@ -159,9 +186,13 @@ pub struct DenseRunner<'a> {
     gate: GpuBuf<'a>,
     up: GpuBuf<'a>,
     logits: GpuBuf<'a>,
+    logits_batch: Option<GpuBuf<'a>>,
     argmax_out: GpuBuf<'a>,
+    argmax_batch_out: GpuBuf<'a>,
     d_pos: GpuBuf<'a>,
     embd_pinned: PinnedBuf<'a>,
+    pub max_batch: usize,
+    pub max_verify: usize,
     kv_quant: KvQuant,
     use_graphs: bool,
     graph_prefill: Option<CudaGraph<'a>>,
@@ -226,25 +257,38 @@ impl<'a> DenseRunner<'a> {
 
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.n_kv * cfg.head_dim;
+        let (free_v, _) = ctx.mem_info();
+        let per_tok = (cfg.n_embd * 3 + q_dim * 2 + kv_dim * 2 + cfg.n_ff * 2) * 4;
+        let max_batch = choose_max_batch(free_v, per_tok, 192);
+        let logits_batch = if free_v > (MAX_VERIFY_TOKENS * cfg.vocab * 4) as u64 + 128 * 1024 * 1024 {
+            Some(ctx.alloc(MAX_VERIFY_TOKENS * cfg.vocab * 4)?)
+        } else {
+            None
+        };
+        let max_verify = if logits_batch.is_some() { MAX_VERIFY_TOKENS } else { 1 };
         Ok(Self {
-            x: ctx.alloc(cfg.n_embd * 4)?,
-            xb: ctx.alloc(cfg.n_embd * 4)?,
-            q: ctx.alloc(q_dim * 4)?,
-            k: ctx.alloc(kv_dim * 4)?,
-            v: ctx.alloc(kv_dim * 4)?,
-            attn_out: ctx.alloc(q_dim * 4)?,
-            proj: ctx.alloc(cfg.n_embd * 4)?,
-            gate: ctx.alloc(cfg.n_ff * 4)?,
-            up: ctx.alloc(cfg.n_ff * 4)?,
+            x: ctx.alloc(max_batch * cfg.n_embd * 4)?,
+            xb: ctx.alloc(max_batch * cfg.n_embd * 4)?,
+            q: ctx.alloc(max_batch * q_dim * 4)?,
+            k: ctx.alloc(max_batch * kv_dim * 4)?,
+            v: ctx.alloc(max_batch * kv_dim * 4)?,
+            attn_out: ctx.alloc(max_batch * q_dim * 4)?,
+            proj: ctx.alloc(max_batch * cfg.n_embd * 4)?,
+            gate: ctx.alloc(max_batch * cfg.n_ff * 4)?,
+            up: ctx.alloc(max_batch * cfg.n_ff * 4)?,
             logits: ctx.alloc(cfg.vocab * 4)?,
+            logits_batch,
             argmax_out: ctx.alloc(4)?,
+            argmax_batch_out: ctx.alloc(MAX_VERIFY_TOKENS * 4)?,
             d_pos: ctx.alloc(4)?,
-            embd_pinned: ctx.alloc_pinned(cfg.n_embd * 4 + 16)?,
+            embd_pinned: ctx.alloc_pinned(max_batch * cfg.n_embd * 4 + 16)?,
+            max_batch,
+            max_verify,
             kv_quant,
             use_graphs: ctx.supports_graphs() && std::env::var("LMX_NO_GRAPH").is_err(),
             graph_prefill: None,
             graph_decode: None,
-            row_tmp: vec![0.0f32; cfg.n_embd],
+            row_tmp: vec![0.0f32; max_batch * cfg.n_embd],
             raw_row: vec![0u8; emb_rb],
             cfg,
             ctx,
@@ -402,7 +446,7 @@ impl<'a> DenseRunner<'a> {
         let rb = emb_qt.row_bytes(self.cfg.n_embd);
         let row_off = self.emb_info.file_offset + ((token_id as u64) * (rb as u64));
         self.readers[self.emb_info.shard_idx].read_exact_at(row_off, &mut self.raw_row)?;
-        dequantize_row(emb_qt, &self.raw_row, &mut self.row_tmp);
+        dequantize_row(emb_qt, &self.raw_row, &mut self.row_tmp[..self.cfg.n_embd]);
 
         let embd_bytes = self.cfg.n_embd * 4;
         let bytes = unsafe {
@@ -435,6 +479,188 @@ impl<'a> DenseRunner<'a> {
             return Ok(());
         }
         self.emit_forward(compute_logits)
+    }
+
+    /// Batched multi-token forward pass (prefill chunks & speculative PLD verification).
+    /// Reads each weight matrix ONCE per `B_TILE = 8` tokens (L2-shared across `batch <= max_batch`).
+    pub fn forward_batch(&mut self, tokens: &[u32], start_pos: usize, logits_mode: BatchLogits) -> Result<(), String> {
+        let batch = tokens.len();
+        if batch == 0 {
+            return Ok(());
+        }
+        if batch == 1 && logits_mode != BatchLogits::All {
+            return self.step(tokens[0], start_pos, logits_mode == BatchLogits::Last);
+        }
+        if batch > self.max_batch {
+            return Err(format!("batch {batch} exceeds max_batch {}", self.max_batch));
+        }
+        if logits_mode == BatchLogits::All && batch > self.max_verify {
+            return Err(format!("verify batch {batch} exceeds max_verify {}", self.max_verify));
+        }
+        if start_pos + batch > self.cfg.max_ctx {
+            return Err(format!("context limit {} reached", self.cfg.max_ctx));
+        }
+
+        let emb_qt = self.emb_info.require_quant()?;
+        let ne = self.cfg.n_embd;
+        let rb = emb_qt.row_bytes(ne);
+        let reader = &self.readers[self.emb_info.shard_idx];
+        for (b, &tok) in tokens.iter().enumerate() {
+            if let Some(prev) = tokens[..b].iter().position(|&t| t == tok) {
+                self.row_tmp.copy_within(prev * ne..(prev + 1) * ne, b * ne);
+                continue;
+            }
+            let row_off = self.emb_info.file_offset + (tok as u64) * (rb as u64);
+            reader.read_exact_at(row_off, &mut self.raw_row)?;
+            dequantize_row(emb_qt, &self.raw_row, &mut self.row_tmp[b * ne..(b + 1) * ne]);
+        }
+
+        let embd_bytes = batch * ne * 4;
+        let raw_bytes = unsafe {
+            std::slice::from_raw_parts(self.row_tmp.as_ptr() as *const u8, embd_bytes)
+        };
+        self.ctx.sync_compute()?;
+        self.embd_pinned.as_mut_slice()[..embd_bytes].copy_from_slice(raw_bytes);
+        self.ctx.upload_async(self.x.ptr, self.embd_pinned.ptr, embd_bytes, self.ctx.compute_stream)?;
+
+        let q_dim = self.cfg.n_head * self.cfg.head_dim;
+        let kq_scale = 1.0 / (self.cfg.head_dim as f32).sqrt();
+        let n_log = self.cfg.n_logical();
+
+        for il in 0..n_log {
+            let l = &self.layers[il % self.cfg.n_phys];
+            let qkv_dp4a = GpuKernels::is_dp4a_supported(l.wq.qt, l.wq.cols)
+                && GpuKernels::is_dp4a_supported(l.wk.qt, l.wk.cols)
+                && GpuKernels::is_dp4a_supported(l.wv.qt, l.wv.cols);
+            if qkv_dp4a && ne <= 8192 {
+                self.kernels.rmsnorm_quant_q8_32_batch_f32(self.x.ptr, l.attn_norm.ptr, ne, self.cfg.eps, batch)?;
+                self.kernels.gemm_prequant(l.wq.qt, l.wq.buf.ptr, self.xb.ptr, self.q.ptr, l.wq.rows, l.wq.cols, batch)?;
+                self.kernels.gemm_prequant(l.wk.qt, l.wk.buf.ptr, self.xb.ptr, self.k.ptr, l.wk.rows, l.wk.cols, batch)?;
+                self.kernels.gemm_prequant(l.wv.qt, l.wv.buf.ptr, self.xb.ptr, self.v.ptr, l.wv.rows, l.wv.cols, batch)?;
+            } else {
+                self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.attn_norm.ptr, batch, ne, self.cfg.eps)?;
+                self.kernels.quantize_q8_32_batch(self.xb.ptr, ne, batch)?;
+                for (w, dst) in [(&l.wq, self.q.ptr), (&l.wk, self.k.ptr), (&l.wv, self.v.ptr)] {
+                    if GpuKernels::is_dp4a_supported(w.qt, w.cols) {
+                        self.kernels.gemm_prequant(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols, batch)?;
+                    } else {
+                        self.kernels.gemm(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols, batch)?;
+                    }
+                }
+            }
+
+            if let Some(ref qn) = l.q_norm {
+                self.kernels.rmsnorm_f32(self.q.ptr, self.q.ptr, qn.ptr, batch * self.cfg.n_head, self.cfg.head_dim, self.cfg.eps)?;
+            }
+            if let Some(ref kn) = l.k_norm {
+                self.kernels.rmsnorm_f32(self.k.ptr, self.k.ptr, kn.ptr, batch * self.cfg.n_kv, self.cfg.head_dim, self.cfg.eps)?;
+            }
+
+            self.kernels.rope_batch_f32(self.q.ptr, self.cfg.head_dim, self.cfg.n_head, start_pos, self.cfg.n_rot, self.cfg.rope_base, self.cfg.neox_rope, batch)?;
+            self.kernels.rope_batch_f32(self.k.ptr, self.cfg.head_dim, self.cfg.n_kv, start_pos, self.cfg.n_rot, self.cfg.rope_base, self.cfg.neox_rope, batch)?;
+
+            self.kernels.kv_store_batch_q(
+                self.kv_quant,
+                self.k_caches[il].ptr,
+                self.v_caches[il].ptr,
+                self.k.ptr,
+                self.v.ptr,
+                self.cfg.n_kv,
+                self.cfg.head_dim,
+                self.cfg.max_ctx,
+                start_pos,
+                batch,
+            )?;
+            self.kernels.attn_prefill_batch_q(
+                self.kv_quant,
+                self.attn_out.ptr,
+                self.q.ptr,
+                self.k_caches[il].ptr,
+                self.v_caches[il].ptr,
+                self.cfg.n_head,
+                self.cfg.n_kv,
+                self.cfg.head_dim,
+                start_pos,
+                batch,
+                kq_scale,
+                0,
+            )?;
+            self.kernels.gemm(l.wo.qt, l.wo.buf.ptr, self.attn_out.ptr, self.proj.ptr, ne, q_dim, batch)?;
+            self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, batch * ne)?;
+
+            let gu_dp4a = GpuKernels::is_dp4a_supported(l.w_gate.qt, l.w_gate.cols)
+                && GpuKernels::is_dp4a_supported(l.w_up.qt, l.w_up.cols);
+            if gu_dp4a && ne <= 8192 {
+                self.kernels.rmsnorm_quant_q8_32_batch_f32(self.x.ptr, l.ffn_norm.ptr, ne, self.cfg.eps, batch)?;
+                self.kernels.gemm_prequant(l.w_gate.qt, l.w_gate.buf.ptr, self.xb.ptr, self.gate.ptr, l.w_gate.rows, l.w_gate.cols, batch)?;
+                self.kernels.gemm_prequant(l.w_up.qt, l.w_up.buf.ptr, self.xb.ptr, self.up.ptr, l.w_up.rows, l.w_up.cols, batch)?;
+            } else {
+                self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, batch, ne, self.cfg.eps)?;
+                self.kernels.quantize_q8_32_batch(self.xb.ptr, ne, batch)?;
+                for (w, dst) in [(&l.w_gate, self.gate.ptr), (&l.w_up, self.up.ptr)] {
+                    if GpuKernels::is_dp4a_supported(w.qt, w.cols) {
+                        self.kernels.gemm_prequant(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols, batch)?;
+                    } else {
+                        self.kernels.gemm(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols, batch)?;
+                    }
+                }
+            }
+
+            if GpuKernels::is_dp4a_supported(l.w_down.qt, l.w_down.cols) {
+                self.kernels.silu_mul_quant_q8_32_batch_f32(self.gate.ptr, self.up.ptr, self.cfg.n_ff, batch)?;
+                self.kernels.gemm_prequant(l.w_down.qt, l.w_down.buf.ptr, self.gate.ptr, self.proj.ptr, l.w_down.rows, l.w_down.cols, batch)?;
+            } else {
+                self.kernels.silu_mul_f32(self.gate.ptr, self.gate.ptr, self.up.ptr, batch * self.cfg.n_ff)?;
+                self.kernels.gemm(l.w_down.qt, l.w_down.buf.ptr, self.gate.ptr, self.proj.ptr, l.w_down.rows, l.w_down.cols, batch)?;
+            }
+            self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, batch * ne)?;
+
+            let loop_norm = self.cfg.n_loops > 1
+                && (il + 1) % self.cfg.n_phys == 0
+                && (il + 1) < n_log
+                && !self.cfg.skip_loop_final_norm;
+            if loop_norm {
+                self.kernels.rmsnorm_f32(self.x.ptr, self.x.ptr, self.output_norm.ptr, batch, ne, self.cfg.eps)?;
+            }
+        }
+
+        match logits_mode {
+            BatchLogits::None => {}
+            BatchLogits::Last => {
+                let last_x = self.x.ptr + ((batch - 1) * ne * 4) as u64;
+                if GpuKernels::is_dp4a_supported(self.output.qt, self.output.cols) && ne <= 8192 {
+                    self.kernels.rmsnorm_quant_q8_32_f32(last_x, self.output_norm.ptr, ne, self.cfg.eps)?;
+                    self.kernels.gemv_prequant(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.output.rows, self.output.cols)?;
+                } else {
+                    self.kernels.rmsnorm_f32(self.xb.ptr, last_x, self.output_norm.ptr, 1, ne, self.cfg.eps)?;
+                    self.kernels.gemv(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.output.rows, self.output.cols)?;
+                }
+            }
+            BatchLogits::All => {
+                let lb = self.logits_batch.as_ref().ok_or("logits_batch not allocated")?;
+                if GpuKernels::is_dp4a_supported(self.output.qt, self.output.cols) && ne <= 8192 {
+                    self.kernels.rmsnorm_quant_q8_32_batch_f32(self.x.ptr, self.output_norm.ptr, ne, self.cfg.eps, batch)?;
+                    self.kernels.gemm_prequant(self.output.qt, self.output.buf.ptr, self.xb.ptr, lb.ptr, self.output.rows, self.output.cols, batch)?;
+                } else {
+                    self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, self.output_norm.ptr, batch, ne, self.cfg.eps)?;
+                    self.kernels.gemm(self.output.qt, self.output.buf.ptr, self.xb.ptr, lb.ptr, self.output.rows, self.output.cols, batch)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn argmax_batch_gpu(&self, count: usize) -> Result<Vec<u32>, String> {
+        let lb = self.logits_batch.as_ref().ok_or("logits_batch not allocated")?;
+        for b in 0..count {
+            let lptr = lb.ptr + (b * self.cfg.vocab * 4) as u64;
+            let optr = self.argmax_batch_out.ptr + (b * 4) as u64;
+            self.kernels.argmax_f32(optr, lptr, self.cfg.vocab)?;
+        }
+        self.ctx.sync_compute()?;
+        let mut raw = vec![0u8; count * 4];
+        self.ctx.download_sync(&mut raw, self.argmax_batch_out.ptr)?;
+        Ok(raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
     pub fn argmax_gpu(&self) -> Result<u32, String> {

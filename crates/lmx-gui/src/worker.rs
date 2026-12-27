@@ -251,7 +251,7 @@ fn run_cuda_session(
     cancel: &Arc<AtomicBool>,
     egui_ctx: &egui::Context,
 ) -> SessionExit {
-    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Initializing CUDA device {device} & JIT-compiling 67 PTX kernels...")));
+    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Initializing CUDA device {device} & JIT-compiling 120 PTX kernels...")));
     let cuda_ctx = match CudaContext::new(device) {
         Ok(c) => c,
         Err(e) => {
@@ -274,7 +274,7 @@ fn run_cuda_session(
         }
     };
     let jit_ms = t_jit.elapsed().as_secs_f64() * 1000.0;
-    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Ready — {} (67 PTX kernels in {jit_ms:.1} ms)", cuda_ctx.info.name)));
+    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Ready — {} (120 PTX kernels in {jit_ms:.1} ms)", cuda_ctx.info.name)));
 
     let mut engine: Option<Engine<'_>> = None;
     let mut server: Option<(TcpListener, String, u64)> = None;
