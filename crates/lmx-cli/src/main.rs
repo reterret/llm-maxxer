@@ -95,7 +95,7 @@ fn cmd_doctor(device: i32) -> Result<(), String> {
     }
     let t0 = Instant::now();
     let _k = GpuKernels::compile(&ctx)?;
-    println!("PTX JIT  : 40 clean-room kernels compiled in {:.1} ms (zero nvcc!)", t0.elapsed().as_secs_f64() * 1000.0);
+    println!("PTX JIT  : 59 clean-room kernels compiled in {:.1} ms (zero nvcc!)", t0.elapsed().as_secs_f64() * 1000.0);
     Ok(())
 }
 
@@ -436,14 +436,35 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
                 v
             };
         }
+        let mut x_q8_ref = vec![0.0f32; cols];
+        for (xi, xo) in x_vec.chunks(32).zip(x_q8_ref.chunks_mut(32)) {
+            let amax = xi.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            for (a, b) in xi.iter().zip(xo.iter_mut()) {
+                *b = ((a * inv).round_ties_even().clamp(-127.0, 127.0)) * d;
+            }
+        }
+        let use_q8 = matches!(
+            qt,
+            QuantType::Q5_K
+                | QuantType::IQ2_XXS
+                | QuantType::IQ2_XS
+                | QuantType::IQ2_S
+                | QuantType::IQ3_XXS
+                | QuantType::IQ3_S
+                | QuantType::IQ4_XS
+        );
+        let ref_x = if use_q8 { &x_q8_ref } else { &x_vec };
         let mut want = vec![0.0f32; rows];
         for r in 0..rows {
-            want[r] = dot_quant_f32(qt, &raw[r * rb..(r + 1) * rb], &x_vec);
+            want[r] = dot_quant_f32(qt, &raw[r * rb..(r + 1) * rb], ref_x);
         }
         let dw = ctx.upload_bytes(&raw)?;
         k.gemv(qt, dw.ptr, dx.ptr, dy.ptr, rows, cols)?;
         let got = ctx.download_vec_f32(&dy, rows)?;
-        check_close(&format!("gemv_{}", qt.name()), &got, &want, 1e-2)?;
+        let tol = if use_q8 { 5e-2 } else { 1e-2 };
+        check_close(&format!("gemv_{}", qt.name()), &got, &want, tol)?;
     }
 
     // 6. Test realistic Mistral-5-Nano shapes: attn_decode_f16(16,1,256), gemv_IQ2_XXS(64x4096), gemv_Q2_K(64x4096), gemv_Q5_K(64x3072), vec_axpy_f32
@@ -518,8 +539,153 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
             let dw = ctx.upload_bytes(&raw)?;
             let dy = ctx.alloc(r * 4)?;
             k.gemv(qt, dw.ptr, dxv.ptr, dy.ptr, r, c)?;
-            let want: Vec<f32> = (0..r).map(|ri| dot_quant_f32(qt, &raw[ri * rb..(ri + 1) * rb], &xv)).collect();
-            check_close(&format!("gemv_{}_{}x{}", qt.name(), r, c), &ctx.download_vec_f32(&dy, r)?, &want, 1e-2)?;
+            let mut xr = vec![0.0f32; c];
+            let use_q8 = matches!(qt, QuantType::Q5_K | QuantType::IQ2_XXS);
+            if use_q8 {
+                for (xi, xo) in xv.chunks(32).zip(xr.chunks_mut(32)) {
+                    let amax = xi.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let d = amax / 127.0;
+                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    for (a, b) in xi.iter().zip(xo.iter_mut()) {
+                        *b = ((a * inv).round_ties_even().clamp(-127.0, 127.0)) * d;
+                    }
+                }
+            } else {
+                xr.copy_from_slice(&xv);
+            }
+            let want: Vec<f32> = (0..r).map(|ri| dot_quant_f32(qt, &raw[ri * rb..(ri + 1) * rb], &xr)).collect();
+            check_close(&format!("gemv_{}_{}x{}", qt.name(), r, c), &ctx.download_vec_f32(&dy, r)?, &want, if use_q8 { 5e-2 } else { 1e-2 })?;
+        }
+
+        // Odd-row (rows=13) dp4a + gemv_prequant boundary tests (verifies 2-row/warp has_b=false safety!)
+        let odd_r = 13usize;
+        let odd_c = 768usize;
+        let xv: Vec<f32> = (0..odd_c).map(|i| (i as f32 * 0.041).sin() * 0.35).collect();
+        let mut xr = vec![0.0f32; odd_c];
+        for (xi, xo) in xv.chunks(32).zip(xr.chunks_mut(32)) {
+            let amax = xi.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            for (a, b) in xi.iter().zip(xo.iter_mut()) {
+                *b = ((a * inv).round_ties_even().clamp(-127.0, 127.0)) * d;
+            }
+        }
+        let dxv = ctx.upload_vec_f32(&xv)?;
+        k.quantize_q8_32(dxv.ptr, odd_c)?;
+        for qt in [
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ2_S,
+            QuantType::IQ3_XXS,
+            QuantType::IQ3_S,
+            QuantType::IQ4_XS,
+            QuantType::Q5_K,
+        ] {
+            let rb = qt.row_bytes(odd_c);
+            let mut raw = vec![0u8; rb * odd_r];
+            let mut seed = 0xCAFE_BABE_u64 ^ (qt as u64 * 0x1337);
+            for (idx, byte) in raw.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let b_off = idx % rb;
+                let hi = match qt {
+                    QuantType::IQ2_XXS => (b_off % 66) == 1,
+                    QuantType::IQ2_XS => (b_off % 74) == 1,
+                    QuantType::IQ2_S => (b_off % 82) == 1,
+                    QuantType::IQ3_XXS => (b_off % 98) == 1,
+                    QuantType::IQ3_S => (b_off % 110) == 1,
+                    QuantType::IQ4_XS => (b_off % 136) == 1,
+                    QuantType::Q5_K => (b_off % 176) == 1 || (b_off % 176) == 3,
+                    _ => false,
+                };
+                *byte = if hi { 0x30 } else { (seed >> 24) as u8 };
+            }
+            let dw = ctx.upload_bytes(&raw)?;
+            let dy = ctx.alloc(odd_r * 4)?;
+            k.gemv_prequant(qt, dw.ptr, dxv.ptr, dy.ptr, odd_r, odd_c)?;
+            let want: Vec<f32> = (0..odd_r).map(|ri| dot_quant_f32(qt, &raw[ri * rb..(ri + 1) * rb], &xr)).collect();
+            check_close(&format!("gemv_{}_odd13x{}", qt.name(), odd_c), &ctx.download_vec_f32(&dy, odd_r)?, &want, 5e-2)?;
+        }
+
+        // Fused Muse Glimmer kernel oracles: rmsnorm_add_f32, rmsnorm_add_norm_q8_32_f32, qkv_norm_rope_kv_dpos_f32
+        let fcols = 512usize;
+        let fx: Vec<f32> = (0..fcols).map(|i| (i as f32 * 0.05).sin() * 1.2).collect();
+        let fp: Vec<f32> = (0..fcols).map(|i| (i as f32 * 0.07).cos() * 0.9).collect();
+        let fpost: Vec<f32> = (0..fcols).map(|i| 0.5 + (i as f32 * 0.03).sin() * 0.4).collect();
+        let fpre: Vec<f32> = (0..fcols).map(|i| 0.8 + (i as f32 * 0.02).cos() * 0.3).collect();
+        let mut p_norm = vec![0.0f32; fcols];
+        rmsnorm(&fp, &fpost, 1e-8, &mut p_norm);
+        let want_x: Vec<f32> = fx.iter().zip(&p_norm).map(|(a, b)| a + b).collect();
+        let mut x_pre = vec![0.0f32; fcols];
+        rmsnorm(&want_x, &fpre, 1e-5, &mut x_pre);
+        let mut x_pre_q8 = vec![0.0f32; fcols];
+        for (xi, xo) in x_pre.chunks(32).zip(x_pre_q8.chunks_mut(32)) {
+            let amax = xi.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            for (a, b) in xi.iter().zip(xo.iter_mut()) {
+                *b = ((a * inv).round_ties_even().clamp(-127.0, 127.0)) * d;
+            }
+        }
+        let d_fx = ctx.upload_vec_f32(&fx)?;
+        let d_fp = ctx.upload_vec_f32(&fp)?;
+        let d_fpost = ctx.upload_vec_f32(&fpost)?;
+        k.rmsnorm_add_f32(d_fx.ptr, d_fp.ptr, d_fpost.ptr, fcols, 1e-8)?;
+        check_close("rmsnorm_add_f32", &ctx.download_vec_f32(&d_fx, fcols)?, &want_x, 1e-4)?;
+
+        let d_fx2 = ctx.upload_vec_f32(&fx)?;
+        let d_fpre = ctx.upload_vec_f32(&fpre)?;
+        k.rmsnorm_add_norm_q8_32_f32(d_fx2.ptr, d_fp.ptr, d_fpost.ptr, d_fpre.ptr, fcols, 1e-8, 1e-5)?;
+        check_close("rmsnorm_add_norm_q8(x)", &ctx.download_vec_f32(&d_fx2, fcols)?, &want_x, 1e-4)?;
+        let rb5 = QuantType::Q5_K.row_bytes(fcols);
+        let mut raw5 = vec![0u8; rb5 * 8];
+        let mut sd = 0x55AA_1234_u64;
+        for (idx, byte) in raw5.iter_mut().enumerate() {
+            sd = sd.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let bo = idx % rb5;
+            *byte = if bo == 1 || bo == 3 || bo == 177 || bo == 179 { 0x30 } else { (sd >> 24) as u8 };
+        }
+        let dw5 = ctx.upload_bytes(&raw5)?;
+        let dy5 = ctx.alloc(8 * 4)?;
+        k.gemv_prequant(QuantType::Q5_K, dw5.ptr, d_fx2.ptr, dy5.ptr, 8, fcols)?;
+        let want5: Vec<f32> = (0..8).map(|ri| dot_quant_f32(QuantType::Q5_K, &raw5[ri * rb5..(ri + 1) * rb5], &x_pre_q8)).collect();
+        check_close("rmsnorm_add_norm_q8(dot)", &ctx.download_vec_f32(&dy5, 8)?, &want5, 5e-2)?;
+
+        for use_rope in [false, true] {
+            let (nh, nk, hd, pos) = (4usize, 2usize, 128usize, 9usize);
+            let qv: Vec<f32> = (0..nh * hd).map(|i| (i as f32 * 0.04).sin()).collect();
+            let kv: Vec<f32> = (0..nk * hd).map(|i| (i as f32 * 0.06).cos()).collect();
+            let vv: Vec<f32> = (0..nk * hd).map(|i| (i as f32 * 0.08).sin()).collect();
+            let qn: Vec<f32> = (0..hd).map(|i| 0.7 + (i as f32 * 0.05).sin() * 0.2).collect();
+            let kn: Vec<f32> = (0..hd).map(|i| 0.6 + (i as f32 * 0.09).cos() * 0.2).collect();
+            let d_q = ctx.upload_vec_f32(&qv)?;
+            let d_k = ctx.upload_vec_f32(&kv)?;
+            let d_v = ctx.upload_vec_f32(&vv)?;
+            let d_qn = ctx.upload_vec_f32(&qn)?;
+            let d_kn = ctx.upload_vec_f32(&kn)?;
+            let d_kc = ctx.alloc(16 * nk * hd * 2)?;
+            let d_vc = ctx.alloc(16 * nk * hd * 2)?;
+            let d_pos = ctx.upload_bytes(&(pos as u32).to_le_bytes())?;
+            k.qkv_norm_rope_kv_dpos_f32(d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr, d_kc.ptr, d_vc.ptr, nh, nk, hd, d_pos.ptr, 500_000.0, 1e-5, use_rope)?;
+            let mut want_q = vec![0.0f32; nh * hd];
+            for hi in 0..nh {
+                rmsnorm(&qv[hi * hd..(hi + 1) * hd], &qn, 1e-5, &mut want_q[hi * hd..(hi + 1) * hd]);
+                if use_rope {
+                    apply_rope_head(&mut want_q[hi * hd..(hi + 1) * hd], pos, hd, 500_000.0, false);
+                }
+            }
+            let tag = if use_rope { "rope" } else { "nope" };
+            check_close(&format!("qkv_norm_kv({tag}:q)"), &ctx.download_vec_f32(&d_q, nh * hd)?, &want_q, 1e-4)?;
+            let mut kb = vec![0u8; nk * hd * 2];
+            ctx.download_sync(&mut kb, d_kc.ptr + (pos * nk * hd * 2) as u64)?;
+            let got_k: Vec<f32> = kb.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+            let mut want_k = vec![0.0f32; nk * hd];
+            for hi in 0..nk {
+                rmsnorm(&kv[hi * hd..(hi + 1) * hd], &kn, 1e-5, &mut want_k[hi * hd..(hi + 1) * hd]);
+                if use_rope {
+                    apply_rope_head(&mut want_k[hi * hd..(hi + 1) * hd], pos, hd, 500_000.0, false);
+                }
+            }
+            check_close(&format!("qkv_norm_kv({tag}:k)"), &got_k, &want_k, 2e-3)?;
         }
     }
     // 7. GDN step numerical check (tiny d=32, v=16, h=2) + conv1d + gdn_gated_rms_silu + hc_read/write

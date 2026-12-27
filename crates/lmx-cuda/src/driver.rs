@@ -12,9 +12,13 @@ pub type CuModule = *mut c_void;
 pub type CuFunction = *mut c_void;
 pub type CuStream = *mut c_void;
 pub type CuEvent = *mut c_void;
+pub type CuGraph = *mut c_void;
+pub type CuGraphExec = *mut c_void;
 pub type CuDevicePtr = u64;
 
 const CUDA_SUCCESS: CuResult = 0;
+const CU_FUNC_ATTRIBUTE_NUM_REGS: c_int = 4;
+const CU_STREAM_CAPTURE_MODE_GLOBAL: c_int = 0;
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
@@ -98,6 +102,14 @@ struct CudaApi {
         *mut *mut c_void,
     ) -> CuResult,
     cuGetErrorString: Option<unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult>,
+    cuFuncGetAttribute: Option<unsafe extern "C" fn(*mut c_int, c_int, CuFunction) -> CuResult>,
+    cuStreamBeginCapture_v2: Option<unsafe extern "C" fn(CuStream, c_int) -> CuResult>,
+    cuStreamEndCapture: Option<unsafe extern "C" fn(CuStream, *mut CuGraph) -> CuResult>,
+    cuGraphInstantiateWithFlags:
+        Option<unsafe extern "C" fn(*mut CuGraphExec, CuGraph, u64) -> CuResult>,
+    cuGraphLaunch: Option<unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult>,
+    cuGraphDestroy: Option<unsafe extern "C" fn(CuGraph) -> CuResult>,
+    cuGraphExecDestroy: Option<unsafe extern "C" fn(CuGraphExec) -> CuResult>,
 }
 
 impl CudaApi {
@@ -126,6 +138,13 @@ impl CudaApi {
         }
 
         let cu_get_err = unsafe { lib.get(b"cuGetErrorString\0").ok().map(|s| *s) };
+        let cu_func_attr = unsafe { lib.get(b"cuFuncGetAttribute\0").ok().map(|s| *s) };
+        let cu_begin_cap = unsafe { lib.get(b"cuStreamBeginCapture_v2\0").ok().map(|s| *s) };
+        let cu_end_cap = unsafe { lib.get(b"cuStreamEndCapture\0").ok().map(|s| *s) };
+        let cu_graph_inst = unsafe { lib.get(b"cuGraphInstantiateWithFlags\0").ok().map(|s| *s) };
+        let cu_graph_launch = unsafe { lib.get(b"cuGraphLaunch\0").ok().map(|s| *s) };
+        let cu_graph_destroy = unsafe { lib.get(b"cuGraphDestroy\0").ok().map(|s| *s) };
+        let cu_graph_exec_destroy = unsafe { lib.get(b"cuGraphExecDestroy\0").ok().map(|s| *s) };
 
         Ok(Self {
             cuInit: sym!(b"cuInit\0"),
@@ -163,6 +182,13 @@ impl CudaApi {
             cuModuleGetFunction: sym!(b"cuModuleGetFunction\0"),
             cuLaunchKernel: sym!(b"cuLaunchKernel\0"),
             cuGetErrorString: cu_get_err,
+            cuFuncGetAttribute: cu_func_attr,
+            cuStreamBeginCapture_v2: cu_begin_cap,
+            cuStreamEndCapture: cu_end_cap,
+            cuGraphInstantiateWithFlags: cu_graph_inst,
+            cuGraphLaunch: cu_graph_launch,
+            cuGraphDestroy: cu_graph_destroy,
+            cuGraphExecDestroy: cu_graph_exec_destroy,
             _lib: lib,
         })
     }
@@ -401,6 +427,64 @@ impl CudaContext {
         Ok(ms)
     }
 
+    pub fn supports_graphs(&self) -> bool {
+        self.api.cuStreamBeginCapture_v2.is_some()
+            && self.api.cuStreamEndCapture.is_some()
+            && self.api.cuGraphInstantiateWithFlags.is_some()
+            && self.api.cuGraphLaunch.is_some()
+            && self.api.cuGraphDestroy.is_some()
+            && self.api.cuGraphExecDestroy.is_some()
+    }
+
+    pub fn func_num_regs(&self, func: KernelFn) -> Option<i32> {
+        let f = self.api.cuFuncGetAttribute?;
+        let mut v = 0;
+        if unsafe { f(&mut v, CU_FUNC_ATTRIBUTE_NUM_REGS, func.0) } == CUDA_SUCCESS {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    pub fn capture_graph<F>(&self, f: F) -> Result<CudaGraph<'_>, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        let begin = self.api.cuStreamBeginCapture_v2.ok_or("CUDA graphs unsupported")?;
+        let end = self.api.cuStreamEndCapture.ok_or("CUDA graphs unsupported")?;
+        let inst = self.api.cuGraphInstantiateWithFlags.ok_or("CUDA graphs unsupported")?;
+        let gdestroy = self.api.cuGraphDestroy.ok_or("CUDA graphs unsupported")?;
+
+        self.api.check(
+            unsafe { begin(self.compute_stream, CU_STREAM_CAPTURE_MODE_GLOBAL) },
+            "cuStreamBeginCapture",
+        )?;
+        let res = f();
+        let mut graph: CuGraph = ptr::null_mut();
+        let end_rc = unsafe { end(self.compute_stream, &mut graph) };
+        if let Err(e) = res {
+            if !graph.is_null() {
+                unsafe { gdestroy(graph) };
+            }
+            return Err(e);
+        }
+        if end_rc != CUDA_SUCCESS {
+            return Err(format!("cuStreamEndCapture failed: {} ({end_rc})", self.api.err_str(end_rc)));
+        }
+        let mut exec: CuGraphExec = ptr::null_mut();
+        let inst_rc = unsafe { inst(&mut exec, graph, 0) };
+        unsafe { gdestroy(graph) };
+        if inst_rc != CUDA_SUCCESS {
+            return Err(format!("cuGraphInstantiateWithFlags failed: {} ({inst_rc})", self.api.err_str(inst_rc)));
+        }
+        Ok(CudaGraph { ctx: self, exec })
+    }
+
+    pub fn launch_graph(&self, g: &CudaGraph<'_>) -> Result<(), String> {
+        let launch = self.api.cuGraphLaunch.ok_or("CUDA graphs unsupported")?;
+        self.api.check(unsafe { launch(g.exec, self.compute_stream) }, "cuGraphLaunch")
+    }
+
     pub fn load_ptx(&self, ptx_src: &str) -> Result<PtxModule<'_>, String> {
         let c_ptx = CString::new(ptx_src).map_err(|_| "PTX contains NUL byte".to_string())?;
         let mut err_buf = vec![0u8; 8192];
@@ -583,6 +667,25 @@ impl<'a> Drop for PinnedBuf<'a> {
         if !self.ptr.is_null() {
             unsafe { (self.ctx.api.cuMemFreeHost)(self.ptr as *mut c_void) };
             self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+pub struct CudaGraph<'a> {
+    ctx: &'a CudaContext,
+    exec: CuGraphExec,
+}
+
+unsafe impl<'a> Send for CudaGraph<'a> {}
+unsafe impl<'a> Sync for CudaGraph<'a> {}
+
+impl<'a> Drop for CudaGraph<'a> {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            if let Some(d) = self.ctx.api.cuGraphExecDestroy {
+                unsafe { d(self.exec) };
+            }
+            self.exec = ptr::null_mut();
         }
     }
 }

@@ -62,34 +62,104 @@ pub fn run_gpu_benchmarks(ctx: &CudaContext, kernels: &GpuKernels) -> Result<Ben
     let pcie_h2d_gbs = ((dma_bytes * 10) as f64) / dma_s / 1e9;
 
     // 3. Quantized GEMV micro-benchmarks (4096 x 3072 -> typical Mistral/Qwen4 layer projection)
-    let rows = 4096usize;
-    let cols = 3072usize;
+    let large = std::env::var("LMX_BENCH_LARGE").is_ok();
+    let (rows, cols) = if let Ok(s) = std::env::var("LMX_BENCH_SHAPE") {
+        let mut it = s.split('x');
+        (it.next().unwrap().parse().unwrap(), it.next().unwrap().parse().unwrap())
+    } else if large {
+        (19968usize, 6656usize)
+    } else {
+        (4096usize, 3072usize)
+    };
     let x = ctx.upload_vec_f32(&vec![0.1f32; cols])?;
     let y = ctx.alloc(rows * 4)?;
     let mut gemvs = Vec::new();
-    for qt in [
-        QuantType::Q4_K,
-        QuantType::Q5_K,
-        QuantType::Q6_K,
-        QuantType::Q2_K,
-        QuantType::Q8_0,
-        QuantType::IQ2_XXS,
-        QuantType::IQ2_XS,
-        QuantType::IQ2_S,
-        QuantType::IQ3_XXS,
-        QuantType::IQ3_S,
-        QuantType::IQ4_XS,
-    ] {
+    let qts: &[QuantType] = if large {
+        &[
+            QuantType::Q5_K,
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ2_S,
+            QuantType::IQ3_XXS,
+            QuantType::IQ3_S,
+            QuantType::IQ4_XS,
+        ]
+    } else {
+        &[
+            QuantType::Q4_K,
+            QuantType::Q5_K,
+            QuantType::Q6_K,
+            QuantType::Q2_K,
+            QuantType::Q8_0,
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ2_S,
+            QuantType::IQ3_XXS,
+            QuantType::IQ3_S,
+            QuantType::IQ4_XS,
+        ]
+    };
+    for &qt in qts {
         let rb = qt.row_bytes(cols);
-        let w = ctx.alloc(rb * rows)?;
-        w.zero()?;
+        let bytes = rb * rows;
+        let w = if large {
+            let mut host = vec![0u8; bytes];
+            let mut s = 0x1234_5678_9ABC_DEF0u64 ^ (qt as u64 * 0x9E37);
+            for b in host.chunks_exact_mut(8) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                b.copy_from_slice(&s.to_le_bytes());
+            }
+            ctx.upload_bytes(&host)?
+        } else {
+            let b = ctx.alloc(bytes)?;
+            b.zero()?;
+            b
+        };
+        let w2 = if large {
+            let mut host = vec![0u8; bytes];
+            let mut s = 0xFEDC_BA98_7654_3210u64 ^ (qt as u64 * 0x517C);
+            for b in host.chunks_exact_mut(8) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                b.copy_from_slice(&s.to_le_bytes());
+            }
+            Some(ctx.upload_bytes(&host)?)
+        } else {
+            None
+        };
+        let preq = matches!(
+            qt,
+            QuantType::Q5_K
+                | QuantType::IQ2_XXS
+                | QuantType::IQ2_XS
+                | QuantType::IQ2_S
+                | QuantType::IQ3_XXS
+                | QuantType::IQ3_S
+                | QuantType::IQ4_XS
+        );
         // Warmup
-        kernels.gemv(qt, w.ptr, x.ptr, y.ptr, rows, cols)?;
-        ctx.sync_compute()?;
-        let g_iters = 50;
-        ctx.record_event(ev0, ctx.compute_stream)?;
-        for _ in 0..g_iters {
+        if preq {
+            kernels.quantize_q8_32(x.ptr, cols)?;
+            kernels.gemv_prequant(qt, w.ptr, x.ptr, y.ptr, rows, cols)?;
+        } else {
             kernels.gemv(qt, w.ptr, x.ptr, y.ptr, rows, cols)?;
+        }
+        ctx.sync_compute()?;
+        let g_iters = if large { 20 } else { 50 };
+        ctx.record_event(ev0, ctx.compute_stream)?;
+        for i in 0..g_iters {
+            let wp = match (&w2, i & 1) {
+                (Some(b), 1) => b.ptr,
+                _ => w.ptr,
+            };
+            if preq {
+                kernels.gemv_prequant(qt, wp, x.ptr, y.ptr, rows, cols)?;
+            } else {
+                kernels.gemv(qt, wp, x.ptr, y.ptr, rows, cols)?;
+            }
         }
         ctx.record_event(ev1, ctx.compute_stream)?;
         ctx.sync_event(ev1)?;

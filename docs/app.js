@@ -45,20 +45,20 @@ const PREVIEW_RUNS = {
     mode: 'FULL VRAM + NVME EMBD',
     modeClass: 'cyan',
     title: 'Muse Glimmer 1.5 30B Uncensored (52L)',
-    msgMeta: '18.91 tok/s burst · 215.1 MiB RSS · IQ3_S/IQ4_XS/Q5_K',
+    msgMeta: '42.11 tok/s raw (39.39 chat) · 239.8 MiB RSS · dp4a + CUDA Graphs',
     thinkTag: 'to=self',
     thinkBody: '52 dense layers with QK-norm, SWA 2048 + NoPE full layers, sigmoid attention gate, sandwich post-norms (eps=1e-8), and tanh logit softcapping (20.0).',
-    answer: 'Rust is a systems programming language emphasizing performance, type safety, and concurrency with no garbage collector.',
-    tps: '18.9',
-    prefill: '19.1 tok/s',
-    vram: '11,714 / 12,226 MiB',
-    vramPct: 95.8,
+    answer: 'Rust is a systems programming language because it is designed to be fast and memory-efficient, compiled to native code for safe concurrency.',
+    tps: '42.1',
+    prefill: '43.9 tok/s',
+    vram: '11,679 / 12,226 MiB',
+    vramPct: 95.5,
     vramColor: 'var(--cyan)',
-    rssSide: '215 / 512 MiB',
-    rssPct: 42.0,
-    peak: '219.0 MiB',
-    experts: 'Dense 52L (SWA 2048)',
-    nvme: '0.07 MiB',
+    rssSide: '240 / 512 MiB',
+    rssPct: 46.8,
+    peak: '239.8 MiB',
+    experts: 'Dense 52L (CUDA Graph)',
+    nvme: '0.34 MiB',
     spark: '0,35 22,28 44,24 66,22 88,20 110,21 132,18 154,19 180,18'
   },
   nanbeige: {
@@ -135,7 +135,7 @@ Host RAM : 15.92 GiB total | RSS now: 3.3 MiB
 GPU      : NVIDIA GeForce RTX 5070 (index 0)
 Arch     : sm_120 (48 SMs, L2 48.0 MiB)
 VRAM     : 12.0 GiB total (GDDR7, 672.0 GB/s theoretical)
-PTX JIT  : 40 clean-room kernels compiled in 779.1 ms (zero nvcc!)`,
+PTX JIT  : 59 clean-room kernels compiled in 4.5 ms cached (zero nvcc!)`,
 
   inspect: `$ ./target/release/llm-maxxer inspect Mistral-5-Nano-Unbound-pruned256-hybrid.gguf --vram-mb 10600 --ram-cap-mb 512
 === LLM Maxxer Model Inspector ===

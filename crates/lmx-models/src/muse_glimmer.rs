@@ -10,7 +10,7 @@
 use crate::dense::{load_tensor_f32_to_gpu, load_tensor_to_gpu, GpuWeight};
 use lmx_core::quant::dequantize_row;
 use lmx_core::QuantType;
-use lmx_cuda::{CudaContext, GpuBuf, GpuKernels};
+use lmx_cuda::{CudaContext, CudaGraph, GpuBuf, GpuKernels, PinnedBuf};
 use lmx_io::{DirectFileReader, GgufFile, GgufValue};
 use std::sync::Arc;
 
@@ -121,6 +121,27 @@ pub struct MuseGlimmerRunner<'a> {
     ff_hid: GpuBuf<'a>,
     logits: GpuBuf<'a>,
     argmax_out: GpuBuf<'a>,
+    d_pos: GpuBuf<'a>,
+    embd_pinned: PinnedBuf<'a>,
+    use_graphs: bool,
+    graph_prefill: Option<CudaGraph<'a>>,
+    graph_decode: Option<CudaGraph<'a>>,
+}
+
+#[inline]
+fn is_dp4a_qt(qt: QuantType, cols: usize) -> bool {
+    cols % 256 == 0
+        && cols <= 65_536
+        && matches!(
+            qt,
+            QuantType::IQ2_XXS
+                | QuantType::IQ2_XS
+                | QuantType::IQ2_S
+                | QuantType::IQ3_XXS
+                | QuantType::IQ3_S
+                | QuantType::IQ4_XS
+                | QuantType::Q5_K
+        )
 }
 
 impl<'a> MuseGlimmerRunner<'a> {
@@ -196,6 +217,11 @@ impl<'a> MuseGlimmerRunner<'a> {
             ff_hid: ctx.alloc(cfg.n_ff * 4)?,
             logits: ctx.alloc(cfg.vocab * 4)?,
             argmax_out: ctx.alloc(4)?,
+            d_pos: ctx.alloc(4)?,
+            embd_pinned: ctx.alloc_pinned(cfg.n_embd * 4 + 16)?,
+            use_graphs: ctx.supports_graphs() && std::env::var("LMX_NO_GRAPH").is_err(),
+            graph_prefill: None,
+            graph_decode: None,
             cfg,
         })
     }
@@ -204,60 +230,66 @@ impl<'a> MuseGlimmerRunner<'a> {
         Ok(())
     }
 
-    pub fn step(&mut self, token: u32, pos: usize, need_logits: bool) -> Result<(), String> {
-        if pos >= self.cfg.max_ctx {
-            return Err(format!("context limit {} reached", self.cfg.max_ctx));
-        }
-        let tid = (token as usize).min(self.cfg.vocab - 1);
-        let row_off = self.embd_offset + (tid as u64) * (self.embd_row_bytes as u64);
-        self.embd_reader.read_exact_at(row_off, &mut self.embd_raw_buf)?;
-        dequantize_row(self.embd_qt, &self.embd_raw_buf, &mut self.embd_f32_buf);
-        let raw_f32 = unsafe {
-            std::slice::from_raw_parts(self.embd_f32_buf.as_ptr() as *const u8, self.cfg.n_embd * 4)
-        };
-        self.ctx.upload_sync(self.xb.ptr, raw_f32)?;
-
+    fn emit_forward(&self, need_logits: bool) -> Result<(), String> {
         // Unweighted RMSNorm right after token embedding lookup (muse-glimmer.cpp:69)
         self.kernels.rmsnorm_f32(self.x.ptr, self.xb.ptr, self.ones_embd.ptr, 1, self.cfg.n_embd, self.cfg.rms_eps)?;
 
         let q_dim = self.cfg.n_head * self.cfg.head_dim;
         let attn_scale = 1.0 / (self.cfg.head_dim as f32).sqrt();
+        let mut pre_quant_ready = false;
 
         for (il, l) in self.layers.iter().enumerate() {
             let use_swa = self.cfg.swa_pattern.get(il).copied().unwrap_or(false);
 
-            // Pre-attention norm
-            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.attn_norm.ptr, 1, self.cfg.n_embd, self.cfg.rms_eps)?;
-
-            // Q / K / V / Attention-Gate projections
-            self.kernels.gemv(l.wq.qt, l.wq.buf.ptr, self.xb.ptr, self.q.ptr, l.wq.rows, l.wq.cols)?;
-            self.kernels.gemv(l.wk.qt, l.wk.buf.ptr, self.xb.ptr, self.k.ptr, l.wk.rows, l.wk.cols)?;
-            self.kernels.gemv(l.wv.qt, l.wv.buf.ptr, self.xb.ptr, self.v.ptr, l.wv.rows, l.wv.cols)?;
-            self.kernels.gemv(l.w_attn_gate.qt, l.w_attn_gate.buf.ptr, self.xb.ptr, self.attn_gate.ptr, l.w_attn_gate.rows, l.w_attn_gate.cols)?;
-
-            // Per-head QK-norm
-            self.kernels.rmsnorm_f32(self.q.ptr, self.q.ptr, l.q_norm.ptr, self.cfg.n_head, self.cfg.head_dim, self.cfg.rms_eps)?;
-            self.kernels.rmsnorm_f32(self.k.ptr, self.k.ptr, l.k_norm.ptr, self.cfg.n_kv, self.cfg.head_dim, self.cfg.rms_eps)?;
-
-            // RoPE (NORM / interleaved pairs) on SWA layers; NoPE on full-attention layers
-            if use_swa {
-                self.kernels.rope_f32(self.q.ptr, self.cfg.head_dim, self.cfg.n_head, pos, self.cfg.head_dim, self.cfg.rope_base, false)?;
-                self.kernels.rope_f32(self.k.ptr, self.cfg.head_dim, self.cfg.n_kv, pos, self.cfg.head_dim, self.cfg.rope_base, false)?;
+            // Fused pre-attention RMSNorm + Q8_32 quantization (skipped if already fused by prev layer!)
+            let qkvg_dp4a = is_dp4a_qt(l.wq.qt, l.wq.cols)
+                && is_dp4a_qt(l.wk.qt, l.wk.cols)
+                && is_dp4a_qt(l.wv.qt, l.wv.cols)
+                && is_dp4a_qt(l.w_attn_gate.qt, l.w_attn_gate.cols);
+            if qkvg_dp4a {
+                if !pre_quant_ready {
+                    self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, l.attn_norm.ptr, self.cfg.n_embd, self.cfg.rms_eps)?;
+                }
+                self.kernels.gemv_prequant(l.wq.qt, l.wq.buf.ptr, self.xb.ptr, self.q.ptr, l.wq.rows, l.wq.cols)?;
+                self.kernels.gemv_prequant(l.wk.qt, l.wk.buf.ptr, self.xb.ptr, self.k.ptr, l.wk.rows, l.wk.cols)?;
+                self.kernels.gemv_prequant(l.wv.qt, l.wv.buf.ptr, self.xb.ptr, self.v.ptr, l.wv.rows, l.wv.cols)?;
+                self.kernels.gemv_prequant(l.w_attn_gate.qt, l.w_attn_gate.buf.ptr, self.xb.ptr, self.attn_gate.ptr, l.w_attn_gate.rows, l.w_attn_gate.cols)?;
+            } else {
+                self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.attn_norm.ptr, 1, self.cfg.n_embd, self.cfg.rms_eps)?;
+                self.kernels.quantize_q8_32(self.xb.ptr, self.cfg.n_embd)?;
+                for (w, dst) in [
+                    (&l.wq, self.q.ptr),
+                    (&l.wk, self.k.ptr),
+                    (&l.wv, self.v.ptr),
+                    (&l.w_attn_gate, self.attn_gate.ptr),
+                ] {
+                    if is_dp4a_qt(w.qt, w.cols) {
+                        self.kernels.gemv_prequant(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols)?;
+                    } else {
+                        self.kernels.gemv(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols)?;
+                    }
+                }
             }
 
-            // Store KV and attend
-            self.kernels.kv_store_f16(
-                l.k_cache.ptr,
-                l.v_cache.ptr,
+            // Fused per-head QK-norm + optional NORM RoPE + f16 KV store (replaces 5 launches/layer!)
+            self.kernels.qkv_norm_rope_kv_dpos_f32(
+                self.q.ptr,
                 self.k.ptr,
                 self.v.ptr,
+                l.q_norm.ptr,
+                l.k_norm.ptr,
+                l.k_cache.ptr,
+                l.v_cache.ptr,
+                self.cfg.n_head,
                 self.cfg.n_kv,
                 self.cfg.head_dim,
-                self.cfg.max_ctx,
-                pos,
+                self.d_pos.ptr,
+                self.cfg.rope_base,
+                self.cfg.rms_eps,
+                use_swa,
             )?;
             let win = if use_swa { self.cfg.swa_window } else { 0 };
-            self.kernels.attn_decode_f16(
+            self.kernels.attn_decode_dpos_f16(
                 self.attn_out.ptr,
                 self.q.ptr,
                 l.k_cache.ptr,
@@ -265,35 +297,152 @@ impl<'a> MuseGlimmerRunner<'a> {
                 self.cfg.n_head,
                 self.cfg.n_kv,
                 self.cfg.head_dim,
-                pos + 1,
+                self.d_pos.ptr,
                 attn_scale,
                 win,
             )?;
 
-            // Output gate: attn_out *= sigmoid(attn_gate)
-            self.kernels.sigmoid_mul_f32(self.attn_out.ptr, self.attn_out.ptr, self.attn_gate.ptr, q_dim)?;
+            // Fused output gate + Q8_32 quant -> wo
+            if is_dp4a_qt(l.wo.qt, l.wo.cols) {
+                self.kernels.sigmoid_mul_quant_q8_32_f32(self.attn_out.ptr, self.attn_gate.ptr, q_dim)?;
+                self.kernels.gemv_prequant(l.wo.qt, l.wo.buf.ptr, self.attn_out.ptr, self.proj.ptr, l.wo.rows, l.wo.cols)?;
+            } else {
+                self.kernels.sigmoid_mul_f32(self.attn_out.ptr, self.attn_out.ptr, self.attn_gate.ptr, q_dim)?;
+                self.kernels.gemv(l.wo.qt, l.wo.buf.ptr, self.attn_out.ptr, self.proj.ptr, l.wo.rows, l.wo.cols)?;
+            }
 
-            // Output projection + post-attention sandwich norm (eps=1e-8) + residual add
-            self.kernels.gemv(l.wo.qt, l.wo.buf.ptr, self.attn_out.ptr, self.proj.ptr, l.wo.rows, l.wo.cols)?;
-            self.kernels.rmsnorm_f32(self.proj.ptr, self.proj.ptr, l.attn_post_norm.ptr, 1, self.cfg.n_embd, self.cfg.post_norm_eps)?;
-            self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, self.cfg.n_embd)?;
+            // Fused (post-attn norm + residual add) + (pre-FFN norm + Q8_32 quant)!
+            let gu_dp4a = is_dp4a_qt(l.w_gate.qt, l.w_gate.cols) && is_dp4a_qt(l.w_up.qt, l.w_up.cols);
+            if gu_dp4a && self.cfg.n_embd <= 8192 {
+                self.kernels.rmsnorm_add_norm_q8_32_f32(
+                    self.x.ptr,
+                    self.proj.ptr,
+                    l.attn_post_norm.ptr,
+                    l.ffn_norm.ptr,
+                    self.cfg.n_embd,
+                    self.cfg.post_norm_eps,
+                    self.cfg.rms_eps,
+                )?;
+                self.kernels.gemv_prequant(l.w_gate.qt, l.w_gate.buf.ptr, self.xb.ptr, self.ff_gate.ptr, l.w_gate.rows, l.w_gate.cols)?;
+                self.kernels.gemv_prequant(l.w_up.qt, l.w_up.buf.ptr, self.xb.ptr, self.ff_up.ptr, l.w_up.rows, l.w_up.cols)?;
+            } else {
+                self.kernels.rmsnorm_add_f32(self.x.ptr, self.proj.ptr, l.attn_post_norm.ptr, self.cfg.n_embd, self.cfg.post_norm_eps)?;
+                self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, 1, self.cfg.n_embd, self.cfg.rms_eps)?;
+                self.kernels.quantize_q8_32(self.xb.ptr, self.cfg.n_embd)?;
+                for (w, dst) in [(&l.w_gate, self.ff_gate.ptr), (&l.w_up, self.ff_up.ptr)] {
+                    if is_dp4a_qt(w.qt, w.cols) {
+                        self.kernels.gemv_prequant(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols)?;
+                    } else {
+                        self.kernels.gemv(w.qt, w.buf.ptr, self.xb.ptr, dst, w.rows, w.cols)?;
+                    }
+                }
+            }
 
-            // Pre-FFN norm + SwiGLU dense FFN + post-FFN sandwich norm (eps=1e-8) + residual add
-            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, 1, self.cfg.n_embd, self.cfg.rms_eps)?;
-            self.kernels.gemv(l.w_gate.qt, l.w_gate.buf.ptr, self.xb.ptr, self.ff_gate.ptr, l.w_gate.rows, l.w_gate.cols)?;
-            self.kernels.gemv(l.w_up.qt, l.w_up.buf.ptr, self.xb.ptr, self.ff_up.ptr, l.w_up.rows, l.w_up.cols)?;
-            self.kernels.silu_mul_f32(self.ff_hid.ptr, self.ff_gate.ptr, self.ff_up.ptr, self.cfg.n_ff)?;
-            self.kernels.gemv(l.w_down.qt, l.w_down.buf.ptr, self.ff_hid.ptr, self.proj.ptr, l.w_down.rows, l.w_down.cols)?;
-            self.kernels.rmsnorm_f32(self.proj.ptr, self.proj.ptr, l.ffn_post_norm.ptr, 1, self.cfg.n_embd, self.cfg.post_norm_eps)?;
-            self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, self.cfg.n_embd)?;
+            // Fused silu_mul + Q8_32 quant -> w_down
+            if is_dp4a_qt(l.w_down.qt, l.w_down.cols) {
+                self.kernels.silu_mul_quant_q8_32_f32(self.ff_gate.ptr, self.ff_up.ptr, self.cfg.n_ff)?;
+                self.kernels.gemv_prequant(l.w_down.qt, l.w_down.buf.ptr, self.ff_hid.ptr, self.proj.ptr, l.w_down.rows, l.w_down.cols)?;
+            } else {
+                self.kernels.silu_mul_f32(self.ff_hid.ptr, self.ff_gate.ptr, self.ff_up.ptr, self.cfg.n_ff)?;
+                self.kernels.gemv(l.w_down.qt, l.w_down.buf.ptr, self.ff_hid.ptr, self.proj.ptr, l.w_down.rows, l.w_down.cols)?;
+            }
+
+            // Fused (post-FFN norm + residual add) + (next layer pre-attn norm OR output norm + Q8_32 quant)!
+            pre_quant_ready = false;
+            if self.cfg.n_embd <= 8192 {
+                if let Some(nl) = self.layers.get(il + 1) {
+                    let n_dp4a = is_dp4a_qt(nl.wq.qt, nl.wq.cols)
+                        && is_dp4a_qt(nl.wk.qt, nl.wk.cols)
+                        && is_dp4a_qt(nl.wv.qt, nl.wv.cols)
+                        && is_dp4a_qt(nl.w_attn_gate.qt, nl.w_attn_gate.cols);
+                    if n_dp4a {
+                        self.kernels.rmsnorm_add_norm_q8_32_f32(
+                            self.x.ptr,
+                            self.proj.ptr,
+                            l.ffn_post_norm.ptr,
+                            nl.attn_norm.ptr,
+                            self.cfg.n_embd,
+                            self.cfg.post_norm_eps,
+                            self.cfg.rms_eps,
+                        )?;
+                        pre_quant_ready = true;
+                    }
+                } else if need_logits && is_dp4a_qt(self.output.qt, self.output.cols) {
+                    self.kernels.rmsnorm_add_norm_q8_32_f32(
+                        self.x.ptr,
+                        self.proj.ptr,
+                        l.ffn_post_norm.ptr,
+                        self.output_norm.ptr,
+                        self.cfg.n_embd,
+                        self.cfg.post_norm_eps,
+                        self.cfg.rms_eps,
+                    )?;
+                    pre_quant_ready = true;
+                }
+            }
+            if !pre_quant_ready {
+                self.kernels.rmsnorm_add_f32(self.x.ptr, self.proj.ptr, l.ffn_post_norm.ptr, self.cfg.n_embd, self.cfg.post_norm_eps)?;
+            }
         }
 
         if need_logits {
-            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, self.output_norm.ptr, 1, self.cfg.n_embd, self.cfg.rms_eps)?;
-            self.kernels.gemv(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.output.rows, self.output.cols)?;
+            if is_dp4a_qt(self.output.qt, self.output.cols) {
+                if !pre_quant_ready {
+                    self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, self.output_norm.ptr, self.cfg.n_embd, self.cfg.rms_eps)?;
+                }
+                self.kernels.gemv_prequant(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.output.rows, self.output.cols)?;
+            } else {
+                self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, self.output_norm.ptr, 1, self.cfg.n_embd, self.cfg.rms_eps)?;
+                self.kernels.gemv(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.output.rows, self.output.cols)?;
+            }
             self.kernels.scale_softcap_f32(self.logits.ptr, self.cfg.logit_scale, self.cfg.final_softcap, self.cfg.vocab)?;
         }
         Ok(())
+    }
+
+    pub fn step(&mut self, token: u32, pos: usize, need_logits: bool) -> Result<(), String> {
+        if pos >= self.cfg.max_ctx {
+            return Err(format!("context limit {} reached", self.cfg.max_ctx));
+        }
+        if pos == 0 && std::env::var("LMX_PROF").is_ok() {
+            eprintln!("REGS: {} | graphs={}", self.kernels.dp4a_reg_stats(), self.use_graphs);
+        }
+        let tid = (token as usize).min(self.cfg.vocab - 1);
+        let row_off = self.embd_offset + (tid as u64) * (self.embd_row_bytes as u64);
+        self.embd_reader.read_exact_at(row_off, &mut self.embd_raw_buf)?;
+        dequantize_row(self.embd_qt, &self.embd_raw_buf, &mut self.embd_f32_buf);
+
+        let embd_bytes = self.cfg.n_embd * 4;
+        let raw_f32 = unsafe {
+            std::slice::from_raw_parts(self.embd_f32_buf.as_ptr() as *const u8, embd_bytes)
+        };
+        let pos_bytes = (pos as u32).to_le_bytes();
+        // Ensure prior async H2D from embd_pinned finished (free after argmax sync on decode).
+        self.ctx.sync_compute()?;
+        let pin = self.embd_pinned.as_mut_slice();
+        pin[..embd_bytes].copy_from_slice(raw_f32);
+        pin[embd_bytes..embd_bytes + 4].copy_from_slice(&pos_bytes);
+        let pin_ptr = self.embd_pinned.ptr;
+        self.ctx.upload_async(self.xb.ptr, pin_ptr, embd_bytes, self.ctx.compute_stream)?;
+        self.ctx.upload_async(self.d_pos.ptr, unsafe { pin_ptr.add(embd_bytes) }, 4, self.ctx.compute_stream)?;
+
+        if self.use_graphs {
+            if need_logits {
+                if self.graph_decode.is_none() {
+                    let g = self.ctx.capture_graph(|| self.emit_forward(true))?;
+                    self.graph_decode = Some(g);
+                }
+                self.ctx.launch_graph(self.graph_decode.as_ref().unwrap())?;
+            } else {
+                if self.graph_prefill.is_none() {
+                    let g = self.ctx.capture_graph(|| self.emit_forward(false))?;
+                    self.graph_prefill = Some(g);
+                }
+                self.ctx.launch_graph(self.graph_prefill.as_ref().unwrap())?;
+            }
+            return Ok(());
+        }
+        self.emit_forward(need_logits)
     }
 
     pub fn argmax_gpu(&self) -> Result<u32, String> {

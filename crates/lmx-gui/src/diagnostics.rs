@@ -1,4 +1,4 @@
-//! Hardware Doctor, 34-kernel clean-room PTX oracle suite, and GPU/NVMe microbenchmarks
+//! Hardware Doctor, 59-kernel clean-room PTX oracle suite, and GPU/NVMe microbenchmarks
 //! executed safely on the dedicated inference worker thread.
 
 use lmx_core::math::{apply_rope_head, l2_norm_inplace, relu_sqr, rmsnorm, sigmoid, silu, softmax_inplace, softplus};
@@ -315,10 +315,30 @@ pub fn run_kernel_oracles(
                 v
             };
         }
-        let want: Vec<f32> = (0..rows).map(|r| dot_quant_f32(qt, &raw[r * rb..(r + 1) * rb], &x_vec)).collect();
+        let mut x_q8_ref = vec![0.0f32; cols];
+        for (xi, xo) in x_vec.chunks(32).zip(x_q8_ref.chunks_mut(32)) {
+            let amax = xi.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            for (a, b) in xi.iter().zip(xo.iter_mut()) {
+                *b = ((a * inv).round_ties_even().clamp(-127.0, 127.0)) * d;
+            }
+        }
+        let use_q8 = matches!(
+            qt,
+            QuantType::Q5_K
+                | QuantType::IQ2_XXS
+                | QuantType::IQ2_XS
+                | QuantType::IQ2_S
+                | QuantType::IQ3_XXS
+                | QuantType::IQ3_S
+                | QuantType::IQ4_XS
+        );
+        let ref_x = if use_q8 { &x_q8_ref } else { &x_vec };
+        let want: Vec<f32> = (0..rows).map(|r| dot_quant_f32(qt, &raw[r * rb..(r + 1) * rb], ref_x)).collect();
         let dw = ctx.upload_bytes(&raw)?;
         k.gemv(qt, dw.ptr, dx.ptr, dy.ptr, rows, cols)?;
-        check(&format!("gemv_{}", qt.name()), &ctx.download_vec_f32(&dy, rows)?, &want, 1e-2);
+        check(&format!("gemv_{}", qt.name()), &ctx.download_vec_f32(&dy, rows)?, &want, if use_q8 { 5e-2 } else { 1e-2 });
     }
 
     // AXPY + MQA 256 + realistic Mistral shapes
@@ -388,8 +408,22 @@ pub fn run_kernel_oracles(
         let dw = ctx.upload_bytes(&raw)?;
         let dy = ctx.alloc(r * 4)?;
         k.gemv(qt, dw.ptr, dxv.ptr, dy.ptr, r, c)?;
-        let want: Vec<f32> = (0..r).map(|ri| dot_quant_f32(qt, &raw[ri * rb..(ri + 1) * rb], &xv)).collect();
-        check(&format!("gemv_{}_{}x{}", qt.name(), r, c), &ctx.download_vec_f32(&dy, r)?, &want, 1e-2);
+        let use_q8 = matches!(qt, QuantType::Q5_K | QuantType::IQ2_XXS);
+        let mut xr = vec![0.0f32; c];
+        if use_q8 {
+            for (xi, xo) in xv.chunks(32).zip(xr.chunks_mut(32)) {
+                let amax = xi.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let d = amax / 127.0;
+                let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                for (a, b) in xi.iter().zip(xo.iter_mut()) {
+                    *b = ((a * inv).round_ties_even().clamp(-127.0, 127.0)) * d;
+                }
+            }
+        } else {
+            xr.copy_from_slice(&xv);
+        }
+        let want: Vec<f32> = (0..r).map(|ri| dot_quant_f32(qt, &raw[ri * rb..(ri + 1) * rb], &xr)).collect();
+        check(&format!("gemv_{}_{}x{}", qt.name(), r, c), &ctx.download_vec_f32(&dy, r)?, &want, if use_q8 { 5e-2 } else { 1e-2 });
     }
 
     // Conv1D + GDN gated RMS + HC read/write + GDN step
