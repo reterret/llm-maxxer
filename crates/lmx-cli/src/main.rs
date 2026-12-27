@@ -37,7 +37,7 @@ OPTIONS:
   --top-k <N>              Top-K filter (default: 40)
   --top-p <F>              Top-P nucleus filter (default: 0.95)
   --repeat-penalty <F>     Repeat penalty (default: 1.0 = disabled for fast greedy)
-  --ctx <N>                Max context length (default: 2048)
+  --ctx <N>                Max context length (default: 8192)
   --vram-mb <N>            VRAM budget in MiB (default: 10600)
   --ram-cap-mb <N>         Hard host RAM pool ceiling in MiB (default: 512)
   --chat                   Apply model chat template in `run`
@@ -836,7 +836,7 @@ fn run_main() -> Result<(), String> {
     let device: i32 = flag_val(rest, &["--device"]).and_then(|v| v.parse().ok()).unwrap_or(0);
     let vram_mb: u64 = flag_val(rest, &["--vram-mb"]).and_then(|v| v.parse().ok()).unwrap_or(10_600);
     let ram_cap_mb: u64 = flag_val(rest, &["--ram-cap-mb"]).and_then(|v| v.parse().ok()).unwrap_or(512);
-    let max_ctx: usize = flag_val(rest, &["--ctx"]).and_then(|v| v.parse().ok()).unwrap_or(2048);
+    let max_ctx: usize = flag_val(rest, &["--ctx"]).and_then(|v| v.parse().ok()).unwrap_or(8192);
     let direct_io = !has_flag(rest, &["--no-direct-io"]);
     let as_json = has_flag(rest, &["--json"]);
 

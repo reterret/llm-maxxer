@@ -24,7 +24,7 @@ pub struct RunOptions {
 impl Default for RunOptions {
     fn default() -> Self {
         Self {
-            max_ctx: 2048,
+            max_ctx: 8192,
             vram_budget_mb: 10_600,
             ram_cap_mb: 512,
             direct_io: true,

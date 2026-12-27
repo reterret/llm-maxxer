@@ -135,7 +135,7 @@ impl LmxApp {
             device: 0,
             vram_budget_mb: 10_600,
             ram_cap_mb: 512,
-            max_ctx: 2048,
+            max_ctx: 8192,
             direct_io: true,
             use_chat_template: true,
             n_predict: 256,
@@ -661,7 +661,22 @@ impl LmxApp {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui_slider_u64(ui, "s_vram", "VRAM Budget", &mut self.vram_budget_mb, 2048..=24_576, 256, " MiB", LIME);
                         ui_slider_u64(ui, "s_ram", "Hard RAM Cap", &mut self.ram_cap_mb, 256..=4096, 64, " MiB", CYAN);
-                        ui_slider_usize(ui, "s_ctx", "Context Length", &mut self.max_ctx, 512..=16_384, 512, "", VIOLET);
+                        ui_slider_usize(ui, "s_ctx", "Context Length", &mut self.max_ctx, 512..=131_072, 512, "", VIOLET);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            for (lbl, val) in [("4K", 4096usize), ("8K", 8192), ("16K", 16_384), ("32K", 32_768), ("64K", 65_536), ("128K", 131_072)] {
+                                let active = self.max_ctx == val;
+                                if ui.add(
+                                    egui::Button::new(RichText::new(lbl).font(mono_font(10.0)).color(if active { LIME_INK } else { TEXT_SEC }))
+                                        .fill(if active { LIME } else { SURFACE_IN })
+                                        .stroke(Stroke::new(1.0_f32, if active { LIME } else { BORDER }))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(Vec2::new(34.0, 20.0)),
+                                ).clicked() {
+                                    self.max_ctx = val;
+                                }
+                            }
+                        });
                         ui.add_space(4.0);
                         ui_toggle(ui, &mut self.direct_io, "Direct-NVMe I/O");
                         ui_toggle(ui, &mut self.use_chat_template, "Chat Template");
@@ -679,7 +694,7 @@ impl LmxApp {
                     surface_card().inner_margin(Margin::same(13)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        ui_slider_usize(ui, "s_np", "Max Tokens", &mut self.n_predict, 16..=2048, 16, "", LIME);
+                        ui_slider_usize(ui, "s_np", "Max Tokens", &mut self.n_predict, 16..=16_384, 64, "", LIME);
                         ui_slider_f32(ui, "s_temp", "Temperature", &mut self.temperature, 0.0..=1.5, 0.05, |v| format!("{v:.2}"), RUST);
                         ui_slider_usize(ui, "s_topk", "Top-K", &mut self.top_k, 1..=120, 1, "", CYAN);
                         ui_slider_f32(ui, "s_topp", "Top-P", &mut self.top_p, 0.1..=1.0, 0.05, |v| format!("{v:.2}"), CYAN);
