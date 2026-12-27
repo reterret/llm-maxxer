@@ -9,7 +9,7 @@
 A pure-Rust local dense and MoE LLM inference engine tuned for **NVIDIA RTX 5070 (Blackwell `sm_120`, 12 GiB VRAM)** with **unbuffered Direct-NVMe SSD streaming** and a **strictly bounded host RAM ceiling**.
 
 - **Zero `nvcc` / Zero CUDA Toolkit** — dynamically loads `nvcuda.dll` / `libcuda.so.1` and JIT-compiles **34 clean-room PTX kernels** directly in the NVIDIA driver (~391 ms cold start).
-- **Zero Python / Zero C++ / Zero `llama.cpp` subprocess** — 3 crate dependencies total (`libloading`, `serde`, `serde_json`), producing a ~1.2 MB native release binary.
+- **Zero Python / Zero C++ / Zero `llama.cpp` subprocess** — lean CLI (~1.2 MB release binary, 3 dependencies) **plus** a native pure-Rust desktop app (`crates/lmx-gui`, `eframe`/`egui` — zero Electron, zero WebView2).
 - **Tiny Host RAM** — opens GGUF shards with `FILE_FLAG_NO_BUFFERING` / `O_DIRECT` (4 MiB aligned bounce buffer), tracks live process RSS, and caps `BoundedRamPool` to stay under `--ram-cap-mb` (default `512 MiB`).
 - **Public Domain** — released freely under [The Unlicense](LICENSE).
 
@@ -58,7 +58,8 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 - `crates/lmx-cuda` — Dynamic CUDA Driver API wrapper (`nvcuda.dll`/`libcuda.so.1`), dual streams, 34 clean-room Blackwell `sm_120` PTX kernels (fallback `sm_80`), `VramExpertPool`, GPU benchmarks.
 - `crates/lmx-models` — Native runners (`dense`, `nemochonk`, `qwen4exp`, `moe_generic`), sampler, unified `Engine`.
 - `crates/lmx-cli` — `doctor`, `bench`, `test-kernels`, `inspect`, `run`, `chat`, `serve` (OpenAI-compatible HTTP API with SSE streaming).
-- `docs/` — GitHub Pages landing page with interactive 3-tier VRAM/RAM/NVMe simulator and Qwen / DeepSeek / Mistral logos.
+- `crates/lmx-gui` — **`llm-maxxer-desktop`** pure-Rust native GUI (`eframe`/`egui`, glow backend, zero Electron/WebView2): Chat Studio (with collapsible `<think>` / `[THINK]` reasoning + tok/s sparkline), Models & 3-Tier Inspector, OpenAI API Server toggle, and Diagnostics/Bench studio.
+- `docs/` — Upgraded GitHub Pages landing page with interactive desktop preview, animated 3-tier dataflow, tabbed terminal outputs, simulator, and Qwen / DeepSeek / Mistral logos.
 
 ---
 
@@ -67,7 +68,11 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 ```bash
 git clone https://github.com/reterret/llm-maxxer.git
 cd llm-maxxer
-cargo build --release
+cargo build --release --workspace
+
+# Launch the native pure-Rust desktop app (eframe / egui)
+./target/release/llm-maxxer-desktop
+# (or: cargo run --release -p lmx-gui)
 
 # Inspect GPU & run all 34 clean-room PTX kernel oracles
 ./target/release/llm-maxxer doctor

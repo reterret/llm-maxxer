@@ -6,6 +6,7 @@ members = [
     "crates/lmx-cuda",
     "crates/lmx-models",
     "crates/lmx-cli",
+    "crates/lmx-gui",
 ]
 
 [workspace.package]

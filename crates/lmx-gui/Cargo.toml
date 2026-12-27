@@ -1,0 +1,21 @@
+[package]
+name = "lmx-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust native desktop app for LLM Maxxer (eframe/egui, zero Electron, zero WebView2)."
+
+[[bin]]
+name = "llm-maxxer-desktop"
+path = "src/main.rs"
+
+[dependencies]
+lmx-core.workspace = true
+lmx-io.workspace = true
+lmx-cuda.workspace = true
+lmx-models.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+rfd = "0.15"
