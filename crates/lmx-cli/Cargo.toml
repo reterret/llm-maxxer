@@ -1,0 +1,18 @@
+[package]
+name = "llm-maxxer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LLM Maxxer CLI and OpenAI-compatible server for pure-Rust RTX 5070 dense & MoE inference."
+
+[[bin]]
+name = "llm-maxxer"
+path = "src/main.rs"
+
+[dependencies]
+lmx-core.workspace = true
+lmx-io.workspace = true
+lmx-cuda.workspace = true
+lmx-models.workspace = true
+serde.workspace = true
+serde_json.workspace = true

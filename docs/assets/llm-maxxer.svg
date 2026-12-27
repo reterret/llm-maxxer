@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="LLM Maxxer logo">
+  <defs>
+    <linearGradient id="lmx-g" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8CFF00"/>
+      <stop offset="55%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#FF6B2B"/>
+    </linearGradient>
+    <linearGradient id="lmx-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141820"/>
+      <stop offset="100%" stop-color="#090B0F"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#lmx-bg)" stroke="url(#lmx-g)" stroke-width="2.5"/>
+  <!-- Three stacked memory tiers (VRAM / RAM / NVMe) compressed into a lightning thrust -->
+  <path d="M16 19h22l-5 8H16z" fill="#8CFF00"/>
+  <path d="M16 30h32l-4 7H16z" fill="#22D3EE" opacity="0.92"/>
+  <path d="M16 41h28l-5 8H16z" fill="#FF6B2B"/>
+  <path d="M40 15L29 33h10l-7 16 16-20H37l8-14z" fill="#FFFFFF" opacity="0.95"/>
+</svg>

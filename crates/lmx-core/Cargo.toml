@@ -1,0 +1,8 @@
+[package]
+name = "lmx-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core quantization codecs, math ops, and low-RAM tier planner for LLM Maxxer."
+
+[dependencies]

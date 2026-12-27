@@ -1,0 +1,10 @@
+[package]
+name = "lmx-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-NVCC dynamic CUDA Driver API runtime and clean-room Blackwell PTX kernels for LLM Maxxer."
+
+[dependencies]
+lmx-core.workspace = true
+libloading.workspace = true

@@ -1,0 +1,114 @@
+//! Live GPU bandwidth, pinned PCIe H2D DMA, and quantized GEMV micro-benchmarks.
+
+use crate::driver::CudaContext;
+use crate::ptx::GpuKernels;
+use lmx_core::QuantType;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct GemvBench {
+    pub quant: &'static str,
+    pub rows: usize,
+    pub cols: usize,
+    pub us: f64,
+    pub eff_gbs: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchReport {
+    pub gpu_name: String,
+    pub sm: String,
+    pub vram_bw_gbs: f64,
+    pub pcie_h2d_gbs: f64,
+    pub gemvs: Vec<GemvBench>,
+}
+
+pub fn run_gpu_benchmarks(ctx: &CudaContext, kernels: &GpuKernels) -> Result<BenchReport, String> {
+    // 1. GDDR7 copy bandwidth (64 MiB float32 vector)
+    let n_copy = 16 * 1024 * 1024usize;
+    let src = ctx.alloc(n_copy * 4)?;
+    let dst = ctx.alloc(n_copy * 4)?;
+    src.zero()?;
+    dst.zero()?;
+    // Warmup
+    kernels.copy_f32(dst.ptr, src.ptr, n_copy)?;
+    ctx.sync_compute()?;
+
+    let ev0 = ctx.create_event(false)?;
+    let ev1 = ctx.create_event(false)?;
+    let iters = 20;
+    ctx.record_event(ev0, ctx.compute_stream)?;
+    for _ in 0..iters {
+        kernels.copy_f32(dst.ptr, src.ptr, n_copy)?;
+    }
+    ctx.record_event(ev1, ctx.compute_stream)?;
+    ctx.sync_event(ev1)?;
+    let copy_ms = ctx.event_elapsed_ms(ev0, ev1)? as f64;
+    let copy_bytes = (n_copy as f64) * 4.0 * 2.0 * (iters as f64); // read + write
+    let vram_bw_gbs = copy_bytes / (copy_ms * 1e6);
+
+    // 2. Pinned PCIe H2D DMA bandwidth (32 MiB)
+    let dma_bytes = 32 * 1024 * 1024usize;
+    let pinned = ctx.alloc_pinned(dma_bytes)?;
+    let dev_dma = ctx.alloc(dma_bytes)?;
+    ctx.upload_async(dev_dma.ptr, pinned.ptr, dma_bytes, ctx.dma_stream)?;
+    ctx.sync_dma()?;
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        ctx.upload_async(dev_dma.ptr, pinned.ptr, dma_bytes, ctx.dma_stream)?;
+    }
+    ctx.sync_dma()?;
+    let dma_s = t0.elapsed().as_secs_f64();
+    let pcie_h2d_gbs = ((dma_bytes * 10) as f64) / dma_s / 1e9;
+
+    // 3. Quantized GEMV micro-benchmarks (4096 x 3072 -> typical Mistral/Qwen4 layer projection)
+    let rows = 4096usize;
+    let cols = 3072usize;
+    let x = ctx.upload_vec_f32(&vec![0.1f32; cols])?;
+    let y = ctx.alloc(rows * 4)?;
+    let mut gemvs = Vec::new();
+    for qt in [
+        QuantType::Q4_K,
+        QuantType::Q5_K,
+        QuantType::Q6_K,
+        QuantType::Q2_K,
+        QuantType::Q8_0,
+        QuantType::IQ2_XXS,
+    ] {
+        let rb = qt.row_bytes(cols);
+        let w = ctx.alloc(rb * rows)?;
+        w.zero()?;
+        // Warmup
+        kernels.gemv(qt, w.ptr, x.ptr, y.ptr, rows, cols)?;
+        ctx.sync_compute()?;
+        let g_iters = 50;
+        ctx.record_event(ev0, ctx.compute_stream)?;
+        for _ in 0..g_iters {
+            kernels.gemv(qt, w.ptr, x.ptr, y.ptr, rows, cols)?;
+        }
+        ctx.record_event(ev1, ctx.compute_stream)?;
+        ctx.sync_event(ev1)?;
+        let ms = ctx.event_elapsed_ms(ev0, ev1)? as f64;
+        let us = (ms * 1000.0) / (g_iters as f64);
+        let total_b = ((rb * rows) as f64) + ((cols * 4) as f64);
+        let eff_gbs = total_b / (us * 1000.0);
+        gemvs.push(GemvBench {
+            quant: qt.name(),
+            rows,
+            cols,
+            us,
+            eff_gbs,
+        });
+    }
+
+    ctx.destroy_event(ev0);
+    ctx.destroy_event(ev1);
+
+    Ok(BenchReport {
+        gpu_name: ctx.info.name.clone(),
+        sm: format!("sm_{}{}", ctx.info.sm_major, ctx.info.sm_minor),
+        vram_bw_gbs,
+        pcie_h2d_gbs,
+        gemvs,
+    })
+}

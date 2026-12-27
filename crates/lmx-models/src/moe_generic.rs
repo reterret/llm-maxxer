@@ -1,0 +1,437 @@
+//! Native generic sparse MoE runner for DeepSeek-style MoE (sigmoid+bias routing & shared experts,
+//! standard GQA attention; MLA KV compression planned), Qwen MoE (`qwen2moe` / `qwen3moe`), and Mixtral-style MoE
+//! with 3-tier Direct-NVMe SSD streaming.
+
+use crate::dense::{load_tensor_as_f32_vec, load_tensor_f32_to_gpu, load_tensor_to_gpu, GpuWeight};
+use lmx_core::math::route_topk;
+use lmx_core::quant::dequantize_row;
+use lmx_core::QuantType;
+use lmx_cuda::{CudaContext, GpuBuf, GpuKernels, VramExpertPool, VramPoolStats};
+use lmx_io::{BoundedRamPool, CacheKey, CacheStats, DirectFileReader, GgufFile, TensorInfo};
+use std::sync::Arc;
+
+pub struct GenericMoeConfig {
+    pub arch: String,
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_ff_dense: usize,
+    pub n_ff_exp: usize,
+    pub leading_dense: usize,
+    pub n_expert: usize,
+    pub n_used: usize,
+    pub expert_scale: f32,
+    pub sigmoid_gate: bool,
+    pub norm_topk: bool,
+    pub n_head: usize,
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub n_rot: usize,
+    pub vocab: usize,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub neox_rope: bool,
+    pub max_ctx: usize,
+}
+
+impl GenericMoeConfig {
+    pub fn from_gguf(g: &GgufFile, max_ctx: usize) -> Result<Self, String> {
+        let arch = g.arch().to_string();
+        let n_layer = g.get_arch_usize("block_count").ok_or("missing block_count")?;
+        let n_embd = g.get_arch_usize("embedding_length").ok_or("missing embedding_length")?;
+        let n_ff_dense = g.get_arch_usize("feed_forward_length").unwrap_or(0);
+        let n_ff_exp = g.get_arch_usize("expert_feed_forward_length").ok_or("missing expert_feed_forward_length")?;
+        let leading_dense = g.get_arch_usize("leading_dense_block_count").unwrap_or(0);
+        let n_expert = g.get_arch_usize("expert_count").ok_or("missing expert_count")?;
+        let n_used = g.get_arch_usize("expert_used_count").ok_or("missing expert_used_count")?;
+        let expert_scale = g.get_arch_f32("expert_weights_scale").unwrap_or(1.0);
+        let gating_func = g.get_arch_usize("expert_gating_func").unwrap_or(0);
+        let sigmoid_gate = arch == "deepseek2" && gating_func == 2;
+        let norm_topk = g.get_arch_bool("expert_weights_norm").unwrap_or(true);
+        let n_head = g.get_arch_usize("attention.head_count").ok_or("missing head_count")?;
+        let n_kv = g.get_arch_usize("attention.head_count_kv").unwrap_or(n_head);
+        let head_dim = g.get_arch_usize("attention.key_length").unwrap_or(n_embd / n_head);
+        let n_rot = g.get_arch_usize("rope.dimension_count").unwrap_or(head_dim);
+        let vocab = g
+            .get_arch_usize("vocab_size")
+            .or_else(|| g.tensor("token_embd.weight").map(|t| t.dims[1]))
+            .ok_or("missing vocab_size")?;
+        let eps = g.get_arch_f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
+        let rope_base = g.get_arch_f32("rope.freq_base").unwrap_or(10000.0);
+        let neox_rope = arch.starts_with("qwen") || arch == "deepseek2";
+
+        Ok(Self {
+            arch,
+            n_layer,
+            n_embd,
+            n_ff_dense,
+            n_ff_exp,
+            leading_dense,
+            n_expert,
+            n_used,
+            expert_scale,
+            sigmoid_gate,
+            norm_topk,
+            n_head,
+            n_kv,
+            head_dim,
+            n_rot,
+            vocab,
+            eps,
+            rope_base,
+            neox_rope,
+            max_ctx,
+        })
+    }
+}
+
+struct MoeDisk {
+    sg: usize, og: u64, qg: QuantType, bg: usize,
+    su: usize, ou: u64, qu: QuantType, bu: usize,
+    sd: usize, od: u64, qd: QuantType, bd: usize,
+    up_off: usize,
+    dn_off: usize,
+    ff: usize,
+}
+
+enum LayerFfn<'a> {
+    Dense { g: GpuWeight<'a>, u: GpuWeight<'a>, d: GpuWeight<'a>, ff: usize },
+    Moe {
+        router_cpu: Vec<f32>,
+        bias_cpu: Option<Vec<f32>>,
+        shexp: Option<(GpuWeight<'a>, GpuWeight<'a>, GpuWeight<'a>)>,
+        disk: MoeDisk,
+    },
+}
+
+struct MoeLayer<'a> {
+    attn_norm: GpuBuf<'a>,
+    wq: GpuWeight<'a>,
+    wk: GpuWeight<'a>,
+    wv: GpuWeight<'a>,
+    wo: GpuWeight<'a>,
+    q_norm: Option<GpuBuf<'a>>,
+    k_norm: Option<GpuBuf<'a>>,
+    ffn_norm: GpuBuf<'a>,
+    ffn: LayerFfn<'a>,
+    k_cache: GpuBuf<'a>,
+    v_cache: GpuBuf<'a>,
+}
+
+fn read_exp(readers: &[Arc<DirectFileReader>], d: &MoeDisk, e: usize, dst: &mut [u8]) -> Result<(), String> {
+    readers[d.sg].read_exact_at(d.og + (e as u64) * (d.bg as u64), &mut dst[..d.bg])?;
+    readers[d.su].read_exact_at(d.ou + (e as u64) * (d.bu as u64), &mut dst[d.up_off..d.up_off + d.bu])?;
+    readers[d.sd].read_exact_at(d.od + (e as u64) * (d.bd as u64), &mut dst[d.dn_off..d.dn_off + d.bd])?;
+    Ok(())
+}
+
+pub struct GenericMoeRunner<'a> {
+    pub cfg: GenericMoeConfig,
+    ctx: &'a CudaContext,
+    kernels: &'a GpuKernels<'a>,
+    readers: Vec<Arc<DirectFileReader>>,
+    emb_info: TensorInfo,
+    output_norm: GpuBuf<'a>,
+    output: GpuWeight<'a>,
+    layers: Vec<MoeLayer<'a>>,
+    expert_vram: VramExpertPool<'a>,
+    expert_ram: BoundedRamPool,
+    x: GpuBuf<'a>,
+    xb: GpuBuf<'a>,
+    q: GpuBuf<'a>,
+    k: GpuBuf<'a>,
+    v: GpuBuf<'a>,
+    attn_out: GpuBuf<'a>,
+    proj: GpuBuf<'a>,
+    g_buf: GpuBuf<'a>,
+    u_buf: GpuBuf<'a>,
+    o_buf: GpuBuf<'a>,
+    acc: GpuBuf<'a>,
+    logits: GpuBuf<'a>,
+    argmax_out: GpuBuf<'a>,
+    emb_raw: Vec<u8>,
+    emb_f32: Vec<f32>,
+    pub total_moe_experts: usize,
+    pub vram_preload_experts: usize,
+}
+
+impl<'a> GenericMoeRunner<'a> {
+    pub fn load(
+        ctx: &'a CudaContext,
+        kernels: &'a GpuKernels<'a>,
+        gguf: &GgufFile,
+        readers: Vec<Arc<DirectFileReader>>,
+        max_ctx: usize,
+        vram_budget_bytes: u64,
+        ram_cap_bytes: u64,
+    ) -> Result<Self, String> {
+        let cfg = GenericMoeConfig::from_gguf(gguf, max_ctx)?;
+        let emb_info = gguf.require_tensor("token_embd.weight")?.clone();
+        let emb_rb = emb_info.require_quant()?.row_bytes(cfg.n_embd);
+        let output_norm = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor("output_norm.weight")?)?;
+        let out_info = gguf.tensor("output.weight").unwrap_or(&emb_info);
+        let output = load_tensor_to_gpu(ctx, &readers, out_info)?;
+
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        let mut slot_bytes = 0usize;
+        let mut total_moe_experts = 0usize;
+        let mut max_ff = cfg.n_ff_exp.max(cfg.n_ff_dense).max(1);
+
+        for i in 0..cfg.n_layer {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let ffn = if i < cfg.leading_dense && gguf.tensor(&p("ffn_gate.weight")).is_some() {
+                let g = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_gate.weight"))?)?;
+                let u = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_up.weight"))?)?;
+                let d = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_down.weight"))?)?;
+                let ff = g.rows;
+                max_ff = max_ff.max(ff);
+                LayerFfn::Dense { g, u, d, ff }
+            } else {
+                let gi = gguf.require_tensor(&p("ffn_gate_exps.weight"))?;
+                let ui = gguf.require_tensor(&p("ffn_up_exps.weight"))?;
+                let di = gguf.require_tensor(&p("ffn_down_exps.weight"))?;
+                let qg = gi.require_quant()?;
+                let qu = ui.require_quant()?;
+                let qd = di.require_quant()?;
+                let bg = qg.row_bytes(cfg.n_embd) * cfg.n_ff_exp;
+                let bu = qu.row_bytes(cfg.n_embd) * cfg.n_ff_exp;
+                let bd = qd.row_bytes(cfg.n_ff_exp) * cfg.n_embd;
+                let up_off = bg.div_ceil(256) * 256;
+                let dn_off = (up_off + bu).div_ceil(256) * 256;
+                slot_bytes = slot_bytes.max((dn_off + bd).div_ceil(256) * 256);
+                total_moe_experts += cfg.n_expert;
+
+                let shexp = if let (Some(sg), Some(su), Some(sd)) = (
+                    gguf.tensor(&p("ffn_gate_shexp.weight")),
+                    gguf.tensor(&p("ffn_up_shexp.weight")),
+                    gguf.tensor(&p("ffn_down_shexp.weight")),
+                ) {
+                    let g = load_tensor_to_gpu(ctx, &readers, sg)?;
+                    let u = load_tensor_to_gpu(ctx, &readers, su)?;
+                    let d = load_tensor_to_gpu(ctx, &readers, sd)?;
+                    max_ff = max_ff.max(g.rows);
+                    Some((g, u, d))
+                } else {
+                    None
+                };
+
+                let bias_cpu = gguf
+                    .tensor(&p("exp_probs_b.bias"))
+                    .map(|t| load_tensor_as_f32_vec(&readers, t))
+                    .transpose()?;
+
+                LayerFfn::Moe {
+                    router_cpu: load_tensor_as_f32_vec(&readers, gguf.require_tensor(&p("ffn_gate_inp.weight"))?)?,
+                    bias_cpu,
+                    shexp,
+                    disk: MoeDisk {
+                        sg: gi.shard_idx, og: gi.file_offset, qg, bg,
+                        su: ui.shard_idx, ou: ui.file_offset, qu, bu,
+                        sd: di.shard_idx, od: di.file_offset, qd, bd,
+                        up_off, dn_off, ff: cfg.n_ff_exp,
+                    },
+                }
+            };
+
+            let kv_bytes = cfg.max_ctx * cfg.n_kv * cfg.head_dim * 2;
+            layers.push(MoeLayer {
+                attn_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_norm.weight"))?)?,
+                wq: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_q.weight"))?)?,
+                wk: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_k.weight"))?)?,
+                wv: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_v.weight"))?)?,
+                wo: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_output.weight"))?)?,
+                q_norm: gguf.tensor(&p("attn_q_norm.weight")).map(|t| load_tensor_f32_to_gpu(ctx, &readers, t)).transpose()?,
+                k_norm: gguf.tensor(&p("attn_k_norm.weight")).map(|t| load_tensor_f32_to_gpu(ctx, &readers, t)).transpose()?,
+                ffn_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_norm.weight"))?)?,
+                ffn,
+                k_cache: ctx.alloc(kv_bytes)?,
+                v_cache: ctx.alloc(kv_bytes)?,
+            });
+        }
+
+        let (free_vram, total_vram) = ctx.mem_info();
+        let used_now = total_vram.saturating_sub(free_vram);
+        let reserve: u64 = 64 * 1024 * 1024 + (cfg.vocab as u64) * 4;
+        let avail = vram_budget_bytes
+            .saturating_sub(used_now)
+            .min(free_vram.saturating_sub(256 * 1024 * 1024))
+            .saturating_sub(reserve);
+        let vram_slots = ((avail / (slot_bytes.max(256) as u64)) as usize).clamp(16, total_moe_experts.max(16));
+        let mut expert_vram = VramExpertPool::new(ctx, vram_slots, slot_bytes.max(256))?;
+        let rss_now = lmx_core::current_rss_bytes();
+        let ram_cap = if vram_slots >= total_moe_experts { 0 } else { ram_cap_bytes.saturating_sub(rss_now) };
+        let expert_ram = BoundedRamPool::new(ram_cap);
+
+        let mut preloaded = 0usize;
+        'outer: for (li, l) in layers.iter().enumerate() {
+            if let LayerFfn::Moe { ref disk, .. } = l.ffn {
+                for e in 0..cfg.n_expert {
+                    if preloaded >= vram_slots {
+                        break 'outer;
+                    }
+                    let tot = disk.dn_off + disk.bd;
+                    expert_vram.insert_with((li as u32, e as u32), tot, false, |dst| {
+                        read_exp(&readers, disk, e, dst)
+                    })?;
+                    preloaded += 1;
+                }
+            }
+        }
+        ctx.sync_dma()?;
+
+        let q_dim = cfg.n_head * cfg.head_dim;
+        let kv_dim = cfg.n_kv * cfg.head_dim;
+        Ok(Self {
+            x: ctx.alloc(cfg.n_embd * 4)?,
+            xb: ctx.alloc(cfg.n_embd * 4)?,
+            q: ctx.alloc(q_dim * 4)?,
+            k: ctx.alloc(kv_dim * 4)?,
+            v: ctx.alloc(kv_dim * 4)?,
+            attn_out: ctx.alloc(q_dim * 4)?,
+            proj: ctx.alloc(cfg.n_embd * 4)?,
+            g_buf: ctx.alloc(max_ff * 4)?,
+            u_buf: ctx.alloc(max_ff * 4)?,
+            o_buf: ctx.alloc(cfg.n_embd * 4)?,
+            acc: ctx.alloc(cfg.n_embd * 4)?,
+            logits: ctx.alloc(cfg.vocab * 4)?,
+            argmax_out: ctx.alloc(4)?,
+            emb_raw: vec![0u8; emb_rb],
+            emb_f32: vec![0.0f32; cfg.n_embd],
+            cfg,
+            ctx,
+            kernels,
+            readers,
+            emb_info,
+            output_norm,
+            output,
+            layers,
+            expert_vram,
+            expert_ram,
+            total_moe_experts,
+            vram_preload_experts: preloaded,
+        })
+    }
+
+    pub fn step(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<(), String> {
+        if pos >= self.cfg.max_ctx {
+            return Err(format!("context limit {} reached", self.cfg.max_ctx));
+        }
+        let emb_qt = self.emb_info.require_quant()?;
+        let rb = emb_qt.row_bytes(self.cfg.n_embd);
+        self.readers[self.emb_info.shard_idx]
+            .read_exact_at(self.emb_info.file_offset + (token_id as u64) * (rb as u64), &mut self.emb_raw)?;
+        dequantize_row(emb_qt, &self.emb_raw, &mut self.emb_f32);
+        let eb = unsafe { std::slice::from_raw_parts(self.emb_f32.as_ptr() as *const u8, self.cfg.n_embd * 4) };
+        self.ctx.upload_sync(self.x.ptr, eb)?;
+
+        let q_dim = self.cfg.n_head * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_kv * self.cfg.head_dim;
+        let kq_scale = 1.0 / (self.cfg.head_dim as f32).sqrt();
+        let ne = self.cfg.n_embd;
+
+        for li in 0..self.cfg.n_layer {
+            let l = &self.layers[li];
+            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.attn_norm.ptr, 1, ne, self.cfg.eps)?;
+            self.kernels.gemv(l.wq.qt, l.wq.buf.ptr, self.xb.ptr, self.q.ptr, q_dim, ne)?;
+            self.kernels.gemv(l.wk.qt, l.wk.buf.ptr, self.xb.ptr, self.k.ptr, kv_dim, ne)?;
+            self.kernels.gemv(l.wv.qt, l.wv.buf.ptr, self.xb.ptr, self.v.ptr, kv_dim, ne)?;
+            if let Some(ref qn) = l.q_norm {
+                self.kernels.rmsnorm_f32(self.q.ptr, self.q.ptr, qn.ptr, self.cfg.n_head, self.cfg.head_dim, self.cfg.eps)?;
+            }
+            if let Some(ref kn) = l.k_norm {
+                self.kernels.rmsnorm_f32(self.k.ptr, self.k.ptr, kn.ptr, self.cfg.n_kv, self.cfg.head_dim, self.cfg.eps)?;
+            }
+            self.kernels.rope_f32(self.q.ptr, self.cfg.head_dim, self.cfg.n_head, pos, self.cfg.n_rot, self.cfg.rope_base, self.cfg.neox_rope)?;
+            self.kernels.rope_f32(self.k.ptr, self.cfg.head_dim, self.cfg.n_kv, pos, self.cfg.n_rot, self.cfg.rope_base, self.cfg.neox_rope)?;
+            self.kernels.kv_store_f16(l.k_cache.ptr, l.v_cache.ptr, self.k.ptr, self.v.ptr, self.cfg.n_kv, self.cfg.head_dim, self.cfg.max_ctx, pos)?;
+            self.kernels.attn_decode_f16(self.attn_out.ptr, self.q.ptr, l.k_cache.ptr, l.v_cache.ptr, self.cfg.n_head, self.cfg.n_kv, self.cfg.head_dim, pos + 1, kq_scale, 0)?;
+            self.kernels.gemv(l.wo.qt, l.wo.buf.ptr, self.attn_out.ptr, self.proj.ptr, ne, q_dim)?;
+            self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, ne)?;
+
+            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, 1, ne, self.cfg.eps)?;
+            match l.ffn {
+                LayerFfn::Dense { ref g, ref u, ref d, ff } => {
+                    self.kernels.gemv(g.qt, g.buf.ptr, self.xb.ptr, self.g_buf.ptr, ff, ne)?;
+                    self.kernels.gemv(u.qt, u.buf.ptr, self.xb.ptr, self.u_buf.ptr, ff, ne)?;
+                    self.kernels.silu_mul_f32(self.g_buf.ptr, self.g_buf.ptr, self.u_buf.ptr, ff)?;
+                    self.kernels.gemv(d.qt, d.buf.ptr, self.g_buf.ptr, self.proj.ptr, ne, ff)?;
+                    self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, ne)?;
+                }
+                LayerFfn::Moe { ref router_cpu, ref bias_cpu, ref shexp, ref disk } => {
+                    self.ctx.sync_compute()?;
+                    let xb_cpu = self.ctx.download_vec_f32(&self.xb, ne)?;
+                    let mut rl = vec![0.0f32; self.cfg.n_expert];
+                    for e in 0..self.cfg.n_expert {
+                        let row = &router_cpu[e * ne..(e + 1) * ne];
+                        rl[e] = row.iter().zip(xb_cpu.iter()).map(|(a, b)| a * b).sum();
+                    }
+                    let sel = route_topk(&rl, bias_cpu.as_deref(), false, self.cfg.n_used, self.cfg.sigmoid_gate, self.cfg.norm_topk, self.cfg.expert_scale);
+
+                    self.acc.zero()?;
+                    let tot = disk.dn_off + disk.bd;
+                    for (eid, w) in sel {
+                        let key = (li as u32, eid as u32);
+                        let ptr = if let Some(p) = self.expert_vram.lookup(key) {
+                            p
+                        } else {
+                            let ck = CacheKey { layer: li as u32, id: eid as u32 };
+                            if let Some(cached) = self.expert_ram.get(ck) {
+                                self.expert_vram.insert_bytes(key, cached, false, true)?
+                            } else {
+                                let mut host = vec![0u8; tot];
+                                read_exp(&self.readers, disk, eid, &mut host)?;
+                                let p = self.expert_vram.insert_bytes(key, &host, false, true)?;
+                                self.expert_ram.insert(ck, host);
+                                p
+                            }
+                        };
+                        self.kernels.gemv(disk.qg, ptr, self.xb.ptr, self.g_buf.ptr, disk.ff, ne)?;
+                        self.kernels.gemv(disk.qu, ptr + disk.up_off as u64, self.xb.ptr, self.u_buf.ptr, disk.ff, ne)?;
+                        self.kernels.silu_mul_f32(self.g_buf.ptr, self.g_buf.ptr, self.u_buf.ptr, disk.ff)?;
+                        self.kernels.gemv(disk.qd, ptr + disk.dn_off as u64, self.g_buf.ptr, self.o_buf.ptr, ne, disk.ff)?;
+                        self.kernels.axpy_f32(self.acc.ptr, self.acc.ptr, self.o_buf.ptr, w, ne)?;
+                    }
+                    if let Some((ref sg, ref su, ref sd)) = shexp {
+                        let sff = sg.rows;
+                        self.kernels.gemv(sg.qt, sg.buf.ptr, self.xb.ptr, self.g_buf.ptr, sff, ne)?;
+                        self.kernels.gemv(su.qt, su.buf.ptr, self.xb.ptr, self.u_buf.ptr, sff, ne)?;
+                        self.kernels.silu_mul_f32(self.g_buf.ptr, self.g_buf.ptr, self.u_buf.ptr, sff)?;
+                        self.kernels.gemv(sd.qt, sd.buf.ptr, self.g_buf.ptr, self.o_buf.ptr, ne, sff)?;
+                        self.kernels.add_f32(self.acc.ptr, self.acc.ptr, self.o_buf.ptr, ne)?;
+                    }
+                    self.kernels.add_f32(self.x.ptr, self.x.ptr, self.acc.ptr, ne)?;
+                }
+            }
+        }
+
+        if compute_logits {
+            self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, self.output_norm.ptr, 1, ne, self.cfg.eps)?;
+            self.kernels.gemv(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.cfg.vocab, ne)?;
+        }
+        Ok(())
+    }
+
+    pub fn argmax_gpu(&self) -> Result<u32, String> {
+        self.kernels.argmax_f32(self.argmax_out.ptr, self.logits.ptr, self.cfg.vocab)?;
+        self.ctx.sync_compute()?;
+        let mut b = [0u8; 4];
+        self.ctx.download_sync(&mut b, self.argmax_out.ptr)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    pub fn download_logits(&self) -> Result<Vec<f32>, String> {
+        self.ctx.sync_compute()?;
+        self.ctx.download_vec_f32(&self.logits, self.cfg.vocab)
+    }
+
+    pub fn vram_pool_stats(&self) -> VramPoolStats {
+        self.expert_vram.stats()
+    }
+
+    pub fn ram_pool_stats(&self) -> CacheStats {
+        self.expert_ram.stats()
+    }
+
+    pub fn nvme_bytes_read(&self) -> u64 {
+        self.readers.iter().map(|r| r.stats().bytes_read).sum()
+    }
+}

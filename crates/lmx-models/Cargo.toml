@@ -1,0 +1,13 @@
+[package]
+name = "lmx-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native pure-Rust dense & MoE runners (Mistral 5 Nano, Qwen4 35B A3B, DeepSeek MoE, Dense/Nanbeige) for LLM Maxxer."
+
+[dependencies]
+lmx-core.workspace = true
+lmx-io.workspace = true
+lmx-cuda.workspace = true
+serde.workspace = true
+serde_json.workspace = true

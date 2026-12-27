@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lmx-core",
+    "crates/lmx-io",
+    "crates/lmx-cuda",
+    "crates/lmx-models",
+    "crates/lmx-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+authors = ["LLM Maxxer Contributors"]
+repository = "https://github.com/reterret/llm-maxxer"
+homepage = "https://reterret.github.io/llm-maxxer/"
+description = "Pure-Rust local dense & MoE LLM inference engine tuned for RTX 5070 with low RAM and Direct-NVMe SSD streaming."
+keywords = ["llm", "rust", "cuda", "moe", "blackwell"]
+categories = ["science", "command-line-utilities"]
+
+[workspace.dependencies]
+lmx-core = { path = "crates/lmx-core" }
+lmx-io = { path = "crates/lmx-io" }
+lmx-cuda = { path = "crates/lmx-cuda" }
+lmx-models = { path = "crates/lmx-models" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+libloading = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

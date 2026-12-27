@@ -1,0 +1,11 @@
+[package]
+name = "lmx-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-RAM-bloat GGUF parser, unbuffered Direct-NVMe streamer, bounded RAM cache, and pure-Rust tokenizer."
+
+[dependencies]
+lmx-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
