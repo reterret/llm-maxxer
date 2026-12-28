@@ -22,7 +22,7 @@ pub const TRACK_BG: Color32 = Color32::from_rgb(34, 40, 52);
 
 pub const TEXT: Color32 = Color32::from_rgb(237, 241, 247);
 pub const TEXT_SEC: Color32 = Color32::from_rgb(154, 164, 181);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(100, 112, 132);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(120, 132, 152);
 
 pub const LIME: Color32 = Color32::from_rgb(155, 240, 11);
 pub const LIME_SOFT: Color32 = Color32::from_rgb(25, 39, 14);
@@ -31,11 +31,9 @@ pub const LIME_INK: Color32 = Color32::from_rgb(10, 16, 4);
 
 pub const CYAN: Color32 = Color32::from_rgb(56, 189, 248);
 pub const CYAN_SOFT: Color32 = Color32::from_rgb(14, 34, 48);
-pub const CYAN_BORDER: Color32 = Color32::from_rgb(28, 86, 116);
 
 pub const RUST: Color32 = Color32::from_rgb(251, 113, 56);
 pub const RUST_SOFT: Color32 = Color32::from_rgb(44, 24, 16);
-pub const RUST_BORDER: Color32 = Color32::from_rgb(112, 54, 30);
 
 pub const VIOLET: Color32 = Color32::from_rgb(168, 122, 255);
 pub const RED: Color32 = Color32::from_rgb(244, 63, 94);
@@ -120,7 +118,12 @@ fn install_system_fonts(ctx: &egui::Context) {
     let mut load_first = |name: &str, paths: &[&str]| -> bool {
         for p in paths {
             if let Ok(bytes) = std::fs::read(p) {
-                fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+                let mut data = FontData::from_owned(bytes);
+                if name == "sys_mono" {
+                    // Sits on the same line as the body font when the two are mixed.
+                    data.tweak.y_offset_factor = 0.1;
+                }
+                fonts.font_data.insert(name.into(), Arc::new(data));
                 return true;
             }
         }
@@ -231,28 +234,16 @@ pub fn apply_theme(ctx: &egui::Context) {
 pub fn surface_card() -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(16))
 }
 
-pub fn accent_card(accent_border: Color32) -> egui::Frame {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, accent_border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(16))
-}
-
-pub fn subtle_pill(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32, border: Color32) {
-    egui::Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(20))
-        .inner_margin(Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).font(semibold(10.5)).color(fg));
-        });
+/// Small tinted tag, for state that matters at a glance.
+pub fn pill(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32) {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), semibold(10.5), fg);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + Vec2::new(18.0, 7.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
+    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, fg);
 }
 
 pub fn status_dot(ui: &mut egui::Ui, color: Color32, size: f32) {
@@ -261,13 +252,13 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32, size: f32) {
 }
 
 pub fn primary_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
-    ui.add(
+    let button =
         egui::Button::new(RichText::new(label).font(semibold(12.8)).color(LIME_INK))
             .fill(LIME)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(min_w, 32.0)),
-    )
+            .corner_radius(CornerRadius::same(8));
+    // Sized through `add_sized` so the label is centred.
+    ui.add_sized(Vec2::new(min_w, 32.0), button)
 }
 
 pub fn icon_action_button(ui: &mut egui::Ui, icon: Icon, label: &str, fill: Color32, fg: Color32, min_w: f32) -> egui::Response {
@@ -291,48 +282,51 @@ pub fn icon_action_button(ui: &mut egui::Ui, icon: Icon, label: &str, fill: Colo
     resp
 }
 
-pub fn ghost_icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
-    let text_w = label.len() as f32 * 7.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_w + 42.0, 29.0), Sense::click());
+/// Icon and label without an outline; tinted in `accent` while `active`.
+pub fn toolbar_button(ui: &mut egui::Ui, icon: Icon, label: &str, active: Option<(Color32, Color32)>) -> egui::Response {
+    let hover_fg = ui.visuals().strong_text_color();
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), semibold(12.0), Color32::PLACEHOLDER);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 40.0, 30.0), Sense::click());
+    let (fg, bg) = match active {
+        Some(on) => on,
+        None if resp.hovered() => (hover_fg, SURFACE_HI),
+        None => (TEXT_SEC, Color32::TRANSPARENT),
+    };
     let p = ui.painter();
-    let bg = if resp.hovered() { SURFACE_HI } else { Color32::TRANSPARENT };
     p.rect_filled(rect, CornerRadius::same(8), bg);
-    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, if resp.hovered() { BORDER_HI } else { BORDER }), StrokeKind::Inside);
-    let fg = if resp.hovered() { TEXT } else { TEXT_SEC };
-    let ir = Rect::from_min_size(Pos2::new(rect.min.x + 10.0, rect.center().y - 6.5), Vec2::splat(13.0));
-    paint_icon(p, ir, icon, fg);
-    p.text(Pos2::new(rect.min.x + 28.0, rect.center().y), egui::Align2::LEFT_CENTER, label, body_font(12.5), fg);
+    paint_icon(p, Rect::from_center_size(Pos2::new(rect.min.x + 17.0, rect.center().y), Vec2::splat(13.0)), icon, fg);
+    p.galley(Pos2::new(rect.min.x + 30.0, rect.center().y - galley.size().y * 0.5), galley, fg);
     resp
 }
 
 pub fn secondary_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
-    ui.add(
+    let button =
         egui::Button::new(RichText::new(label).font(semibold(12.5)).color(TEXT))
             .fill(SURFACE_HI)
-            .stroke(Stroke::new(1.0_f32, BORDER_HI))
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(min_w, 30.0)),
-    )
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(8));
+    // Sized through `add_sized` so the label is centred.
+    ui.add_sized(Vec2::new(min_w, 30.0), button)
 }
 
 pub fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new(label).font(body_font(12.5)).color(TEXT_SEC))
             .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, BORDER))
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(8))
             .min_size(Vec2::new(0.0, 29.0)),
     )
 }
 
 pub fn danger_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
-    ui.add(
+    let button =
         egui::Button::new(RichText::new(label).font(semibold(12.8)).color(Color32::WHITE))
             .fill(RED)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(min_w, 32.0)),
-    )
+            .corner_radius(CornerRadius::same(8));
+    // Sized through `add_sized` so the label is centred.
+    ui.add_sized(Vec2::new(min_w, 32.0), button)
 }
 
 /// Sleek vector micro-icons drawn via `egui::Painter`.
@@ -354,6 +348,8 @@ pub enum Icon {
     Trash,
     Edit,
     Close,
+    Down,
+    Check,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -415,6 +411,14 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             let b = Rect::from_center_size(c, Vec2::new(r * 1.9, r * 1.55));
             painter.rect_stroke(b, CornerRadius::same(3), st, StrokeKind::Middle);
             painter.line_segment([Pos2::new(b.max.x - r * 0.6, b.min.y), Pos2::new(b.max.x - r * 0.6, b.max.y)], st);
+        }
+        Icon::Down => {
+            painter.line_segment([Pos2::new(c.x - r * 0.55, c.y - r * 0.28), Pos2::new(c.x, c.y + r * 0.28)], st);
+            painter.line_segment([Pos2::new(c.x, c.y + r * 0.28), Pos2::new(c.x + r * 0.55, c.y - r * 0.28)], st);
+        }
+        Icon::Check => {
+            painter.line_segment([Pos2::new(c.x - r * 0.65, c.y + r * 0.05), Pos2::new(c.x - r * 0.15, c.y + r * 0.5)], st);
+            painter.line_segment([Pos2::new(c.x - r * 0.15, c.y + r * 0.5), Pos2::new(c.x + r * 0.7, c.y - r * 0.5)], st);
         }
         Icon::Send => {
             let pts = vec![
@@ -510,6 +514,59 @@ pub fn nav_row(ui: &mut egui::Ui, icon: Icon, label: &str, active: bool) -> egui
     resp
 }
 
+/// Square borderless icon button.
+pub fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    if active || resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), SURFACE_HI);
+    }
+    let fg = if active || resp.hovered() { TEXT } else { TEXT_SEC };
+    paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat((size * 0.5).round())), icon, fg);
+    resp
+}
+
+/// Busy indicator that redraws about 16 times a second. The stock egui spinner redraws at the
+/// full display rate, which takes GPU time away from the model.
+pub fn spinner(ui: &mut egui::Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+    let start = ui.input(|i| i.time) as f32 * 5.0 % std::f32::consts::TAU;
+    let points = (0..=18).map(|k| rect.center() + Vec2::angled(start + k as f32 * 0.25) * (size * 0.5 - 1.5)).collect();
+    ui.painter().add(egui::Shape::line(points, Stroke::new(1.8_f32, color)));
+}
+
+/// Small capitals heading above a group.
+pub fn section_title(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text.to_uppercase()).font(semibold(10.5)).color(TEXT_DIM));
+}
+
+/// One track split into equal choices; the chosen one is lime. Returns the index that was clicked.
+pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: Option<usize>, width: f32) -> Option<usize> {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(7), SURFACE_IN);
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    let w = rect.width() / labels.len().max(1) as f32;
+    let mut clicked = None;
+    for (i, label) in labels.iter().enumerate() {
+        let r = Rect::from_min_size(Pos2::new(rect.min.x + w * i as f32, rect.min.y), Vec2::new(w, rect.height()));
+        let resp = ui.interact(r, id.with(i), Sense::click());
+        let on = selected == Some(i);
+        if on {
+            ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(5), LIME);
+        }
+        let fg = if on { LIME_INK } else if resp.hovered() { TEXT } else { TEXT_SEC };
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, semibold(11.0), fg);
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
 /// Custom pill toggle switch (replaces ugly default checkbox).
 pub fn ui_toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
     let resp = ui
@@ -550,14 +607,7 @@ pub fn ui_slider_f32(
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).font(body_font(12.0)).color(TEXT_SEC));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::Frame::new()
-                .fill(SURFACE_IN)
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(Margin::symmetric(6, 1))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(display).font(mono_font(11.0)).color(TEXT));
-                });
+            ui.label(RichText::new(display).font(mono_font(11.5)).color(TEXT));
         });
     });
 
@@ -670,7 +720,6 @@ pub fn draw_tier_bar(ui: &mut egui::Ui, height: f32, trunk: u64, vram: u64, ram:
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(8), SURFACE_IN);
-    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
 
     let segs = [
         (trunk, VIOLET, "Trunk", Color32::WHITE),
@@ -702,14 +751,9 @@ pub fn draw_sparkline(ui: &mut egui::Ui, samples: &[f32], color: Color32, height
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::same(8), SURFACE_IN);
-    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
-
-    // Subtle baseline grid lines
-    let mid = rect.center().y;
-    p.line_segment([Pos2::new(rect.min.x + 4.0, mid), Pos2::new(rect.max.x - 4.0, mid)], Stroke::new(1.0_f32, Color32::from_rgb(24, 29, 39)));
 
     if samples.len() < 2 {
-        p.text(rect.center(), egui::Align2::CENTER_CENTER, "Idle — waiting for tokens", mono_font(10.5), TEXT_DIM);
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, "Waiting for tokens", body_font(11.5), TEXT_DIM);
         return;
     }
     let max_v = samples.iter().copied().fold(1.0f32, f32::max).max(1.0) * 1.15;
@@ -723,13 +767,18 @@ pub fn draw_sparkline(ui: &mut egui::Ui, samples: &[f32], color: Color32, height
         let ty = (v / max_v).clamp(0.0, 1.0);
         pts.push(Pos2::new(rect.min.x + pad + tx * inner_w, rect.max.y - pad - ty * inner_h));
     }
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32);
-    for win in pts.windows(2) {
-        let a = win[0];
-        let b = win[1];
-        let base = rect.max.y - pad;
-        p.add(egui::Shape::convex_polygon(vec![a, b, Pos2::new(b.x, base), Pos2::new(a.x, base)], fill, Stroke::NONE));
+    let alpha = |a| Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a);
+    let mut fill = egui::Mesh::default();
+    for (i, pt) in pts.iter().enumerate() {
+        fill.colored_vertex(*pt, alpha(80));
+        fill.colored_vertex(Pos2::new(pt.x, rect.max.y - pad), alpha(8));
+        if i > 0 {
+            let k = i as u32 * 2;
+            fill.add_triangle(k - 2, k - 1, k);
+            fill.add_triangle(k - 1, k, k + 1);
+        }
     }
+    p.add(egui::Shape::mesh(fill));
     p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, color)));
 }
 

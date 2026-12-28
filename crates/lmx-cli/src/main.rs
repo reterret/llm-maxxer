@@ -1054,8 +1054,8 @@ fn print_stats(st: &GenStats) {
         st.gpu_name, st.sm
     );
     eprintln!(
-        "  Prefill : {} tok in {:.1} ms ({:.1} tok/s)",
-        st.prompt_tokens, st.prefill_ms, st.prefill_tok_s
+        "  Prefill : {} tok ({} from cache) in {:.1} ms ({:.1} tok/s)",
+        st.prompt_tokens, st.reused_tokens, st.prefill_ms, st.prefill_tok_s
     );
     eprintln!(
         "  Decode  : {} tok in {:.1} ms ({:.2} tok/s)",

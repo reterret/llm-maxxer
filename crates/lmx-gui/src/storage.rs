@@ -1,8 +1,11 @@
 //! Pure-Rust local chat persistence (`chats.json` in OS app data dir),
 //! atomic writes, Markdown export, title derivation, and relative timestamps.
 
+use eframe::egui;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -211,10 +214,7 @@ pub fn save_chats_to(path: &Path, chats: &[SavedChat]) -> Result<(), String> {
         .map_err(|e| format!("serialize chats failed: {e}"))?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write temp chats failed: {e}"))?;
-    // On Windows rename fails if destination exists unless replaced; remove old first cleanly.
-    if cfg!(windows) && path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
+    // Replaces the old file in one step, so a crash never leaves the user without a history.
     std::fs::rename(&tmp, path).map_err(|e| format!("commit chats failed: {e}"))?;
     Ok(())
 }
@@ -223,11 +223,59 @@ pub fn load_saved_chats() -> Vec<SavedChat> {
     chats_file_path().map(|p| load_chats_from(&p)).unwrap_or_default()
 }
 
-pub fn save_saved_chats(chats: &[SavedChat]) -> Result<(), String> {
-    let Some(p) = chats_file_path() else {
-        return Err("could not resolve OS app data directory".into());
-    };
-    save_chats_to(&p, chats)
+/// Writes the chat history on its own thread so the window never waits for the disk.
+pub struct ChatSaver {
+    tx: Option<Sender<Vec<SavedChat>>>,
+    errors: Receiver<String>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ChatSaver {
+    pub fn spawn(ctx: egui::Context) -> Self {
+        Self::spawn_at(chats_file_path(), move || ctx.request_repaint())
+    }
+
+    fn spawn_at(path: Option<PathBuf>, on_error: impl Fn() + Send + 'static) -> Self {
+        let (tx, rx) = channel::<Vec<SavedChat>>();
+        let (err_tx, errors) = channel();
+        let join = std::thread::spawn(move || {
+            while let Ok(mut chats) = rx.recv() {
+                // Only the newest state matters when several are waiting.
+                while let Ok(newer) = rx.try_recv() {
+                    chats = newer;
+                }
+                let result = match &path {
+                    Some(p) => save_chats_to(p, &chats),
+                    None => Err("could not find the app data folder".into()),
+                };
+                if let Err(e) = result {
+                    let _ = err_tx.send(e);
+                    on_error();
+                }
+            }
+        });
+        Self { tx: Some(tx), errors, join: Some(join) }
+    }
+
+    pub fn save(&self, chats: &[SavedChat]) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(chats.to_vec());
+        }
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.errors.try_recv().ok()
+    }
+}
+
+/// Finishes any pending write before the app exits.
+impl Drop for ChatSaver {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
 }
 
 pub fn chat_to_markdown(chat: &SavedChat) -> String {
@@ -305,6 +353,26 @@ mod tests {
         assert_eq!(back[0].messages[0].reasoning, "think");
         assert_eq!(back[0].messages[0].stats.as_ref().unwrap().generated_tokens, 12);
         assert_eq!(back[1].id, "old");
+    }
+
+    #[test]
+    fn saver_writes_the_latest_state_before_it_goes_away() {
+        let dir = std::env::temp_dir().join(format!("lmx-saver-{}", std::process::id()));
+        let path = dir.join("chats.json");
+        let saver = ChatSaver::spawn_at(Some(path.clone()), || {});
+        for n in 0..50 {
+            saver.save(&[SavedChat {
+                id: "a".into(),
+                title: format!("v{n}"),
+                model_name: String::new(),
+                created_at: 1,
+                updated_at: 1,
+                messages: Vec::new(),
+            }]);
+        }
+        drop(saver);
+        assert_eq!(load_chats_from(&path)[0].title, "v49");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

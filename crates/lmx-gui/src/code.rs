@@ -1,9 +1,9 @@
 //! Native pure-Rust code detector, language classifier, syntax highlighter,
 //! and inline-code prose renderer for LLM Maxxer Desktop & Canvas.
 
-use crate::theme::{body_font, mono_font, CYAN, LIME, RUST, TEXT, TEXT_DIM, TEXT_SEC, VIOLET};
+use crate::theme::{CYAN, LIME, RUST, TEXT_DIM, TEXT_SEC, VIOLET};
 use eframe::egui::text::{LayoutJob, TextFormat};
-use eframe::egui::{self, Color32, FontId};
+use eframe::egui::{Color32, FontId};
 
 const COMMENT_COL: Color32 = Color32::from_rgb(108, 126, 152);
 const STRING_COL: Color32 = Color32::from_rgb(168, 228, 148);
@@ -104,17 +104,6 @@ pub fn parse_message_segments(text: &str) -> Vec<Segment> {
     }
 
     segments
-}
-
-/// Count detected code blocks in a message without allocating highlighted layouts.
-pub fn extract_code_blocks(text: &str) -> Vec<CodeBlock> {
-    parse_message_segments(text)
-        .into_iter()
-        .filter_map(|s| match s {
-            Segment::Code(b) => Some(b),
-            Segment::Prose(_) => None,
-        })
-        .collect()
 }
 
 fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
@@ -443,6 +432,16 @@ pub fn lang_display_name(lang: &str) -> &'static str {
     }
 }
 
+pub fn lang_accent(lang: &str) -> Color32 {
+    match lang {
+        "rust" | "cuda" | "ptx" => RUST,
+        "python" | "bash" | "toml" => LIME,
+        "javascript" | "typescript" | "sql" | "go" => CYAN,
+        "html" | "css" | "json" | "yaml" => VIOLET,
+        _ => TEXT_SEC,
+    }
+}
+
 pub fn lang_extension(lang: &str) -> &'static str {
     match lang {
         "rust" => "rs",
@@ -463,16 +462,6 @@ pub fn lang_extension(lang: &str) -> &'static str {
         "go" => "go",
         "markdown" => "md",
         _ => "txt",
-    }
-}
-
-pub fn lang_accent(lang: &str) -> Color32 {
-    match lang {
-        "rust" | "cuda" | "ptx" => RUST,
-        "python" | "bash" | "toml" => LIME,
-        "javascript" | "typescript" | "sql" | "go" => CYAN,
-        "html" | "css" | "json" | "yaml" => VIOLET,
-        _ => TEXT_SEC,
     }
 }
 
@@ -693,45 +682,6 @@ fn is_type_or_literal(word: &str, lang: &str) -> bool {
             | "Option" | "Result" | "Some" | "Ok" | "Err" | "string" | "number" | "boolean"
             | "int" | "float" | "dict" | "list" | "tuple"
     ) || (lang == "ptx" && word.starts_with('.') && word.len() > 2)
-}
-
-/// Render prose with crisp inline `` `code` `` highlights.
-pub fn render_inline_prose(ui: &mut egui::Ui, text: &str, font_size: f32) {
-    let mut job = LayoutJob::default();
-    let body_fmt = TextFormat {
-        font_id: body_font(font_size),
-        color: TEXT,
-        ..Default::default()
-    };
-    let code_fmt = TextFormat {
-        font_id: mono_font((font_size - 1.2).max(11.0)),
-        color: CYAN,
-        background: Color32::from_rgb(20, 30, 42),
-        ..Default::default()
-    };
-
-    let mut rest = text;
-    while let Some(open) = rest.find('`') {
-        let before = &rest[..open];
-        if !before.is_empty() {
-            job.append(before, 0.0, body_fmt.clone());
-        }
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('`') {
-            let inline = &after_open[..close];
-            if !inline.is_empty() && !inline.contains('\n') {
-                job.append(inline, 0.0, code_fmt.clone());
-                rest = &after_open[close + 1..];
-                continue;
-            }
-        }
-        job.append("`", 0.0, body_fmt.clone());
-        rest = after_open;
-    }
-    if !rest.is_empty() {
-        job.append(rest, 0.0, body_fmt);
-    }
-    ui.add(egui::Label::new(job).selectable(true).wrap());
 }
 
 /// Line-number gutter helper.

@@ -104,10 +104,6 @@ impl InspectReport {
     }
 
     /// Safe default context length tuned to avoid WDDM VRAM paging on 12 GiB desktop GPUs.
-    pub fn recommended_ctx(&self) -> usize {
-        self.recommended_ctx_for(KvQuant::F16)
-    }
-
     pub fn recommended_ctx_for(&self, kv_quant: KvQuant) -> usize {
         const GIB: u64 = 1024 * 1024 * 1024;
         let gpu_trunk = self.gpu_trunk_bytes();
@@ -493,7 +489,7 @@ mod tests {
         assert_eq!(muse.kv_bytes_for_ctx(8192, KvQuant::F16), 52 * 2 * 2 * 256 * 8192 * 2);
         assert!(muse.kv_bytes_for_ctx(8192, KvQuant::Q4_0) < muse.kv_bytes_for_ctx(8192, KvQuant::Q8_0));
         assert!(muse.kv_bytes_for_ctx(8192, KvQuant::Q8_0) < muse.kv_bytes_for_ctx(8192, KvQuant::F16));
-        assert_eq!(muse.recommended_ctx(), 1024);
+        assert_eq!(muse.recommended_ctx_for(KvQuant::F16), 1024);
         assert_eq!(muse.recommended_ctx_for(KvQuant::Q8_0), 2048);
         assert_eq!(muse.recommended_ctx_for(KvQuant::Q4_0), 4096);
         assert_eq!(format_ctx(512), "512");
@@ -504,6 +500,6 @@ mod tests {
         let mut small = muse.clone();
         small.trunk_bytes = 2 * 1024 * 1024 * 1024;
         small.embd_nvme_bytes = 0;
-        assert_eq!(small.recommended_ctx(), 8192);
+        assert_eq!(small.recommended_ctx_for(KvQuant::F16), 8192);
     }
 }

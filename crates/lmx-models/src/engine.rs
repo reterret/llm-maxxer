@@ -45,6 +45,8 @@ pub struct GenStats {
     pub gpu_name: String,
     pub sm: String,
     pub prompt_tokens: usize,
+    /// Leading prompt tokens served from the KV cache of the previous call (not re-computed).
+    pub reused_tokens: usize,
     pub generated_tokens: usize,
     pub prefill_ms: f64,
     pub decode_ms: f64,
@@ -80,6 +82,8 @@ pub struct Engine<'a> {
     opts: RunOptions,
     unbuffered: bool,
     readers: Vec<Arc<DirectFileReader>>,
+    /// Tokens whose K/V rows are currently valid on the GPU (row `i` belongs to `kv_tokens[i]`).
+    kv_tokens: Vec<u32>,
 }
 
 impl<'a> Engine<'a> {
@@ -174,6 +178,7 @@ impl<'a> Engine<'a> {
             opts,
             unbuffered,
             readers,
+            kv_tokens: Vec::new(),
         })
     }
 
@@ -221,6 +226,7 @@ impl<'a> Engine<'a> {
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
+        self.kv_tokens.clear();
         match &mut self.runner {
             Runner::Dense(d) => d.reset_kv(),
             Runner::MuseGlimmer(m) => m.reset_kv(),
@@ -228,6 +234,12 @@ impl<'a> Engine<'a> {
             Runner::Qwen4(q) => q.reset_state(),
             Runner::GenericMoe(_) => Ok(()),
         }
+    }
+
+    /// True when K/V rows are addressed purely by position, so any prefix can be kept as is.
+    /// Nemo and Qwen4 also carry recurrent state that cannot be rewound to an earlier token.
+    fn kv_is_positional(&self) -> bool {
+        matches!(self.runner, Runner::Dense(_) | Runner::MuseGlimmer(_) | Runner::GenericMoe(_))
     }
 
     pub fn generate(
@@ -240,7 +252,18 @@ impl<'a> Engine<'a> {
         if prompt_tokens.is_empty() {
             return Err("prompt produced 0 tokens".into());
         }
-        self.reset()?;
+        // Keep the K/V rows shared with the previous call (e.g. earlier turns of the same chat) and
+        // only compute what is new. `kv` is stored back on success, so any error drops the cache.
+        let mut kv = std::mem::take(&mut self.kv_tokens);
+        let reused = if self.kv_is_positional() {
+            reusable_prefix(&kv, prompt_tokens)
+        } else {
+            0
+        };
+        kv.truncate(reused);
+        if reused == 0 {
+            self.reset()?;
+        }
         for r in &self.readers {
             r.reset_stats();
         }
@@ -254,7 +277,7 @@ impl<'a> Engine<'a> {
         match &mut self.runner {
             Runner::Dense(d) => {
                 let mb = d.max_batch.max(1);
-                let mut pos = 0;
+                let mut pos = reused;
                 while pos < p_len {
                     let end = (pos + mb).min(p_len);
                     let mode = if end == p_len { BatchLogits::Last } else { BatchLogits::None };
@@ -264,7 +287,7 @@ impl<'a> Engine<'a> {
             }
             Runner::MuseGlimmer(m) => {
                 let mb = m.max_batch.max(1);
-                let mut pos = 0;
+                let mut pos = reused;
                 while pos < p_len {
                     let end = (pos + mb).min(p_len);
                     let mode = if end == p_len { BatchLogits::Last } else { BatchLogits::None };
@@ -283,12 +306,13 @@ impl<'a> Engine<'a> {
                 }
             }
             Runner::GenericMoe(m) => {
-                for (i, &tok) in prompt_tokens.iter().enumerate() {
+                for (i, &tok) in prompt_tokens.iter().enumerate().skip(reused) {
                     m.step(tok, i, i + 1 == p_len)?;
                 }
             }
         }
         self.ctx.sync_compute()?;
+        kv.extend_from_slice(&prompt_tokens[reused..]);
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         let mut next_tok = self.pick_next(greedy, &mut sampler, &history)?;
@@ -366,6 +390,8 @@ impl<'a> Engine<'a> {
                                 break;
                             }
                         }
+                        kv.push(next_tok);
+                        kv.extend_from_slice(&draft[..accepted]);
                         if stop_gen {
                             break;
                         }
@@ -384,10 +410,12 @@ impl<'a> Engine<'a> {
                 Runner::Qwen4(q) => q.step(next_tok, pos, true)?,
                 Runner::GenericMoe(m) => m.step(next_tok, pos, true)?,
             }
+            kv.push(next_tok);
             pos += 1;
             next_tok = self.pick_next(greedy, &mut sampler, &history)?;
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        self.kv_tokens = kv;
 
         let (free_v, tot_v) = self.ctx.mem_info();
         let (v_hits, v_misses, r_hits) = match &self.runner {
@@ -416,11 +444,12 @@ impl<'a> Engine<'a> {
             gpu_name: self.ctx.info.name.clone(),
             sm: format!("sm_{}{}", self.ctx.info.sm_major, self.ctx.info.sm_minor),
             prompt_tokens: prompt_tokens.len(),
+            reused_tokens: reused,
             generated_tokens: generated.len(),
             prefill_ms,
             decode_ms,
             prefill_tok_s: if prefill_ms > 0.0 {
-                (prompt_tokens.len() as f64) / (prefill_ms / 1000.0)
+                ((prompt_tokens.len() - reused) as f64) / (prefill_ms / 1000.0)
             } else {
                 0.0
             },
@@ -466,6 +495,16 @@ impl<'a> Engine<'a> {
     }
 }
 
+/// How many leading K/V rows in `cached` can serve `prompt`. Always leaves at least one prompt token
+/// to run, because its logits pick the first generated token.
+fn reusable_prefix(cached: &[u32], prompt: &[u32]) -> usize {
+    cached
+        .iter()
+        .zip(&prompt[..prompt.len().saturating_sub(1)])
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
 /// Zero-VRAM n-gram Prompt Lookup Drafting (longest match n=4..3 in trailing history window).
 fn prompt_lookup_draft(history: &[u32], max_k: usize) -> Option<Vec<u32>> {
     let len = history.len();
@@ -495,4 +534,21 @@ fn prompt_lookup_draft(history: &[u32], max_k: usize) -> Option<Vec<u32>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuses_only_the_shared_prefix() {
+        assert_eq!(reusable_prefix(&[], &[1, 2, 3]), 0);
+        assert_eq!(reusable_prefix(&[9, 2, 3], &[1, 2, 3]), 0);
+        assert_eq!(reusable_prefix(&[1, 2, 9, 4], &[1, 2, 3, 4]), 2);
+        // Follow-up turn: everything already cached is kept.
+        assert_eq!(reusable_prefix(&[1, 2, 3], &[1, 2, 3, 4, 5]), 3);
+        // Identical or shorter prompt: the last token is always re-run for its logits.
+        assert_eq!(reusable_prefix(&[1, 2, 3, 4], &[1, 2, 3]), 2);
+        assert_eq!(reusable_prefix(&[1], &[1]), 0);
+    }
 }

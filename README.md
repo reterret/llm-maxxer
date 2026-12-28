@@ -10,6 +10,7 @@ A pure-Rust local dense and MoE LLM inference engine tuned for **NVIDIA RTX 5070
 
 - **Zero `nvcc` / Zero CUDA Toolkit** — dynamically loads `nvcuda.dll` / `libcuda.so.1` and JIT-compiles **120 clean-room Blackwell `sm_120` PTX kernels** directly in the NVIDIA driver (~12.4 ms cached): INT8 Tensor Core `mma.sync.m16n8k32` MMQ (all 12 quant formats, per-quant tuned `N_CTA`), barrier-free register-only Flash-Decoding (`head_dim = 128`, `f16`/`q8_0`/`q4_0`), SWAR zero-bank-conflict `dp4a` GEMVs, batched prefill norms/RoPE/KV, and CUDA Graphs.
 - **Lossless Speculative Decoding & KV Quantization** — built-in zero-VRAM Prompt Lookup Decoding (PLD) with exact batched GPU verification (disable with `--no-spec`), plus `f16` / `q8_0` / `q4_0` KV cache quantization (`--kv`).
+- **KV Prefix Reuse** — follow-up chat turns only prefill the tokens that changed. In a 4-turn chat on Nanbeige 4.3 3B (`f16` KV), follow-up prefill drops from `300–950 ms` to `40–44 ms`; try it with `cargo run --release -p lmx-models --example multi_turn -- model.gguf`.
 - **Zero Python / Zero C++ / Zero `llama.cpp` subprocess** — lean CLI (~1.2 MB release binary, 3 dependencies) **plus** a native pure-Rust desktop app (`crates/lmx-gui`, `eframe`/`egui` — zero Electron, zero WebView2).
 - **Tiny Host RAM** — opens GGUF shards with `FILE_FLAG_NO_BUFFERING` / `O_DIRECT` (4 MiB aligned bounce buffer), tracks live process RSS, and caps `BoundedRamPool` to stay under `--ram-cap-mb` (default `512 MiB`).
 - **Public Domain** — released freely under [The Unlicense](LICENSE).
@@ -67,7 +68,7 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 - `crates/lmx-cuda` — Dynamic CUDA Driver API wrapper (`nvcuda.dll`/`libcuda.so.1`), dual streams, **120 clean-room Blackwell `sm_120` PTX kernels** (fallback `sm_80`) including INT8 Tensor Core `mma.sync.m16n8k32` MMQ (`ptx_mma.rs`), batched prefill + barrier-free Flash-Decoding `hd128` (`ptx_batch.rs`), `VramExpertPool`, GPU benchmarks.
 - `crates/lmx-models` — Native runners (`dense`, `nemochonk`, `qwen4exp`, `moe_generic`), sampler, unified `Engine`.
 - `crates/lmx-cli` — `doctor`, `bench`, `test-kernels`, `inspect`, `run`, `chat`, `serve` (OpenAI-compatible HTTP API with SSE streaming).
-- `crates/lmx-gui` — **`llm-maxxer-desktop`** pure-Rust native GUI (`eframe`/`egui`, glow backend, zero Electron/WebView2): Chat Studio (with collapsible `<think>` / `[THINK]` reasoning + tok/s sparkline), Models & 3-Tier Inspector, OpenAI API Server toggle, and Diagnostics/Bench studio.
+- `crates/lmx-gui` — **`llm-maxxer-desktop`** pure-Rust native GUI (`eframe`/`egui`, glow backend, zero Electron/WebView2): Chat Studio (with collapsible `<think>` / `[THINK]` reasoning + tok/s sparkline), Models & 3-Tier Inspector, OpenAI API Server toggle, and Diagnostics/Bench studio. Replies render as Markdown, and only visible messages are drawn, so long chats stay smooth.
 - `docs/` — Upgraded GitHub Pages landing page with interactive desktop preview, animated 3-tier dataflow, tabbed terminal outputs, simulator, and Qwen / DeepSeek / Mistral logos.
 
 ---
