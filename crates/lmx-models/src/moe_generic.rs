@@ -96,7 +96,7 @@ struct MoeDisk {
 enum LayerFfn<'a> {
     Dense { g: GpuWeight<'a>, u: GpuWeight<'a>, d: GpuWeight<'a>, ff: usize },
     Moe {
-        router_cpu: Vec<f32>,
+        router_gpu: GpuWeight<'a>,
         bias_cpu: Option<Vec<f32>>,
         shexp: Option<(GpuWeight<'a>, GpuWeight<'a>, GpuWeight<'a>)>,
         disk: MoeDisk,
@@ -137,6 +137,7 @@ pub struct GenericMoeRunner<'a> {
     expert_ram: BoundedRamPool,
     x: GpuBuf<'a>,
     xb: GpuBuf<'a>,
+    router_x: GpuBuf<'a>,
     q: GpuBuf<'a>,
     k: GpuBuf<'a>,
     v: GpuBuf<'a>,
@@ -150,6 +151,7 @@ pub struct GenericMoeRunner<'a> {
     argmax_out: GpuBuf<'a>,
     emb_raw: Vec<u8>,
     emb_f32: Vec<f32>,
+    router_logits_gpu: GpuBuf<'a>,
     router_logits: Vec<f32>,
     kv_quant: KvQuant,
     pub total_moe_experts: usize,
@@ -224,7 +226,7 @@ impl<'a> GenericMoeRunner<'a> {
                     .transpose()?;
 
                 LayerFfn::Moe {
-                    router_cpu: load_tensor_as_f32_vec(&readers, gguf.require_tensor(&p("ffn_gate_inp.weight"))?)?,
+                    router_gpu: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_gate_inp.weight"))?)?,
                     bias_cpu,
                     shexp,
                     disk: MoeDisk {
@@ -287,6 +289,7 @@ impl<'a> GenericMoeRunner<'a> {
         Ok(Self {
             x: ctx.alloc(cfg.n_embd * 4)?,
             xb: ctx.alloc(cfg.n_embd * 4)?,
+            router_x: ctx.alloc(cfg.n_embd * 4)?,
             q: ctx.alloc(q_dim * 4)?,
             k: ctx.alloc(kv_dim * 4)?,
             v: ctx.alloc(kv_dim * 4)?,
@@ -300,6 +303,7 @@ impl<'a> GenericMoeRunner<'a> {
             argmax_out: ctx.alloc(4)?,
             emb_raw: vec![0u8; emb_rb],
             emb_f32: vec![0.0f32; cfg.n_embd],
+            router_logits_gpu: ctx.alloc(cfg.n_expert * 4)?,
             router_logits: vec![0.0f32; cfg.n_expert],
             kv_quant,
             cfg,
@@ -393,14 +397,25 @@ impl<'a> GenericMoeRunner<'a> {
                     }
                     self.kernels.add_f32(self.x.ptr, self.x.ptr, self.proj.ptr, ne)?;
                 }
-                LayerFfn::Moe { ref router_cpu, ref bias_cpu, ref shexp, ref disk } => {
+                LayerFfn::Moe { ref router_gpu, ref bias_cpu, ref shexp, ref disk } => {
                     self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, 1, ne, self.cfg.eps)?;
-                    self.ctx.sync_compute()?;
-                    let xb_cpu = self.ctx.download_vec_f32(&self.xb, ne)?;
-                    for e in 0..self.cfg.n_expert {
-                        let row = &router_cpu[e * ne..(e + 1) * ne];
-                        self.router_logits[e] = row.iter().zip(xb_cpu.iter()).map(|(a, b)| a * b).sum();
-                    }
+                    // Keep router activation quantization separate from the expert input in `xb`.
+                    self.kernels.copy_f32(self.router_x.ptr, self.xb.ptr, ne)?;
+                    self.kernels.gemv(
+                        router_gpu.qt,
+                        router_gpu.buf.ptr,
+                        self.router_x.ptr,
+                        self.router_logits_gpu.ptr,
+                        self.cfg.n_expert,
+                        ne,
+                    )?;
+                    let rl_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            self.router_logits.as_mut_ptr() as *mut u8,
+                            self.cfg.n_expert * 4,
+                        )
+                    };
+                    self.ctx.download_sync(rl_bytes, self.router_logits_gpu.ptr)?;
                     let sel = route_topk(&self.router_logits, bias_cpu.as_deref(), false, self.cfg.n_used, self.cfg.sigmoid_gate, self.cfg.norm_topk, self.cfg.expert_scale);
 
                     // Pre-quantize `xb` ONCE for all routed + shared experts when dp4a is used!
@@ -414,7 +429,7 @@ impl<'a> GenericMoeRunner<'a> {
                     }
                     let mut q8_xb_valid = exp_gu_dp4a || shexp_gu_dp4a;
 
-                    self.acc.zero()?;
+                    self.acc.zero_async()?;
                     let tot = disk.dn_off + disk.bd;
                     for (eid, w) in sel {
                         let key = (li as u32, eid as u32);
@@ -424,12 +439,18 @@ impl<'a> GenericMoeRunner<'a> {
                             let ck = CacheKey { layer: li as u32, id: eid as u32 };
                             if let Some(cached) = self.expert_ram.get(ck) {
                                 self.expert_vram.insert_bytes(key, cached, false, true)?
-                            } else {
+                            } else if self.expert_ram.stats().cap_bytes >= tot as u64 {
                                 let mut host = vec![0u8; tot];
                                 read_exp(&self.readers, disk, eid, &mut host)?;
                                 let p = self.expert_vram.insert_bytes(key, &host, false, true)?;
                                 self.expert_ram.insert(ck, host);
                                 p
+                            } else {
+                                // Below the RAM-cache threshold, read Direct-NVMe straight into
+                                // pinned DMA staging instead of allocating and copying a host blob.
+                                self.expert_vram.insert_with(key, tot, false, |dst| {
+                                    read_exp(&self.readers, disk, eid, dst)
+                                })?
                             }
                         };
                         if exp_gu_dp4a && !q8_xb_valid {
@@ -497,16 +518,18 @@ impl<'a> GenericMoeRunner<'a> {
         Ok(())
     }
 
+    pub(crate) fn logits_info(&self) -> (u64, usize) {
+        (self.logits.ptr, self.cfg.vocab)
+    }
+
     pub fn argmax_gpu(&self) -> Result<u32, String> {
         self.kernels.argmax_f32(self.argmax_out.ptr, self.logits.ptr, self.cfg.vocab)?;
-        self.ctx.sync_compute()?;
         let mut b = [0u8; 4];
         self.ctx.download_sync(&mut b, self.argmax_out.ptr)?;
         Ok(u32::from_le_bytes(b))
     }
 
     pub fn download_logits(&self) -> Result<Vec<f32>, String> {
-        self.ctx.sync_compute()?;
         self.ctx.download_vec_f32(&self.logits, self.cfg.vocab)
     }
 

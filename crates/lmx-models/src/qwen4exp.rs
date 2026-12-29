@@ -261,7 +261,7 @@ struct Qwen4Layer<'a> {
     hc_attn: HcBlock,
     hc_ffn: HcBlock,
     mixer: Qwen4Mixer<'a>,
-    router_cpu: Vec<f32>,
+    router_gpu: GpuWeight<'a>,
     shexp_gate: Option<GpuWeight<'a>>,
     shexp_up: Option<GpuWeight<'a>>,
     shexp_down: Option<GpuWeight<'a>>,
@@ -292,6 +292,7 @@ pub struct Qwen4Runner<'a> {
     expert_ram: BoundedRamPool,
     // Scratch
     cur: GpuBuf<'a>,
+    router_x: GpuBuf<'a>,
     qkv_raw: GpuBuf<'a>,
     qkv_conv: GpuBuf<'a>,
     z_buf: GpuBuf<'a>,
@@ -310,6 +311,7 @@ pub struct Qwen4Runner<'a> {
     exp_o: GpuBuf<'a>,
     moe_acc: GpuBuf<'a>,
     logits: GpuBuf<'a>,
+    router_logits_gpu: GpuBuf<'a>,
     argmax_out: GpuBuf<'a>,
     streams_cpu: Vec<f32>,
     tmp_embd: Vec<f32>,
@@ -454,7 +456,7 @@ impl<'a> Qwen4Runner<'a> {
                 hc_attn,
                 hc_ffn,
                 mixer,
-                router_cpu: load_tensor_as_f32_vec(&readers, gguf.require_tensor(&p("ffn_gate_inp.weight"))?)?,
+                router_gpu: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_gate_inp.weight"))?)?,
                 shexp_gate,
                 shexp_up,
                 shexp_down,
@@ -518,6 +520,7 @@ impl<'a> Qwen4Runner<'a> {
 
         Ok(Self {
             cur: ctx.alloc(cfg.n_embd * 4)?,
+            router_x: ctx.alloc(cfg.n_embd * 4)?,
             qkv_raw: ctx.alloc(channels * 4)?,
             qkv_conv: ctx.alloc(channels * 4)?,
             z_buf: ctx.alloc(cfg.ssm_d_inner * 4)?,
@@ -536,6 +539,7 @@ impl<'a> Qwen4Runner<'a> {
             exp_o: ctx.alloc(cfg.n_embd * 4)?,
             moe_acc: ctx.alloc(cfg.n_embd * 4)?,
             logits: ctx.alloc(cfg.vocab * 4)?,
+            router_logits_gpu: ctx.alloc(cfg.n_expert * 4)?,
             argmax_out: ctx.alloc(4)?,
             streams_cpu: vec![0.0f32; hc_dim],
             tmp_embd: vec![0.0f32; cfg.n_embd],
@@ -868,7 +872,6 @@ impl<'a> Qwen4Runner<'a> {
                             self.kernels.gemv(w.qt, w.buf.ptr, self.cur.ptr, dst, rows, ne)?;
                         }
                     }
-                    self.ctx.sync_compute()?;
                     // Split interleaved [q_head, gate_head] pairs per head (reusing preallocated buffers).
                     let qf = self.ctx.download_vec_f32(&self.q_full, q_dim * 2)?;
                     let hd = self.cfg.head_dim;
@@ -891,7 +894,6 @@ impl<'a> Qwen4Runner<'a> {
                 }
             }
 
-            self.ctx.sync_compute()?;
             let attn_cpu = self.ctx.download_vec_f32(&self.proj, ne)?;
             HcBlock::combine(&mut self.streams_cpu, &attn_cpu, &inject_a, hc, ne);
 
@@ -900,10 +902,23 @@ impl<'a> Qwen4Runner<'a> {
             let fb = unsafe { std::slice::from_raw_parts(ffn_in.as_ptr() as *const u8, ne * 4) };
             self.ctx.upload_sync(self.cur.ptr, fb)?;
 
-            for e in 0..self.cfg.n_expert {
-                let row = &l.router_cpu[e * ne..(e + 1) * ne];
-                self.tmp_r_logits[e] = row.iter().zip(ffn_in.iter()).map(|(a, b)| a * b).sum();
-            }
+            // Project routes on the GPU; use a separate input because dp4a GEMV may quantize in place.
+            self.kernels.copy_f32(self.router_x.ptr, self.cur.ptr, ne)?;
+            self.kernels.gemv(
+                l.router_gpu.qt,
+                l.router_gpu.buf.ptr,
+                self.router_x.ptr,
+                self.router_logits_gpu.ptr,
+                self.cfg.n_expert,
+                ne,
+            )?;
+            let rl_bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.tmp_r_logits.as_mut_ptr() as *mut u8,
+                    self.cfg.n_expert * 4,
+                )
+            };
+            self.ctx.download_sync(rl_bytes, self.router_logits_gpu.ptr)?;
             let selected = route_topk(&self.tmp_r_logits, None, true, self.cfg.n_used, false, true, self.cfg.expert_scale);
 
             let exp_gu_dp4a = GpuKernels::is_dp4a_supported(l.disk.qt_gate, ne) || GpuKernels::is_dp4a_supported(l.disk.qt_up, ne);
@@ -916,7 +931,7 @@ impl<'a> Qwen4Runner<'a> {
                 q8_cur_valid = true;
             }
 
-            self.moe_acc.zero()?;
+            self.moe_acc.zero_async()?;
             let total_slot = l.disk.slot_down_off + l.disk.bytes_down;
             for (exp_id, w) in selected {
                 let key = (li as u32, exp_id as u32);
@@ -926,12 +941,16 @@ impl<'a> Qwen4Runner<'a> {
                     let ck = CacheKey { layer: li as u32, id: exp_id as u32 };
                     if let Some(cached) = self.expert_ram.get(ck) {
                         self.expert_vram.insert_bytes(key, cached, false, true)?
-                    } else {
+                    } else if self.expert_ram.stats().cap_bytes >= total_slot as u64 {
                         let mut host = vec![0u8; total_slot];
                         read_qwen4_expert(&self.readers, &l.disk, exp_id, &mut host)?;
                         let ptr = self.expert_vram.insert_bytes(key, &host, false, true)?;
                         self.expert_ram.insert(ck, host);
                         ptr
+                    } else {
+                        self.expert_vram.insert_with(key, total_slot, false, |dst| {
+                            read_qwen4_expert(&self.readers, &l.disk, exp_id, dst)
+                        })?
                     }
                 };
                 if exp_gu_dp4a && !q8_cur_valid {
@@ -989,7 +1008,6 @@ impl<'a> Qwen4Runner<'a> {
                 self.kernels.axpy_f32(self.moe_acc.ptr, self.moe_acc.ptr, self.exp_o.ptr, sw, ne)?;
             }
 
-            self.ctx.sync_compute()?;
             let ffn_cpu = self.ctx.download_vec_f32(&self.moe_acc, ne)?;
             HcBlock::combine(&mut self.streams_cpu, &ffn_cpu, &inject_f, hc, ne);
         }
@@ -1006,16 +1024,18 @@ impl<'a> Qwen4Runner<'a> {
         Ok(())
     }
 
+    pub(crate) fn logits_info(&self) -> (u64, usize) {
+        (self.logits.ptr, self.cfg.vocab)
+    }
+
     pub fn argmax_gpu(&self) -> Result<u32, String> {
         self.kernels.argmax_f32(self.argmax_out.ptr, self.logits.ptr, self.cfg.vocab)?;
-        self.ctx.sync_compute()?;
         let mut b = [0u8; 4];
         self.ctx.download_sync(&mut b, self.argmax_out.ptr)?;
         Ok(u32::from_le_bytes(b))
     }
 
     pub fn download_logits(&self) -> Result<Vec<f32>, String> {
-        self.ctx.sync_compute()?;
         self.ctx.download_vec_f32(&self.logits, self.cfg.vocab)
     }
 

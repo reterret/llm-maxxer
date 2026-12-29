@@ -8,4 +8,4 @@ pub mod sampler;
 
 pub use dense::BatchLogits;
 pub use engine::{Engine, GenStats, RunOptions};
-pub use sampler::{Sampler, SamplerConfig};
+pub use sampler::{repeat_penalty_pairs, Sampler, SamplerConfig, REPEAT_PENALTY_WINDOW};

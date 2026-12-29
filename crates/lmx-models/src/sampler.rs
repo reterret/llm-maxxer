@@ -1,5 +1,29 @@
 //! Token sampler: greedy argmax, temperature, top-k, top-p, min-p, and repeat penalty.
 
+pub const REPEAT_PENALTY_WINDOW: usize = 64;
+
+/// Build unique `(token_id, occurrence_count)` pairs for the last 64 history tokens.
+///
+/// The CPU and GPU paths both use this so duplicate tokens are penalized once per occurrence,
+/// out-of-vocabulary IDs are ignored, and each token's floating-point operations stay in order.
+pub fn repeat_penalty_pairs(history: &[u32], vocab: usize) -> ([(u32, u32); REPEAT_PENALTY_WINDOW], usize) {
+    let mut pairs = [(0u32, 0u32); REPEAT_PENALTY_WINDOW];
+    let mut count = 0usize;
+    let start = history.len().saturating_sub(REPEAT_PENALTY_WINDOW);
+    for &id in &history[start..] {
+        if id as usize >= vocab {
+            continue;
+        }
+        if let Some(existing) = pairs[..count].iter_mut().find(|(token, _)| *token == id) {
+            existing.1 += 1;
+        } else {
+            pairs[count] = (id, 1);
+            count += 1;
+        }
+    }
+    (pairs, count)
+}
+
 #[derive(Debug, Clone)]
 pub struct SamplerConfig {
     pub temperature: f32,
@@ -45,10 +69,11 @@ impl Sampler {
 
     pub fn sample(&mut self, logits: &mut [f32], history: &[u32]) -> u32 {
         if self.cfg.repeat_penalty > 1.0 && !history.is_empty() {
-            let win = history.len().saturating_sub(64);
             let rp = self.cfg.repeat_penalty;
-            for &id in &history[win..] {
-                if let Some(v) = logits.get_mut(id as usize) {
+            let (pairs, count) = repeat_penalty_pairs(history, logits.len());
+            for &(id, occurrences) in &pairs[..count] {
+                for _ in 0..occurrences {
+                    let v = &mut logits[id as usize];
                     if *v > 0.0 {
                         *v /= rp;
                     } else {
@@ -129,5 +154,45 @@ impl Sampler {
             }
         }
         cands.last().map(|c| c.0).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_pairs_preserve_duplicates_window_and_vocab_bounds() {
+        let mut history: Vec<u32> = (0..70).collect();
+        history.extend_from_slice(&[3, 3, 999]);
+        let (pairs, count) = repeat_penalty_pairs(&history, 100);
+        assert_eq!(count, 62); // IDs 9..69 plus ID 3; ID 999 is outside the vocabulary.
+        assert!(pairs[..count].iter().any(|&(id, n)| id == 3 && n == 2));
+        assert!(!pairs[..count].iter().any(|&(id, _)| id == 999 || id < 9 && id != 3));
+        assert_eq!(pairs[..count].iter().map(|p| p.1).sum::<u32>(), 63);
+    }
+
+    #[test]
+    fn repeated_penalty_matches_direct_reference() {
+        let history = [1, 2, 1, 3, 2, 1];
+        let original = [0.5, 8.0, -2.0, 4.0, 1.0];
+        let mut actual = original;
+        let mut sampler = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: 1.25,
+            ..Default::default()
+        });
+        sampler.sample(&mut actual, &history);
+
+        let mut expected = original;
+        for &id in &history {
+            let v = &mut expected[id as usize];
+            if *v > 0.0 {
+                *v /= 1.25;
+            } else {
+                *v *= 1.25;
+            }
+        }
+        assert_eq!(actual, expected);
     }
 }

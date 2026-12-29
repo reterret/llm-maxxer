@@ -633,8 +633,14 @@ unsafe impl<'a> Send for GpuBuf<'a> {}
 unsafe impl<'a> Sync for GpuBuf<'a> {}
 
 impl<'a> GpuBuf<'a> {
+    /// Queue a clear on the compute stream without draining prior work.
+    /// Same-stream consumers are ordered after the memset automatically.
+    pub fn zero_async(&self) -> Result<(), String> {
+        self.ctx.memset_zero_async(self.ptr, self.alloc_len, self.ctx.compute_stream)
+    }
+
     pub fn zero(&self) -> Result<(), String> {
-        self.ctx.memset_zero_async(self.ptr, self.alloc_len, self.ctx.compute_stream)?;
+        self.zero_async()?;
         self.ctx.sync_compute()
     }
 }

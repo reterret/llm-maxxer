@@ -6,7 +6,7 @@ use lmx_core::quant::{dot_quant_f32, f16_to_f32, f32_to_f16};
 use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{run_gpu_benchmarks, CudaContext, GpuKernels};
 use lmx_io::{ChatMessage, DirectFileReader, GgufFile};
-use lmx_models::{Engine, GenStats, RunOptions, SamplerConfig};
+use lmx_models::{repeat_penalty_pairs, Engine, GenStats, RunOptions, Sampler, SamplerConfig};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -39,7 +39,7 @@ OPTIONS:
   --repeat-penalty <F>     Repeat penalty (default: 1.0 = disabled for fast greedy)
   --ctx <N>                Max context length (default: 8192)
   --kv <TYPE>              KV cache quant: f16 | q8_0 | q4_0 (default: f16)
-  --no-spec                Disable lossless Prompt Lookup speculative decoding
+  --no-spec                Disable adaptive Prompt Lookup speculative decoding
   --vram-mb <N>            VRAM budget in MiB (default: 10600)
   --ram-cap-mb <N>         Hard host RAM pool ceiling in MiB (default: 512)
   --chat                   Apply model chat template in `run`
@@ -97,7 +97,7 @@ fn cmd_doctor(device: i32) -> Result<(), String> {
     }
     let t0 = Instant::now();
     let _k = GpuKernels::compile(&ctx)?;
-    println!("PTX JIT  : 120 clean-room kernels compiled in {:.1} ms (zero nvcc!)", t0.elapsed().as_secs_f64() * 1000.0);
+    println!("PTX JIT  : 121 clean-room kernels compiled in {:.1} ms (zero nvcc!)", t0.elapsed().as_secs_f64() * 1000.0);
     Ok(())
 }
 
@@ -378,6 +378,41 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
         return Err(format!("argmax_f32 FAILED: got {am_idx}, want 2731"));
     }
     println!("  [PASS] {:24} idx={}", "argmax_f32", am_idx);
+
+    // Repeat penalty must match the CPU sampler, including duplicate and invalid history IDs.
+    let rp_history = [2731u32, 7, 2731, 4095, 7, 2731, 8000];
+    let (rp_pairs, rp_count) = repeat_penalty_pairs(&rp_history, 4096);
+    let drp_pairs = ctx.alloc(64 * 8)?;
+    let rp_pair_bytes = unsafe {
+        std::slice::from_raw_parts(rp_pairs.as_ptr() as *const u8, rp_count * 8)
+    };
+    ctx.upload_sync(drp_pairs.ptr, rp_pair_bytes)?;
+    let mut rp_logits = vec![-1.0f32; 4096];
+    rp_logits[2731] = 9.5;
+    rp_logits[100] = 9.0; // Wins after 2731 is penalized three times.
+    let drp_logits = ctx.upload_vec_f32(&rp_logits)?;
+    let mut want_rp = rp_logits.clone();
+    let mut cpu_sampler = Sampler::new(SamplerConfig {
+        temperature: 0.0,
+        repeat_penalty: 1.25,
+        ..Default::default()
+    });
+    let want_rp_idx = cpu_sampler.sample(&mut want_rp, &rp_history);
+    k.repeat_penalty_f32(drp_logits.ptr, drp_pairs.ptr, rp_count, 4096, 1.25)?;
+    check_close(
+        "repeat_penalty_f32",
+        &ctx.download_vec_f32(&drp_logits, 4096)?,
+        &want_rp,
+        0.0,
+    )?;
+    k.argmax_f32(dam.ptr, drp_logits.ptr, 4096)?;
+    let mut rp_am_b = [0u8; 4];
+    ctx.download_sync(&mut rp_am_b, dam.ptr)?;
+    let got_rp_idx = u32::from_le_bytes(rp_am_b);
+    if got_rp_idx != want_rp_idx {
+        return Err(format!("repeat penalty argmax FAILED: got {got_rp_idx}, want {want_rp_idx}"));
+    }
+    println!("  [PASS] {:24} idx={}", "repeat_penalty_argmax", got_rp_idx);
 
     // 5. All quantized GEMVs vs CPU reference dot_quant_f32!
     let cols = 512usize;
@@ -1042,6 +1077,48 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
                 )?;
             }
         }
+    }
+
+    // Quantized KV requests must use the same F16 fallback as decode when hdim % 32 != 0.
+    let (nh, nk, hd, max_c, batch) = (2usize, 1usize, 16usize, 8usize, 2usize);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let k_vec: Vec<f32> = (0..batch * nk * hd).map(|i| (i as f32 * 0.07).sin()).collect();
+    let v_vec: Vec<f32> = (0..batch * nk * hd).map(|i| (i as f32 * 0.09).cos()).collect();
+    let q_vec: Vec<f32> = (0..batch * nh * hd).map(|i| (i as f32 * 0.05).sin()).collect();
+    let dk = ctx.upload_vec_f32(&k_vec)?;
+    let dv = ctx.upload_vec_f32(&v_vec)?;
+    let dq = ctx.upload_vec_f32(&q_vec)?;
+    for requested in [KvQuant::Q8_0, KvQuant::Q4_0] {
+        let effective = requested.effective_for(hd);
+        if effective != KvQuant::F16 {
+            return Err(format!("hd{hd} should fall back to F16, got {}", effective.label()));
+        }
+        let cache_bytes = effective.cache_bytes(max_c, nk, hd);
+        let kc_ref = ctx.alloc(cache_bytes)?;
+        let vc_ref = ctx.alloc(cache_bytes)?;
+        let kc_got = ctx.alloc(cache_bytes)?;
+        let vc_got = ctx.alloc(cache_bytes)?;
+        k.kv_store_batch_q(KvQuant::F16, kc_ref.ptr, vc_ref.ptr, dk.ptr, dv.ptr, nk, hd, max_c, 0, batch)?;
+        k.kv_store_batch_q(requested, kc_got.ptr, vc_got.ptr, dk.ptr, dv.ptr, nk, hd, max_c, 0, batch)?;
+        let used_bytes = batch * nk * hd * 2;
+        let mut ref_bytes = vec![0u8; used_bytes];
+        let mut got_bytes = vec![0u8; used_bytes];
+        ctx.download_sync(&mut ref_bytes, kc_ref.ptr)?;
+        ctx.download_sync(&mut got_bytes, kc_got.ptr)?;
+        if ref_bytes != got_bytes {
+            return Err(format!("kv_store_batch_{} hd{hd} fallback cache mismatch", requested.label()));
+        }
+        let out_ref = ctx.alloc(batch * nh * hd * 4)?;
+        let out_got = ctx.alloc(batch * nh * hd * 4)?;
+        k.attn_prefill_batch_q(KvQuant::F16, out_ref.ptr, dq.ptr, kc_ref.ptr, vc_ref.ptr, nh, nk, hd, 0, batch, scale, 0)?;
+        k.attn_prefill_batch_q(requested, out_got.ptr, dq.ptr, kc_got.ptr, vc_got.ptr, nh, nk, hd, 0, batch, scale, 0)?;
+        check_close(
+            &format!("attn_prefill_{}_hd{hd}_fallback", requested.label()),
+            &ctx.download_vec_f32(&out_got, batch * nh * hd)?,
+            &ctx.download_vec_f32(&out_ref, batch * nh * hd)?,
+            0.0,
+        )?;
+        println!("  [PASS] kv_store_batch_{} hd{hd} fallback", requested.label());
     }
 
     println!("ALL PTX KERNEL ORACLES PASSED on {}!", ctx.info.name);

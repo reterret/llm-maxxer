@@ -5,10 +5,10 @@ use crate::moe_generic::GenericMoeRunner;
 use crate::muse_glimmer::MuseGlimmerRunner;
 use crate::nemochonk::NemoRunner;
 use crate::qwen4exp::Qwen4Runner;
-use crate::sampler::{Sampler, SamplerConfig};
+use crate::sampler::{repeat_penalty_pairs, Sampler, SamplerConfig, REPEAT_PENALTY_WINDOW};
 use lmx_core::planner::{current_rss_bytes, peak_rss_bytes};
 use lmx_core::KvQuant;
-use lmx_cuda::{CudaContext, GpuKernels};
+use lmx_cuda::{CudaContext, GpuBuf, GpuKernels};
 use lmx_io::{DirectFileReader, GgufFile, Tokenizer};
 use serde::Serialize;
 use std::path::Path;
@@ -78,10 +78,12 @@ pub struct Engine<'a> {
     pub gguf: GgufFile,
     pub tokenizer: Tokenizer,
     ctx: &'a CudaContext,
+    kernels: &'a GpuKernels<'a>,
     runner: Runner<'a>,
     opts: RunOptions,
     unbuffered: bool,
     readers: Vec<Arc<DirectFileReader>>,
+    repeat_pairs: GpuBuf<'a>,
     /// Tokens whose K/V rows are currently valid on the GPU (row `i` belongs to `kv_tokens[i]`).
     kv_tokens: Vec<u32>,
 }
@@ -174,10 +176,12 @@ impl<'a> Engine<'a> {
             gguf,
             tokenizer,
             ctx,
+            kernels,
             runner,
             opts,
             unbuffered,
             readers,
+            repeat_pairs: ctx.alloc(REPEAT_PENALTY_WINDOW * 8)?,
             kv_tokens: Vec::new(),
         })
     }
@@ -268,7 +272,7 @@ impl<'a> Engine<'a> {
             r.reset_stats();
         }
         let mut sampler = Sampler::new(sampler_cfg.clone());
-        let greedy = sampler_cfg.temperature <= 1e-6 && sampler_cfg.repeat_penalty <= 1.0;
+        let greedy = sampler_cfg.temperature <= 1e-6;
         let mut history = prompt_tokens.to_vec();
 
         // Prefill (batched multi-token dp4a GEMM on Dense & MuseGlimmer — 10x-25x faster!)
@@ -315,7 +319,7 @@ impl<'a> Engine<'a> {
         kv.extend_from_slice(&prompt_tokens[reused..]);
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
-        let mut next_tok = self.pick_next(greedy, &mut sampler, &history)?;
+        let mut next_tok = self.pick_next(greedy, sampler_cfg.repeat_penalty, &mut sampler, &history)?;
         let mut generated = Vec::with_capacity(n_predict);
         let mut text_out = String::new();
         let mut spec_drafted = 0u64;
@@ -326,7 +330,17 @@ impl<'a> Engine<'a> {
             Runner::MuseGlimmer(m) => m.max_verify,
             _ => 1,
         };
-        let use_pld = greedy && self.opts.speculative && max_verify > 1 && n_predict > 4;
+        // Batched PLD verification currently assumes penalty-free greedy logits. Repeat-penalized
+        // greedy decode still uses the fast GPU path, but verifies one token at a time.
+        let mut pld_enabled = greedy
+            && sampler_cfg.repeat_penalty <= 1.0
+            && self.opts.speculative
+            && max_verify > 1
+            && n_predict > 4;
+        // Start at capacity; shrink after rejections and restore full width after a clean acceptance.
+        let max_draft = max_verify.saturating_sub(1);
+        let mut pld_draft_cap = max_draft;
+        let mut pld_zero_streak = 0usize;
 
         let t_decode = Instant::now();
         let mut stop_gen = false;
@@ -345,9 +359,10 @@ impl<'a> Engine<'a> {
                 break;
             }
 
-            // Lossless Speculative Prompt Lookup Decoding (PLD): exact greedy verification in 1 batched forward pass!
-            if use_pld {
-                let max_k = (max_verify - 1)
+            // Prompt Lookup Decoding verifies greedy drafts in one batched pass. Batch and single-token
+            // reductions can differ in floating point, so accepted output is not guaranteed bit-exact.
+            if pld_enabled {
+                let max_k = pld_draft_cap
                     .min(n_predict - generated.len())
                     .min(self.opts.max_ctx.saturating_sub(pos + 1));
                 if max_k >= 1 {
@@ -390,6 +405,19 @@ impl<'a> Engine<'a> {
                                 break;
                             }
                         }
+                        if accepted == 0 {
+                            pld_zero_streak += 1;
+                        } else {
+                            pld_zero_streak = 0;
+                        }
+                        if accepted == k_len {
+                            pld_draft_cap = max_draft;
+                        } else {
+                            pld_draft_cap = accepted.max(1).min(k_len);
+                        }
+                        if pld_zero_streak >= 2 {
+                            pld_enabled = false;
+                        }
                         kv.push(next_tok);
                         kv.extend_from_slice(&draft[..accepted]);
                         if stop_gen {
@@ -412,7 +440,7 @@ impl<'a> Engine<'a> {
             }
             kv.push(next_tok);
             pos += 1;
-            next_tok = self.pick_next(greedy, &mut sampler, &history)?;
+            next_tok = self.pick_next(greedy, sampler_cfg.repeat_penalty, &mut sampler, &history)?;
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         self.kv_tokens = kv;
@@ -474,8 +502,17 @@ impl<'a> Engine<'a> {
         Ok((text_out, stats))
     }
 
-    fn pick_next(&self, greedy: bool, sampler: &mut Sampler, history: &[u32]) -> Result<u32, String> {
+    fn pick_next(
+        &self,
+        greedy: bool,
+        repeat_penalty: f32,
+        sampler: &mut Sampler,
+        history: &[u32],
+    ) -> Result<u32, String> {
         if greedy {
+            if repeat_penalty > 1.0 && !history.is_empty() {
+                self.apply_repeat_penalty_gpu(history, repeat_penalty)?;
+            }
             return match &self.runner {
                 Runner::Dense(d) => d.argmax_gpu(),
                 Runner::MuseGlimmer(m) => m.argmax_gpu(),
@@ -492,6 +529,27 @@ impl<'a> Engine<'a> {
             Runner::GenericMoe(m) => m.download_logits()?,
         };
         Ok(sampler.sample(&mut logits, history))
+    }
+
+    fn apply_repeat_penalty_gpu(&self, history: &[u32], penalty: f32) -> Result<(), String> {
+        let (logits, vocab) = match &self.runner {
+            Runner::Dense(d) => d.logits_info(),
+            Runner::MuseGlimmer(m) => m.logits_info(),
+            Runner::Nemo(n) => n.logits_info(),
+            Runner::Qwen4(q) => q.logits_info(),
+            Runner::GenericMoe(m) => m.logits_info(),
+        };
+        let (pairs, count) = repeat_penalty_pairs(history, vocab);
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(pairs.as_ptr() as *const u8, count * 8)
+        };
+        // upload_sync orders the legacy-stream H2D copy before the compute-stream penalty kernel.
+        self.ctx.upload_sync(self.repeat_pairs.ptr, bytes)?;
+        self.kernels
+            .repeat_penalty_f32(logits, self.repeat_pairs.ptr, count, vocab, penalty)
     }
 }
 

@@ -975,16 +975,18 @@ impl<'a> NemoRunner<'a> {
         Ok(())
     }
 
+    pub(crate) fn logits_info(&self) -> (u64, usize) {
+        (self.logits.ptr, self.cfg.vocab)
+    }
+
     pub fn argmax_gpu(&self) -> Result<u32, String> {
         self.kernels.argmax_f32(self.argmax_out.ptr, self.logits.ptr, self.cfg.vocab)?;
-        self.ctx.sync_compute()?;
         let mut b = [0u8; 4];
         self.ctx.download_sync(&mut b, self.argmax_out.ptr)?;
         Ok(u32::from_le_bytes(b))
     }
 
     pub fn download_logits(&self) -> Result<Vec<f32>, String> {
-        self.ctx.sync_compute()?;
         self.ctx.download_vec_f32(&self.logits, self.cfg.vocab)
     }
 }

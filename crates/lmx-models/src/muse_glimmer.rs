@@ -197,7 +197,7 @@ impl<'a> MuseGlimmerRunner<'a> {
         } else {
             None
         };
-        let max_verify = if logits_batch.is_some() { MAX_VERIFY_TOKENS } else { 1 };
+        let max_verify = if logits_batch.is_some() { MAX_VERIFY_TOKENS.min(max_batch) } else { 1 };
         let ff_hid_elems = if any_wdown_slow { max_batch * cfg.n_ff } else { cfg.n_ff };
         Ok(Self {
             ctx,
@@ -396,6 +396,7 @@ impl<'a> MuseGlimmerRunner<'a> {
 
             // Fused (post-FFN norm + residual add) + (next layer pre-attn norm OR output norm + Q8_32 quant)!
             pre_quant_ready = false;
+            let is_last = il + 1 == self.layers.len();
             if self.cfg.n_embd <= 8192 {
                 if let Some(nl) = self.layers.get(il + 1) {
                     let n_dp4a = is_dp4a_qt(nl.wq.qt, nl.wq.cols)
@@ -427,7 +428,7 @@ impl<'a> MuseGlimmerRunner<'a> {
                     pre_quant_ready = true;
                 }
             }
-            if !pre_quant_ready {
+            if !pre_quant_ready && !(is_last && !need_logits) {
                 self.kernels.rmsnorm_add_f32(self.x.ptr, self.proj.ptr, l.ffn_post_norm.ptr, self.cfg.n_embd, self.cfg.post_norm_eps)?;
             }
         }
@@ -647,41 +648,81 @@ impl<'a> MuseGlimmerRunner<'a> {
             }
 
             pre_quant_ready = false;
-            if ne <= 8192 {
-                if let Some(nl) = self.layers.get(il + 1) {
-                    let n_dp4a = is_dp4a_qt(nl.wq.qt, nl.wq.cols)
-                        && is_dp4a_qt(nl.wk.qt, nl.wk.cols)
-                        && is_dp4a_qt(nl.wv.qt, nl.wv.cols)
-                        && is_dp4a_qt(nl.w_attn_gate.qt, nl.w_attn_gate.cols);
-                    if n_dp4a {
-                        self.kernels.rmsnorm_add_norm_q8_32_batch_f32(
-                            self.x.ptr,
-                            self.proj.ptr,
-                            l.ffn_post_norm.ptr,
-                            nl.attn_norm.ptr,
-                            ne,
-                            self.cfg.post_norm_eps,
-                            self.cfg.rms_eps,
-                            batch,
-                        )?;
-                        pre_quant_ready = true;
+            let is_last = il + 1 == self.layers.len();
+            if is_last {
+                match logits_mode {
+                    BatchLogits::None => {
+                        // Final post-FFN norm/residual is unused when no logits are requested.
                     }
-                } else if logits_mode == BatchLogits::All && is_dp4a_qt(self.output.qt, self.output.cols) {
-                    self.kernels.rmsnorm_add_norm_q8_32_batch_f32(
-                        self.x.ptr,
-                        self.proj.ptr,
-                        l.ffn_post_norm.ptr,
-                        self.output_norm.ptr,
-                        ne,
-                        self.cfg.post_norm_eps,
-                        self.cfg.rms_eps,
-                        batch,
-                    )?;
-                    pre_quant_ready = true;
+                    BatchLogits::Last => {
+                        let last_off = ((batch - 1) * ne * 4) as u64;
+                        if ne <= 8192 && is_dp4a_qt(self.output.qt, self.output.cols) {
+                            // Fuse final post-FFN norm + output norm + Q8 quant for the last token only.
+                            self.kernels.rmsnorm_add_norm_q8_32_batch_f32(
+                                self.x.ptr + last_off,
+                                self.proj.ptr + last_off,
+                                l.ffn_post_norm.ptr,
+                                self.output_norm.ptr,
+                                ne,
+                                self.cfg.post_norm_eps,
+                                self.cfg.rms_eps,
+                                1,
+                            )?;
+                            pre_quant_ready = true;
+                        } else {
+                            self.kernels.rmsnorm_add_batch_f32(
+                                self.x.ptr + last_off,
+                                self.proj.ptr + last_off,
+                                l.ffn_post_norm.ptr,
+                                ne,
+                                self.cfg.post_norm_eps,
+                                1,
+                            )?;
+                        }
+                    }
+                    BatchLogits::All => {
+                        if ne <= 8192 && is_dp4a_qt(self.output.qt, self.output.cols) {
+                            self.kernels.rmsnorm_add_norm_q8_32_batch_f32(
+                                self.x.ptr,
+                                self.proj.ptr,
+                                l.ffn_post_norm.ptr,
+                                self.output_norm.ptr,
+                                ne,
+                                self.cfg.post_norm_eps,
+                                self.cfg.rms_eps,
+                                batch,
+                            )?;
+                            pre_quant_ready = true;
+                        } else {
+                            self.kernels.rmsnorm_add_batch_f32(self.x.ptr, self.proj.ptr, l.ffn_post_norm.ptr, ne, self.cfg.post_norm_eps, batch)?;
+                        }
+                    }
                 }
-            }
-            if !pre_quant_ready {
-                self.kernels.rmsnorm_add_batch_f32(self.x.ptr, self.proj.ptr, l.ffn_post_norm.ptr, ne, self.cfg.post_norm_eps, batch)?;
+            } else {
+                if ne <= 8192 {
+                    if let Some(nl) = self.layers.get(il + 1) {
+                        let n_dp4a = is_dp4a_qt(nl.wq.qt, nl.wq.cols)
+                            && is_dp4a_qt(nl.wk.qt, nl.wk.cols)
+                            && is_dp4a_qt(nl.wv.qt, nl.wv.cols)
+                            && is_dp4a_qt(nl.w_attn_gate.qt, nl.w_attn_gate.cols);
+                        if n_dp4a {
+                            self.kernels.rmsnorm_add_norm_q8_32_batch_f32(
+                                self.x.ptr,
+                                self.proj.ptr,
+                                l.ffn_post_norm.ptr,
+                                nl.attn_norm.ptr,
+                                ne,
+                                self.cfg.post_norm_eps,
+                                self.cfg.rms_eps,
+                                batch,
+                            )?;
+                            pre_quant_ready = true;
+                        }
+                    }
+                }
+                if !pre_quant_ready {
+                    self.kernels.rmsnorm_add_batch_f32(self.x.ptr, self.proj.ptr, l.ffn_post_norm.ptr, ne, self.cfg.post_norm_eps, batch)?;
+                }
             }
         }
 
@@ -690,7 +731,9 @@ impl<'a> MuseGlimmerRunner<'a> {
             BatchLogits::Last => {
                 let last_x = self.x.ptr + ((batch - 1) * ne * 4) as u64;
                 if is_dp4a_qt(self.output.qt, self.output.cols) && ne <= 8192 {
-                    self.kernels.rmsnorm_quant_q8_32_f32(last_x, self.output_norm.ptr, ne, self.cfg.rms_eps)?;
+                    if !pre_quant_ready {
+                        self.kernels.rmsnorm_quant_q8_32_f32(last_x, self.output_norm.ptr, ne, self.cfg.rms_eps)?;
+                    }
                     self.kernels.gemv_prequant(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.output.rows, self.output.cols)?;
                 } else {
                     self.kernels.rmsnorm_f32(self.xb.ptr, last_x, self.output_norm.ptr, 1, ne, self.cfg.rms_eps)?;
@@ -720,20 +763,18 @@ impl<'a> MuseGlimmerRunner<'a> {
 
     pub fn argmax_batch_gpu(&self, count: usize) -> Result<Vec<u32>, String> {
         let lb = self.logits_batch.as_ref().ok_or("logits_batch not allocated")?;
-        for b in 0..count {
-            let lptr = lb.ptr + (b * self.cfg.vocab * 4) as u64;
-            let optr = self.argmax_batch_out.ptr + (b * 4) as u64;
-            self.kernels.argmax_f32(optr, lptr, self.cfg.vocab)?;
-        }
-        self.ctx.sync_compute()?;
+        self.kernels.argmax_batch_f32(self.argmax_batch_out.ptr, lb.ptr, self.cfg.vocab, count)?;
         let mut raw = vec![0u8; count * 4];
         self.ctx.download_sync(&mut raw, self.argmax_batch_out.ptr)?;
         Ok(raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
+    pub(crate) fn logits_info(&self) -> (u64, usize) {
+        (self.logits.ptr, self.cfg.vocab)
+    }
+
     pub fn argmax_gpu(&self) -> Result<u32, String> {
         self.kernels.argmax_f32(self.argmax_out.ptr, self.logits.ptr, self.cfg.vocab)?;
-        self.ctx.sync_compute()?;
         let mut b = [0u8; 4];
         self.ctx.download_sync(&mut b, self.argmax_out.ptr)?;
         Ok(u32::from_le_bytes(b))

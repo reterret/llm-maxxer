@@ -394,7 +394,7 @@ cargo build --release -p lmx-gui
       <div class="sec-head reveal">
         <div class="sec-kicker">Architecture</div>
         <h2>Three memory tiers. Zero RAM bloat.</h2>
-        <p>LLM Maxxer loads <code>nvcuda.dll</code> / <code>libcuda.so.1</code> directly, JIT-compiles 120 clean-room <code>sm_120</code> PTX kernels (INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ, Flash-Decoding <code>hd128</code>, SWAR <code>dp4a</code> &amp; CUDA Graphs) in milliseconds, and bypasses the OS page cache with unbuffered Direct-NVMe reads.</p>
+        <p>LLM Maxxer loads <code>nvcuda.dll</code> / <code>libcuda.so.1</code> directly, JIT-compiles 121 clean-room <code>sm_120</code> PTX kernels (INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ, Flash-Decoding <code>hd128</code>, SWAR <code>dp4a</code> &amp; CUDA Graphs) in milliseconds, and bypasses the OS page cache with unbuffered Direct-NVMe reads.</p>
       </div>
 
       <!-- Animated dataflow diagram -->
@@ -436,7 +436,7 @@ cargo build --release -p lmx-gui
           <span class="flow-tag violet">BLACKWELL sm_120</span>
           <strong>120 PTX Kernels</strong>
           <span class="mono">12.4 ms cached</span>
-          <small>Zero nvcc &bull; 110/110 oracles</small>
+          <small>Zero nvcc &bull; all oracles</small>
         </div>
       </div>
 
@@ -566,7 +566,7 @@ cargo build --release -p lmx-gui
               <span class="mono">15.2 tok/s&ddagger;</span>
             </div>
           </div>
-          <p class="note">*Lossless Speculative PLD (bit-exact, 53/58 accepted) breaks past the single-token GDDR7 copy roof (<code>582.7 / 10.19 = 57.2 tok/s</code>). &dagger;Single-token <code>Muse Glimmer 1.5</code> short decode hits <code>48.40&ndash;48.66 tok/s</code> (<code>40.90 tok/s</code> @ 430 ctx; <strong>316.9 tok/s</strong> Tensor Core prefill, <strong>7.2&times;</strong> vs 43.9 tok/s baseline); drops under heavy Windows WDDM VRAM pressure. &ddagger;Prior baseline before Tensor Core / Flash-Decoding / PLD upgrade.</p>
+          <p class="note">*Adaptive Speculative PLD (53/58 accepted; not guaranteed bit-exact across batch shapes) breaks past the single-token GDDR7 copy roof (<code>582.7 / 10.19 = 57.2 tok/s</code>). &dagger;Single-token <code>Muse Glimmer 1.5</code> short decode hits <code>48.40&ndash;48.66 tok/s</code> (<code>40.90 tok/s</code> @ 430 ctx; <strong>316.9 tok/s</strong> Tensor Core prefill, <strong>7.2&times;</strong> vs 43.9 tok/s baseline); drops under heavy Windows WDDM VRAM pressure. &ddagger;Prior baseline before Tensor Core / Flash-Decoding / PLD upgrade.</p>
         </div>
 
         <div class="card cyan">
@@ -675,7 +675,7 @@ cargo build --release -p lmx-gui
           <div class="bar-row"><span class="mono">GEMV IQ2_XXS</span><div class="bar-track"><div class="bar-fill" data-width="84.3%"></div></div><span class="mono">566.6 GB/s</span></div>
           <div class="bar-row"><span class="mono">GEMV IQ3_S</span><div class="bar-track"><div class="bar-fill" data-width="79.9%"></div></div><span class="mono">536.8 GB/s</span></div>
         </div>
-        <p class="note">Scaled against 672.0&nbsp;GB/s theoretical RTX 5070 peak. All 12/12 formats use zero-bank-conflict SWAR <code>dp4a.s32.s32</code> measured on cold <code>19968&times;6656</code> matrices (<code>LMX_BENCH_LARGE=1</code>); batched <code>B=64</code> prefill runs clean-room INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ (<code>572.8&ndash;1,122.5 &mu;s</code>, up to <strong>4.67&times;</strong> faster than <code>dp4a</code>). Pinned PCIe H2D DMA: <code>13.99 GB/s</code> (32&nbsp;MiB) &bull; PTX JIT: <code>12.4 ms</code> cached (120 kernels, zero <code>nvcc</code>) &bull; 110/110 GPU oracles passed in both TC &amp; <code>dp4a</code> modes.</p>
+        <p class="note">Scaled against 672.0&nbsp;GB/s theoretical RTX 5070 peak. All 12/12 formats use zero-bank-conflict SWAR <code>dp4a.s32.s32</code> measured on cold <code>19968&times;6656</code> matrices (<code>LMX_BENCH_LARGE=1</code>); batched <code>B=64</code> prefill runs clean-room INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ (<code>572.8&ndash;1,122.5 &mu;s</code>, up to <strong>4.67&times;</strong> faster than <code>dp4a</code>). Pinned PCIe H2D DMA: <code>13.99 GB/s</code> (32&nbsp;MiB) &bull; PTX JIT: <code>12.4 ms</code> cached (121 kernels, zero <code>nvcc</code>) &bull; all GPU oracles passed in both TC &amp; <code>dp4a</code> modes.</p>
       </div>
     </section>
 

@@ -265,7 +265,7 @@ impl<'a> DenseRunner<'a> {
         } else {
             None
         };
-        let max_verify = if logits_batch.is_some() { MAX_VERIFY_TOKENS } else { 1 };
+        let max_verify = if logits_batch.is_some() { MAX_VERIFY_TOKENS.min(max_batch) } else { 1 };
         Ok(Self {
             x: ctx.alloc(max_batch * cfg.n_embd * 4)?,
             xb: ctx.alloc(max_batch * cfg.n_embd * 4)?,
@@ -652,27 +652,24 @@ impl<'a> DenseRunner<'a> {
 
     pub fn argmax_batch_gpu(&self, count: usize) -> Result<Vec<u32>, String> {
         let lb = self.logits_batch.as_ref().ok_or("logits_batch not allocated")?;
-        for b in 0..count {
-            let lptr = lb.ptr + (b * self.cfg.vocab * 4) as u64;
-            let optr = self.argmax_batch_out.ptr + (b * 4) as u64;
-            self.kernels.argmax_f32(optr, lptr, self.cfg.vocab)?;
-        }
-        self.ctx.sync_compute()?;
+        self.kernels.argmax_batch_f32(self.argmax_batch_out.ptr, lb.ptr, self.cfg.vocab, count)?;
         let mut raw = vec![0u8; count * 4];
         self.ctx.download_sync(&mut raw, self.argmax_batch_out.ptr)?;
         Ok(raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
+    pub(crate) fn logits_info(&self) -> (u64, usize) {
+        (self.logits.ptr, self.cfg.vocab)
+    }
+
     pub fn argmax_gpu(&self) -> Result<u32, String> {
         self.kernels.argmax_f32(self.argmax_out.ptr, self.logits.ptr, self.cfg.vocab)?;
-        self.ctx.sync_compute()?;
         let mut b = [0u8; 4];
         self.ctx.download_sync(&mut b, self.argmax_out.ptr)?;
         Ok(u32::from_le_bytes(b))
     }
 
     pub fn download_logits(&self) -> Result<Vec<f32>, String> {
-        self.ctx.sync_compute()?;
         self.ctx.download_vec_f32(&self.logits, self.cfg.vocab)
     }
 }

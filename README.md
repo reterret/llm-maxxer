@@ -8,8 +8,8 @@
 
 A pure-Rust local dense and MoE LLM inference engine tuned for **NVIDIA RTX 5070 (Blackwell `sm_120`, 12 GiB VRAM)** with **unbuffered Direct-NVMe SSD streaming** and a **strictly bounded host RAM ceiling**.
 
-- **Zero `nvcc` / Zero CUDA Toolkit** — dynamically loads `nvcuda.dll` / `libcuda.so.1` and JIT-compiles **120 clean-room Blackwell `sm_120` PTX kernels** directly in the NVIDIA driver (~12.4 ms cached): INT8 Tensor Core `mma.sync.m16n8k32` MMQ (all 12 quant formats, per-quant tuned `N_CTA`), barrier-free register-only Flash-Decoding (`head_dim = 128`, `f16`/`q8_0`/`q4_0`), SWAR zero-bank-conflict `dp4a` GEMVs, batched prefill norms/RoPE/KV, and CUDA Graphs.
-- **Lossless Speculative Decoding & KV Quantization** — built-in zero-VRAM Prompt Lookup Decoding (PLD) with exact batched GPU verification (disable with `--no-spec`), plus `f16` / `q8_0` / `q4_0` KV cache quantization (`--kv`).
+- **Zero `nvcc` / Zero CUDA Toolkit** — dynamically loads `nvcuda.dll` / `libcuda.so.1` and JIT-compiles **121 clean-room Blackwell `sm_120` PTX kernels** directly in the NVIDIA driver (~12.4 ms cached): INT8 Tensor Core `mma.sync.m16n8k32` MMQ (all 12 quant formats, per-quant tuned `N_CTA`), barrier-free register-only Flash-Decoding (`head_dim = 128`, `f16`/`q8_0`/`q4_0`), SWAR zero-bank-conflict `dp4a` GEMVs, batched prefill norms/RoPE/KV, and CUDA Graphs.
+- **Adaptive Speculative Decoding & KV Quantization** — built-in zero-VRAM Prompt Lookup Decoding (PLD) with adaptive batched GPU verification (disable with `--no-spec`), plus `f16` / `q8_0` / `q4_0` KV cache quantization (`--kv`). PLD targets greedy decoding; batch and single-token floating-point reduction order can change output tokens.
 - **KV Prefix Reuse** — follow-up chat turns only prefill the tokens that changed. In a 4-turn chat on Nanbeige 4.3 3B (`f16` KV), follow-up prefill drops from `300–950 ms` to `40–44 ms`; try it with `cargo run --release -p lmx-models --example multi_turn -- model.gguf`.
 - **Zero Python / Zero C++ / Zero `llama.cpp` subprocess** — lean CLI (~1.2 MB release binary, 3 dependencies) **plus** a native pure-Rust desktop app (`crates/lmx-gui`, `eframe`/`egui` — zero Electron, zero WebView2).
 - **Tiny Host RAM** — opens GGUF shards with `FILE_FLAG_NO_BUFFERING` / `O_DIRECT` (4 MiB aligned bounce buffer), tracks live process RSS, and caps `BoundedRamPool` to stay under `--ram-cap-mb` (default `512 MiB`).
@@ -24,13 +24,13 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 | Model | Disk Size | Placement | Prefill | Decode | VRAM Used | Host RSS / Peak | NVMe Streamed |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
 | **Nanbeige 4.3 3B Uncensored** (dense looped 22×2 = 44L, `Q4_K_M`, 438 ctx) | 2.39 GiB | Full VRAM | **1,166.3 tok/s** | **76.87 tok/s** (87.69 Q4 KV) | 3,874 MiB | 155.6 / 155.6 MiB | 1.30 MiB |
-| **Nanbeige 4.3 3B Uncensored** (code echo, 107 tok, lossless PLD 30/43) | 2.39 GiB | Full VRAM | **1,111.8 tok/s** | **124.53 tok/s** (bit-exact) | 3,874 MiB | 156.2 / 156.2 MiB | 0.94 MiB |
+| **Nanbeige 4.3 3B Uncensored** (code echo, 107 tok, PLD 30/43) | 2.39 GiB | Full VRAM | **1,111.8 tok/s** | **124.53 tok/s** | 3,874 MiB | 156.2 / 156.2 MiB | 0.94 MiB |
 | **Muse Glimmer 1.5 30B Uncensored** (52L dense, `IQ3_S_RCO`, 6 / 430 ctx) | 9.91 GiB | Full VRAM + NVMe `token_embd` | **316.9 tok/s** | **48.40–48.66 tok/s** (40.90 @ 430 ctx) | 11,633 MiB | **227.1 / 228.5 MiB** | 0.20–1.09 MiB |
-| **Muse Glimmer 1.5 30B Uncensored** (430 tok repeat, lossless PLD 53/58) | 9.91 GiB | Full VRAM + NVMe `token_embd` | **316.0 tok/s** | **75.00 tok/s\*** (bit-exact) | 11,633 MiB | **228.7 / 228.7 MiB** | 1.20 MiB |
+| **Muse Glimmer 1.5 30B Uncensored** (430 tok repeat, PLD 53/58) | 9.91 GiB | Full VRAM + NVMe `token_embd` | **316.0 tok/s** | **75.00 tok/s\*** | 11,633 MiB | **228.7 / 228.7 MiB** | 1.20 MiB |
 | **Mistral 5 Nano 95B-A7B `pruned148`**† (33 GDP + 7 MQA, `IQ2_XXS`/`Q2_K`) | 8.97 GiB | Full VRAM (3,996/3,996 experts) | 42.8 tok/s | **41.09 tok/s** | 10,842 MiB | **273.4 / 289.9 MiB** | 0.38 MiB |
 | **Mistral 5 Nano 95B-A7B `pruned256`**† (256 experts, exceeds VRAM) | 13.50 GiB | Hybrid (4,030/6,912, **90.7% hit**) | 3.7 tok/s | **15.19 tok/s** | 10,913 MiB | **512.3 / 513.9 MiB** | 1,097.8 MiB (unbuffered) |
 
-*\*Physics note on single-token decode: an RTX 5070 measures `582.7 GB/s` GDDR7 copy (`672.0 GB/s` theoretical), so single-token (`B=1`) dense decode of `Muse Glimmer 1.5` (`10.19 GB` active weights) is hard-bounded by memory bandwidth at **`57.2 tok/s`** measured (`65.9 tok/s` theoretical). Short single-token decode now hits **`48.40–48.66 tok/s`** (~85% of the copy roof; up from `18.91 tok/s` FP32 baseline). Multi-fold speedups come from Blackwell INT8 Tensor Core MMQ (**`17.0×` faster** Nanbeige prefill: `68.8 → 1,166.3 tok/s`; **`7.2×` faster** Muse Glimmer prefill: `43.9 → 316.9 tok/s`), barrier-free Flash-Decoding (**`2.27×`** long-ctx decode: `18.04 → 40.90 tok/s`), and lossless Speculative PLD (**`75.00 tok/s`** on Muse Glimmer repeat — breaking past the `B=1` GDDR7 bandwidth wall with bit-exact output!).*
+*\*Physics note on single-token decode: an RTX 5070 measures `582.7 GB/s` GDDR7 copy (`672.0 GB/s` theoretical), so single-token (`B=1`) dense decode of `Muse Glimmer 1.5` (`10.19 GB` active weights) is hard-bounded by memory bandwidth at **`57.2 tok/s`** measured (`65.9 tok/s` theoretical). Short single-token decode now hits **`48.40–48.66 tok/s`** (~85% of the copy roof; up from `18.91 tok/s` FP32 baseline). Multi-fold speedups come from Blackwell INT8 Tensor Core MMQ (**`17.0×` faster** Nanbeige prefill: `68.8 → 1,166.3 tok/s`; **`7.2×` faster** Muse Glimmer prefill: `43.9 → 316.9 tok/s`), barrier-free Flash-Decoding (**`2.27×`** long-ctx decode: `18.04 → 40.90 tok/s`), and adaptive Speculative PLD (**`75.00 tok/s`** on Muse Glimmer repeat — breaking past the `B=1` GDDR7 bandwidth wall; output is not guaranteed bit-identical to `--no-spec`).*
 *†Prior baseline measurements captured before the Tensor Core / Flash-Decoding / PLD upgrade; checkpoints not present on disk during the latest run.*
 
 ### Microbenchmarks (`llm-maxxer bench`, cold `19968×6656`)
@@ -45,7 +45,7 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 - **`B=64` Blackwell INT8 Tensor Core MMQ (`mma.sync.m16n8k32`, per-quant `N_CTA` 16/32/64, up to `4.67×` faster than `dp4a`):**
   - `IQ4_XS`: **572.8 µs** • `Q4_0`: **625.1 µs** • `IQ2_XXS`: **645.8 µs** • `Q4_K`: **666.7 µs** • `Q5_K`: **675.1 µs** • `Q2_K`: **706.8 µs**
   - `IQ3_XXS`: **731.0 µs** • `IQ2_XS`: **786.8 µs** • `Q6_K`: **879.3 µs** • `IQ3_S`: **921.8 µs** • `Q8_0`: **922.6 µs** • `IQ2_S`: **1,122.5 µs**
-- **110/110 PTX kernel oracle checks PASSED** on RTX 5070 in **both** Tensor Core (`mmq_*_tc`) and `LMX_NO_TC=1` (`dp4a`) modes (`llm-maxxer test-kernels`, including Flash-Decoding `attn_prefill_batch_{f16,q8_0,q4_0}` at `0.00e0` max error).
+- **All PTX kernel oracle checks PASSED** on RTX 5070 in **both** Tensor Core (`mmq_*_tc`) and `LMX_NO_TC=1` (`dp4a`) modes (`llm-maxxer test-kernels`, including Flash-Decoding `attn_prefill_batch_{f16,q8_0,q4_0}` at `0.00e0` max error).
 
 ---
 
@@ -65,7 +65,7 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 
 - `crates/lmx-core` — 15 quant formats (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS` w/ exact GGML IQ grid & sign LUTs), CPU reference math, RSS probes, `MemoryTierPlan`.
 - `crates/lmx-io` — GGUF v2/v3 parser w/ multi-shard discovery, unbuffered `DirectFileReader`, `BoundedRamPool`, SentencePiece & byte-BPE tokenizer + chat templates.
-- `crates/lmx-cuda` — Dynamic CUDA Driver API wrapper (`nvcuda.dll`/`libcuda.so.1`), dual streams, **120 clean-room Blackwell `sm_120` PTX kernels** (fallback `sm_80`) including INT8 Tensor Core `mma.sync.m16n8k32` MMQ (`ptx_mma.rs`), batched prefill + barrier-free Flash-Decoding `hd128` (`ptx_batch.rs`), `VramExpertPool`, GPU benchmarks.
+- `crates/lmx-cuda` — Dynamic CUDA Driver API wrapper (`nvcuda.dll`/`libcuda.so.1`), dual streams, **121 clean-room Blackwell `sm_120` PTX kernels** (fallback `sm_80`) including INT8 Tensor Core `mma.sync.m16n8k32` MMQ (`ptx_mma.rs`), batched prefill + barrier-free Flash-Decoding `hd128` (`ptx_batch.rs`), `VramExpertPool`, GPU benchmarks.
 - `crates/lmx-models` — Native runners (`dense`, `nemochonk`, `qwen4exp`, `moe_generic`), sampler, unified `Engine`.
 - `crates/lmx-cli` — `doctor`, `bench`, `test-kernels`, `inspect`, `run`, `chat`, `serve` (OpenAI-compatible HTTP API with SSE streaming).
 - `crates/lmx-gui` — **`llm-maxxer-desktop`** pure-Rust native GUI (`eframe`/`egui`, glow backend, zero Electron/WebView2): Chat Studio (with collapsible `<think>` / `[THINK]` reasoning + tok/s sparkline), Models & 3-Tier Inspector, OpenAI API Server toggle, and Diagnostics/Bench studio. Replies render as Markdown, and only visible messages are drawn, so long chats stay smooth.
@@ -84,7 +84,7 @@ cargo build --release --workspace
 ./target/release/llm-maxxer-desktop
 # (or: cargo run --release -p lmx-gui)
 
-# Inspect GPU & run all 110 clean-room PTX kernel oracles (120 kernels)
+# Inspect GPU & run all clean-room PTX kernel oracles (121 kernels)
 ./target/release/llm-maxxer doctor
 ./target/release/llm-maxxer test-kernels
 ./target/release/llm-maxxer bench --file path/to/model.gguf
