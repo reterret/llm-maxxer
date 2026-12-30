@@ -1,8 +1,8 @@
-//! Hardware Doctor, 120-kernel clean-room PTX oracle suite, and GPU/NVMe microbenchmarks
+//! Hardware Doctor, clean-room PTX oracle suite, and GPU/NVMe microbenchmarks
 //! executed safely on the dedicated inference worker thread.
 
 use lmx_core::math::{apply_rope_head, l2_norm_inplace, relu_sqr, rmsnorm, sigmoid, silu, softmax_inplace, softplus};
-use lmx_core::planner::{current_rss_bytes, system_ram_bytes};
+use lmx_core::planner::{system_ram_bytes, try_current_rss_bytes};
 use lmx_core::quant::{dot_quant_f32, f16_to_f32, f32_to_f16};
 use lmx_core::QuantType;
 use lmx_cuda::{run_gpu_benchmarks, BenchReport, CudaContext, GpuKernels};
@@ -24,7 +24,7 @@ pub struct DoctorReport {
     pub jit_ms: f64,
     pub total_ram: u64,
     pub avail_ram: u64,
-    pub rss_now: u64,
+    pub rss_now: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +57,7 @@ pub fn run_doctor(ctx: &CudaContext, jit_ms: f64) -> DoctorReport {
         jit_ms,
         total_ram,
         avail_ram,
-        rss_now: current_rss_bytes(),
+        rss_now: try_current_rss_bytes().ok(),
     }
 }
 

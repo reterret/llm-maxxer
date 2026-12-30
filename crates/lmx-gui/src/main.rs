@@ -198,7 +198,7 @@ struct LmxApp {
     bench: Option<GuiBenchReport>,
     bench_err: Option<String>,
 
-    rss_mb: f64,
+    rss_mb: Option<f64>,
     rss_sampled: Instant,
 }
 
@@ -276,7 +276,7 @@ impl LmxApp {
             oracles_err: None,
             bench: None,
             bench_err: None,
-            rss_mb: lmx_core::planner::current_rss_bytes() as f64 / (1024.0 * 1024.0),
+            rss_mb: lmx_core::planner::try_current_rss_bytes().ok().map(|bytes| bytes as f64 / (1024.0 * 1024.0)),
             rss_sampled: Instant::now(),
         };
         app.start_scan(ctx);
@@ -392,10 +392,10 @@ impl LmxApp {
                         }
                     }
                     if let Some(ref mut info) = self.loaded {
-                        info.vram_used_mb = stats.vram_used_mb;
-                        info.vram_total_mb = stats.vram_total_mb;
-                        info.vram_free_mb = (stats.vram_total_mb - stats.vram_used_mb).max(0.0);
-                        info.rss_mb = stats.rss_mb;
+                        info.vram_used_mb = Some(stats.vram_used_mb);
+                        info.vram_total_mb = Some(stats.vram_total_mb);
+                        info.vram_free_mb = Some((stats.vram_total_mb - stats.vram_used_mb).max(0.0));
+                        info.rss_mb = Some(stats.rss_mb);
                     }
                     self.live_tok_s = stats.decode_tok_s as f32;
                     self.live_tok_count = stats.generated_tokens;

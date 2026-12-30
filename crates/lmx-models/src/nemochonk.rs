@@ -7,7 +7,7 @@
 //! - 3-tier VRAM (`VramExpertPool`) + Bounded Host RAM (`BoundedRamPool`) + Unbuffered Direct-NVMe SSD streaming!
 
 use crate::dense::{register_tensor_to_gpu, GpuWeight};
-use crate::weight_stream::{available_vram, ram_headroom_bytes, HostWeight, PlacementReport, WeightBuf, WeightStore, WeightStreamStats, HOST_READ_ELEMS};
+use crate::weight_stream::{try_available_vram, ram_headroom_bytes, HostWeight, PlacementReport, WeightBuf, WeightStore, WeightStreamStats, HOST_READ_ELEMS};
 use lmx_core::math::route_topk;
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
@@ -222,6 +222,14 @@ pub struct NemoRunner<'a> {
     pub vram_preload_experts: usize,
     pub slot_bytes: usize,
     weights: WeightStore<'a>,
+}
+
+impl<'a> Drop for NemoRunner<'a> {
+    fn drop(&mut self) {
+        // Fields drop after this guard. Finish queued work before any fixed buffer, graph, pack,
+        // or expert allocation can be released; WeightStore::drop alone would run too late.
+        self.ctx.sync_before_drop();
+    }
 }
 
 fn read_expert_blob(readers: &[Arc<DirectFileReader>], disk: &MoeDiskInfo, expert_id: usize, dst: &mut [u8]) -> Result<(), String> {
@@ -485,7 +493,7 @@ impl<'a> NemoRunner<'a> {
         }
         let expert_demand = (total_moe_experts as u64).saturating_mul(slot_bytes.max(256) as u64);
         let trunk_streaming = weights.reserve_working_with_demand(vram_budget_bytes, expert_demand.saturating_add(scratch_reserve))?;
-        let mut budget_left = available_vram(ctx, vram_budget_bytes).saturating_sub(scratch_reserve);
+        let mut budget_left = try_available_vram(ctx, vram_budget_bytes)?.saturating_sub(scratch_reserve);
         if !trunk_streaming {
             budget_left = budget_left.saturating_sub(weights.device_bytes());
         }
@@ -548,7 +556,7 @@ impl<'a> NemoRunner<'a> {
             }
             slots
         } else {
-            1
+            0
         };
         let mut expert_vram = VramExpertPool::new(ctx, vram_slots, slot_bytes.max(256))?;
 
@@ -999,7 +1007,7 @@ impl<'a> NemoRunner<'a> {
                                     let ck = CacheKey { layer: li as u32, id: exp_id as u32 };
                                     if let Some(cached) = self.expert_ram.get(ck) {
                                         self.expert_vram.insert_bytes(key, cached, false, true)?
-                                    } else if self.expert_ram.stats().cap_bytes >= (total_slot as u64) {
+                                    } else if self.expert_ram.can_insert(ck, total_slot) {
                                         let mut host_copy = vec![0u8; total_slot];
                                         read_expert_blob(&self.readers, disk, exp_id, &mut host_copy)?;
                                         let ptr = self.expert_vram.insert_bytes(key, &host_copy, false, true)?;

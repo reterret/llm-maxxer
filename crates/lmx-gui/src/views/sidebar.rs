@@ -140,19 +140,27 @@ impl LmxApp {
 
     fn ui_memory_footer(&mut self, ui: &mut egui::Ui) {
         if self.rss_sampled.elapsed().as_millis() > 500 {
-            self.rss_mb = lmx_core::planner::current_rss_bytes() as f64 / (1024.0 * 1024.0);
+            self.rss_mb = lmx_core::planner::try_current_rss_bytes().ok().map(|bytes| bytes as f64 / (1024.0 * 1024.0));
             self.rss_sampled = std::time::Instant::now();
         }
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing.y = 5.0;
         let cap = self.ram_cap_mb.max(1) as f64;
-        let over = self.rss_mb > cap * 1.05;
-        draw_progress_bar(ui, "Host RAM", &format!("{:.0} / {cap:.0} MiB", self.rss_mb), (self.rss_mb / cap) as f32, if over { RUST } else { CYAN });
+        if let Some(rss_mb) = self.rss_mb {
+            let over = rss_mb > cap * 1.05;
+            draw_progress_bar(ui, "Host RAM", &format!("{rss_mb:.0} / {cap:.0} MiB"), (rss_mb / cap) as f32, if over { RUST } else { CYAN });
+        } else {
+            ui.label(RichText::new("Host RAM: unavailable").font(body_font(11.5)).color(RUST));
+        }
         let Some(info) = &self.loaded else { return };
         ui.add_space(4.0);
-        let used = (info.vram_used_mb / info.vram_total_mb.max(1.0)) as f32;
-        let value = format!("{:.1} / {:.1} GiB", info.vram_used_mb / 1024.0, info.vram_total_mb / 1024.0);
-        draw_progress_bar(ui, "VRAM", &value, used, vram_color(info.vram_free_mb, info.is_hybrid));
+        if let (Some(used_mb), Some(total_mb), Some(free_mb)) = (info.vram_used_mb, info.vram_total_mb, info.vram_free_mb) {
+            let used = (used_mb / total_mb.max(1.0)) as f32;
+            let value = format!("{:.1} / {:.1} GiB", used_mb / 1024.0, total_mb / 1024.0);
+            draw_progress_bar(ui, "VRAM", &value, used, vram_color(free_mb, info.is_hybrid));
+        } else {
+            ui.label(RichText::new("VRAM: unavailable").font(body_font(11.5)).color(RUST));
+        }
         ui.add_space(6.0);
         let idle = !self.generating && !self.loading;
         let w = ui.available_width();

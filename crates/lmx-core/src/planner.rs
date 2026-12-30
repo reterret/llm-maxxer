@@ -86,20 +86,22 @@ impl MemoryTierPlan {
 }
 
 #[cfg(windows)]
-pub fn try_current_rss_bytes() -> Result<u64, String> {
-    #[repr(C)]
-    struct ProcessMemoryCounters {
-        cb: u32,
-        page_fault_count: u32,
-        peak_working_set_size: usize,
-        working_set_size: usize,
-        quota_peak_paged_pool_usage: usize,
-        quota_paged_pool_usage: usize,
-        quota_peak_non_paged_pool_usage: usize,
-        quota_non_paged_pool_usage: usize,
-        pagefile_usage: usize,
-        peak_pagefile_usage: usize,
-    }
+#[repr(C)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[cfg(windows)]
+fn windows_memory_counters() -> Result<ProcessMemoryCounters, String> {
     extern "system" {
         fn GetCurrentProcess() -> *mut core::ffi::c_void;
         fn K32GetProcessMemoryInfo(
@@ -112,7 +114,7 @@ pub fn try_current_rss_bytes() -> Result<u64, String> {
         let mut c = core::mem::zeroed::<ProcessMemoryCounters>();
         c.cb = core::mem::size_of::<ProcessMemoryCounters>() as u32;
         if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0 {
-            Ok(c.working_set_size as u64)
+            Ok(c)
         } else {
             Err(format!("K32GetProcessMemoryInfo failed: {}", std::io::Error::last_os_error()))
         }
@@ -120,42 +122,25 @@ pub fn try_current_rss_bytes() -> Result<u64, String> {
 }
 
 #[cfg(windows)]
+pub fn try_current_rss_bytes() -> Result<u64, String> {
+    Ok(windows_memory_counters()?.working_set_size as u64)
+}
+
+#[cfg(windows)]
+pub fn try_peak_rss_bytes() -> Result<u64, String> {
+    Ok(windows_memory_counters()?.peak_working_set_size as u64)
+}
+
+/// Compatibility for display callers that have not migrated. Enforcement must use the fallible
+/// API; this wrapper fails loudly rather than turning an unavailable probe into zero usage.
+#[cfg(windows)]
 pub fn current_rss_bytes() -> u64 {
-    try_current_rss_bytes().unwrap_or(0)
+    try_current_rss_bytes().unwrap_or_else(|e| panic!("RSS probe unavailable; migrate this caller to try_current_rss_bytes: {e}"))
 }
 
 #[cfg(windows)]
 pub fn peak_rss_bytes() -> u64 {
-    #[repr(C)]
-    struct ProcessMemoryCounters {
-        cb: u32,
-        page_fault_count: u32,
-        peak_working_set_size: usize,
-        working_set_size: usize,
-        quota_peak_paged_pool_usage: usize,
-        quota_paged_pool_usage: usize,
-        quota_peak_non_paged_pool_usage: usize,
-        quota_non_paged_pool_usage: usize,
-        pagefile_usage: usize,
-        peak_pagefile_usage: usize,
-    }
-    extern "system" {
-        fn GetCurrentProcess() -> *mut core::ffi::c_void;
-        fn K32GetProcessMemoryInfo(
-            process: *mut core::ffi::c_void,
-            counters: *mut ProcessMemoryCounters,
-            cb: u32,
-        ) -> i32;
-    }
-    unsafe {
-        let mut c = core::mem::zeroed::<ProcessMemoryCounters>();
-        c.cb = core::mem::size_of::<ProcessMemoryCounters>() as u32;
-        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0 {
-            c.peak_working_set_size as u64
-        } else {
-            0
-        }
-    }
+    try_peak_rss_bytes().unwrap_or_else(|e| panic!("peak RSS probe unavailable; migrate this caller to try_peak_rss_bytes: {e}"))
 }
 
 #[allow(dead_code)] // Used by Unix probing and cross-platform parser tests.
@@ -181,16 +166,21 @@ pub fn try_current_rss_bytes() -> Result<u64, String> {
 }
 
 #[cfg(not(windows))]
+pub fn try_peak_rss_bytes() -> Result<u64, String> {
+    let s = std::fs::read_to_string("/proc/self/status").map_err(|e| format!("read /proc/self/status failed: {e}"))?;
+    parse_proc_kb_value(&s, "VmHWM:")
+}
+
+/// Compatibility for display callers that have not migrated. Enforcement must use the fallible
+/// API; this wrapper fails loudly rather than turning an unavailable probe into zero usage.
+#[cfg(not(windows))]
 pub fn current_rss_bytes() -> u64 {
-    try_current_rss_bytes().unwrap_or(0)
+    try_current_rss_bytes().unwrap_or_else(|e| panic!("RSS probe unavailable; migrate this caller to try_current_rss_bytes: {e}"))
 }
 
 #[cfg(not(windows))]
 pub fn peak_rss_bytes() -> u64 {
-    let Ok(s) = std::fs::read_to_string("/proc/self/status") else {
-        return current_rss_bytes();
-    };
-    parse_proc_kb_value(&s, "VmHWM:").unwrap_or_else(|_| current_rss_bytes())
+    try_peak_rss_bytes().unwrap_or_else(|e| panic!("peak RSS probe unavailable; migrate this caller to try_peak_rss_bytes: {e}"))
 }
 
 #[cfg(windows)]

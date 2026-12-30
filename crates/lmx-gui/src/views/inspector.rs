@@ -86,10 +86,19 @@ impl LmxApp {
                 }
                 row(ui, "NVMe Read", &format!("{:.2} MiB", st.nvme_streamed_mb), RUST);
             } else if let Some(i) = &self.loaded {
-                row(ui, "VRAM", &vram(i.vram_used_mb, i.vram_total_mb), TEXT);
-                row(ui, "VRAM Free", &format!("{:.0} MiB", i.vram_free_mb), vram_color(i.vram_free_mb, i.is_hybrid));
+                if let (Some(used), Some(total)) = (i.vram_used_mb, i.vram_total_mb) {
+                    row(ui, "VRAM", &vram(used, total), TEXT);
+                } else {
+                    row(ui, "VRAM", "unavailable", TEXT);
+                }
+                if let Some(free) = i.vram_free_mb {
+                    row(ui, "VRAM Free", &format!("{free:.0} MiB"), vram_color(free, i.is_hybrid));
+                } else {
+                    row(ui, "VRAM Free", "unavailable", TEXT);
+                }
                 row(ui, "Loaded Ctx", &format_ctx(i.max_ctx), VIOLET);
-                row(ui, "Load RSS", &format!("{:.1} MiB", i.rss_mb), CYAN);
+                let rss = i.rss_mb.map(|mb| format!("{mb:.1} MiB")).unwrap_or_else(|| "unavailable".to_string());
+                row(ui, "Load RSS", &rss, CYAN);
             } else {
                 ui.label(RichText::new("Load a model and send a message.").font(body_font(11.5)).color(TEXT_DIM));
             }

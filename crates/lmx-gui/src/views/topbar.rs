@@ -109,9 +109,10 @@ impl LmxApp {
             let ir = Rect::from_center_size(Pos2::new(r.max.x - 17.0, r.center().y + 1.0), Vec2::splat(11.0));
             paint_icon(ui.painter(), ir, Icon::Down, TEXT_SEC);
             if let Some(i) = &self.loaded {
+                let rss = i.rss_mb.map(|mb| format!("{mb:.1} MiB")).unwrap_or_else(|| "unavailable".to_string());
                 menu.response.on_hover_text(format!(
-                    "{}\nGPU: {} ({})\nCtx: {} | Load RSS: {:.1} MiB / cap {} MiB\nDirect-NVMe reads: {}",
-                    i.summary, i.gpu_name, i.sm, i.max_ctx, i.rss_mb, i.ram_cap_mb,
+                    "{}\nGPU: {} ({})\nCtx: {} | Load RSS: {} / cap {} MiB\nDirect-NVMe reads: {}",
+                    i.summary, i.gpu_name, i.sm, i.max_ctx, rss, i.ram_cap_mb,
                     if i.unbuffered { "on" } else { "off" }
                 ));
             }

@@ -135,7 +135,7 @@ Host RAM : 15.92 GiB total | RSS now: 3.3 MiB
 GPU      : NVIDIA GeForce RTX 5070 (index 0)
 Arch     : sm_120 (48 SMs, L2 48.0 MiB)
 VRAM     : 12.0 GiB total (GDDR7, 672.0 GB/s theoretical)
-PTX JIT  : 121 clean-room kernels compiled in 12.4 ms (zero nvcc!)`,
+PTX JIT  : 134 clean-room kernels compiled in 12.4 ms (zero nvcc!)`,
 
   inspect: `$ ./target/release/llm-maxxer inspect Mistral-5-Nano-Unbound-pruned256-hybrid.gguf --vram-mb 10600 --ram-cap-mb 512
 === LLM Maxxer Model Inspector ===

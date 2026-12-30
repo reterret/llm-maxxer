@@ -4,7 +4,7 @@
 
 use crate::diagnostics::{run_bench, run_doctor, run_kernel_oracles, DoctorReport, GuiBenchReport, OracleResult};
 use eframe::egui;
-use lmx_core::planner::{current_rss_bytes, peak_rss_bytes};
+use lmx_core::planner::{try_current_rss_bytes, try_peak_rss_bytes};
 use lmx_core::KvQuant;
 use lmx_cuda::{CudaContext, GpuKernels};
 use lmx_io::ChatMessage;
@@ -19,6 +19,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+fn probe_mb(probe: Result<u64, String>) -> Option<f64> {
+    probe.ok().map(|bytes| bytes as f64 / (1024.0 * 1024.0))
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedModelInfo {
     pub path: PathBuf,
@@ -27,10 +31,10 @@ pub struct LoadedModelInfo {
     pub summary: String,
     pub gpu_name: String,
     pub sm: String,
-    pub vram_used_mb: f64,
-    pub vram_free_mb: f64,
-    pub vram_total_mb: f64,
-    pub rss_mb: f64,
+    pub vram_used_mb: Option<f64>,
+    pub vram_free_mb: Option<f64>,
+    pub vram_total_mb: Option<f64>,
+    pub rss_mb: Option<f64>,
     pub ram_cap_mb: u64,
     pub max_ctx: usize,
     pub kv_quant: KvQuant,
@@ -251,7 +255,7 @@ fn run_cuda_session(
     cancel: &Arc<AtomicBool>,
     egui_ctx: &egui::Context,
 ) -> SessionExit {
-    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Initializing CUDA device {device} & JIT-compiling 120 PTX kernels...")));
+    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Initializing CUDA device {device} & JIT-compiling clean-room PTX kernels...")));
     let cuda_ctx = match CudaContext::new(device) {
         Ok(c) => c,
         Err(e) => {
@@ -274,7 +278,13 @@ fn run_cuda_session(
         }
     };
     let jit_ms = t_jit.elapsed().as_secs_f64() * 1000.0;
-    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Ready — {} (120 PTX kernels in {jit_ms:.1} ms)", cuda_ctx.info.name)));
+    let kernel_count = lmx_cuda::ptx::build_ptx_source(
+        cuda_ctx.info.sm_major,
+        cuda_ctx.info.sm_minor,
+    )
+    .matches(".visible .entry")
+    .count();
+    emit(ev_tx, egui_ctx, WorkerEvent::Status(format!("Ready — {} ({kernel_count} PTX kernels in {jit_ms:.1} ms)", cuda_ctx.info.name)));
 
     let mut engine: Option<Engine<'_>> = None;
     let mut server: Option<(TcpListener, String, u64)> = None;
@@ -394,10 +404,17 @@ fn run_cuda_session(
                     Ok(eng) => {
                         let elapsed_s = t0.elapsed().as_secs_f64();
                         let summary = eng.summary();
-                        let (free_v, tot_v) = cuda_ctx.mem_info();
-                        let vram_used_mb = (tot_v.saturating_sub(free_v)) as f64 / (1024.0 * 1024.0);
-                        let vram_free_mb = free_v as f64 / (1024.0 * 1024.0);
-                        let vram_total_mb = tot_v as f64 / (1024.0 * 1024.0);
+                        let vram = cuda_ctx.try_mem_info().ok().map(|(free_v, tot_v)| {
+                            (
+                                (tot_v.saturating_sub(free_v)) as f64 / (1024.0 * 1024.0),
+                                free_v as f64 / (1024.0 * 1024.0),
+                                tot_v as f64 / (1024.0 * 1024.0),
+                            )
+                        });
+                        let (vram_used_mb, vram_free_mb, vram_total_mb) = match vram {
+                            Some((used, free, total)) => (Some(used), Some(free), Some(total)),
+                            None => (None, None, None),
+                        };
                         let is_hybrid = is_streaming_summary(&summary);
                         let info = LoadedModelInfo {
                             path,
@@ -409,7 +426,7 @@ fn run_cuda_session(
                             vram_used_mb,
                             vram_free_mb,
                             vram_total_mb,
-                            rss_mb: current_rss_bytes() as f64 / (1024.0 * 1024.0),
+                            rss_mb: probe_mb(try_current_rss_bytes()),
                             ram_cap_mb: opts.ram_cap_mb,
                             max_ctx: opts.max_ctx,
                             kv_quant: opts.kv_quant,
@@ -690,8 +707,8 @@ fn handle_http_conn(
             stream,
             "200 OK",
             &json!({
-                "rss_mb": current_rss_bytes() as f64 / (1024.0 * 1024.0),
-                "peak_rss_mb": peak_rss_bytes() as f64 / (1024.0 * 1024.0),
+                "rss_mb": probe_mb(try_current_rss_bytes()),
+                "peak_rss_mb": probe_mb(try_peak_rss_bytes()),
                 "last_gen": last_stats
             }),
         );

@@ -191,15 +191,14 @@ impl LmxApp {
 
         let Some(info) = self.loaded.clone() else { return };
         let can_shrink = info.max_ctx > 512 || info.kv_quant == KvQuant::F16;
-        let tight = info.vram_free_mb < 250.0;
+        let tight = info.vram_free_mb.is_some_and(|free| free < 250.0);
         let slow = self.live_stats.as_ref().is_some_and(|s| s.decode_tok_s > 0.0 && s.decode_tok_s < 18.0);
         if info.is_hybrid || !can_shrink || !(tight || slow) || self.dismissed_vram_warn_ctx == Some(info.max_ctx) {
             return;
         }
-        let text = if tight {
-            format!("Only {:.0} MB of GPU memory is free, which can slow replies down.", info.vram_free_mb)
-        } else {
-            "Replies are slow. Freeing GPU memory may help.".to_string()
+        let text = match info.vram_free_mb {
+            Some(free) if free < 250.0 => format!("Only {free:.0} MB of GPU memory is free, which can slow replies down."),
+            _ => "Replies are slow. Freeing GPU memory may help.".to_string(),
         };
         let mut reload = None;
         let busy = self.generating || self.loading;

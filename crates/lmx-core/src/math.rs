@@ -932,6 +932,46 @@ mod tests {
     }
 
     #[test]
+    fn csa_into_helpers_match_wrappers_with_reused_scratch() {
+        let query = [1.0f32, 0.0, 0.0, 1.0];
+        let pooled = [1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, -1.0, 0.0];
+        let weights = [2.0f32, 3.0];
+        let n_blocks = 4;
+        let expected_scores = csa_block_scores(&query, &pooled, &weights, 2, 2, n_blocks);
+        let mut score_scratch = [-99.0f32; 6];
+        csa_block_scores_into(
+            &query,
+            &pooled,
+            &weights,
+            2,
+            2,
+            n_blocks,
+            &mut score_scratch,
+        );
+        assert_eq!(&score_scratch[..n_blocks], expected_scores.as_slice());
+        assert_eq!(score_scratch[n_blocks], -99.0);
+
+        let seq_len = 18;
+        let kpool = 4;
+        let top_k_blocks = 2;
+        let expected_mask =
+            csa_build_mask(&expected_scores, seq_len, kpool, top_k_blocks);
+        let mut mask_scratch = [-7.0f32; 20];
+        let mut order_scratch = [usize::MAX; 6];
+        csa_build_mask_into(
+            &expected_scores,
+            seq_len,
+            kpool,
+            top_k_blocks,
+            &mut mask_scratch,
+            &mut order_scratch,
+        );
+        assert_eq!(&mask_scratch[..seq_len], expected_mask.as_slice());
+        assert_eq!(mask_scratch[seq_len], -7.0);
+        assert_eq!(order_scratch[n_blocks], usize::MAX);
+    }
+
+    #[test]
     fn csa_exact_threshold_selects_512_of_513_blocks() {
         let scores: Vec<f32> = (0..513).map(|i| i as f32).collect();
         let mask = csa_build_mask(&scores, 2052, 4, 512);
@@ -1029,6 +1069,22 @@ pub fn csa_block_scores(
     n_blocks: usize,
 ) -> Vec<f32> {
     let mut scores = vec![0.0f32; n_blocks];
+    csa_block_scores_into(query, pooled, weights, n_heads, dim, n_blocks, &mut scores);
+    scores
+}
+
+/// Allocation-free form of [`csa_block_scores`]. Only `out[..n_blocks]` is written;
+/// any remaining caller scratch is left untouched for reuse at a later sequence length.
+pub fn csa_block_scores_into(
+    query: &[f32],
+    pooled: &[f32],
+    weights: &[f32],
+    n_heads: usize,
+    dim: usize,
+    n_blocks: usize,
+    out: &mut [f32],
+) {
+    assert!(out.len() >= n_blocks, "CSA score scratch is too small");
     for b in 0..n_blocks {
         let mut score = 0.0f32;
         for h in 0..n_heads {
@@ -1040,9 +1096,8 @@ pub fn csa_block_scores(
             }
             score += dot.max(0.0) * weights[h]; // relu(dot) * weight
         }
-        scores[b] = score;
+        out[b] = score;
     }
-    scores
 }
 
 /// Keep/drop mask value for unselected CSA tokens.
@@ -1068,27 +1123,50 @@ pub fn csa_build_mask(
     kpool: usize,
     top_k_blocks: usize,
 ) -> Vec<f32> {
-    let n_complete = scores.len();
     let mut mask = vec![CSA_MASK_DROP; seq_len];
+    let mut order = vec![0usize; scores.len()];
+    csa_build_mask_into(scores, seq_len, kpool, top_k_blocks, &mut mask, &mut order);
+    mask
+}
+
+/// Allocation-free form of [`csa_build_mask`]. Only `mask[..seq_len]` and
+/// `order[..scores.len()]` are written; the order prefix is initialized and sorted in place.
+/// The trailing incomplete block remains visible exactly as in the allocating wrapper.
+pub fn csa_build_mask_into(
+    scores: &[f32],
+    seq_len: usize,
+    kpool: usize,
+    top_k_blocks: usize,
+    mask: &mut [f32],
+    order: &mut [usize],
+) {
+    let n_complete = scores.len();
+    assert!(mask.len() >= seq_len, "CSA mask scratch is too small");
+    assert!(order.len() >= n_complete, "CSA order scratch is too small");
+    let mask = &mut mask[..seq_len];
+    mask.fill(CSA_MASK_DROP);
 
     if n_complete == 0 {
         // No complete blocks — keep everything (shouldn't happen at CSA threshold)
         mask.fill(0.0);
-        return mask;
+        return;
     }
 
-    // Top-k complete blocks by score
+    // Top-k complete blocks by score. Sort only the active prefix of the caller's order
+    // scratch; no index Vec is allocated and no truncation is needed.
     let k = top_k_blocks.min(n_complete);
-    let mut idx: Vec<usize> = (0..n_complete).collect();
+    let idx = &mut order[..n_complete];
+    for (i, slot) in idx.iter_mut().enumerate() {
+        *slot = i;
+    }
     idx.sort_unstable_by(|&a, &b| {
         scores[b]
             .partial_cmp(&scores[a])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    idx.truncate(k);
 
     // Mark selected blocks' tokens as visible (0.0)
-    for &b in &idx {
+    for &b in &idx[..k] {
         let start = b * kpool;
         let end = (start + kpool).min(seq_len);
         for t in start..end {
@@ -1101,8 +1179,6 @@ pub fn csa_build_mask(
     for t in tail_start..seq_len {
         mask[t] = 0.0;
     }
-
-    mask
 }
 
 /// CSA threshold: below this many total tokens, the indexer returns the full causal

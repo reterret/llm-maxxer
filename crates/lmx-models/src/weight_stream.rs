@@ -40,6 +40,61 @@ fn complete_pack_load(current: &mut Option<PackKey>, key: PackKey) {
     *current = Some(key);
 }
 
+fn ensure_sealed(sealed: bool, operation: &str) -> Result<(), String> {
+    if sealed {
+        Ok(())
+    } else {
+        Err(format!("weight placement is not finalized; {operation} is forbidden until finalize succeeds"))
+    }
+}
+
+fn mark_finalize_result(sealed: &mut bool, current: &mut Option<PackKey>, succeeded: bool) {
+    *sealed = succeeded;
+    if !succeeded {
+        // No pointer into a partially placed or partially uploaded pack may remain usable.
+        *current = None;
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DeviceDemand {
+    /// Packs not yet assigned a tier; only these may be allocated again on retry.
+    unplaced_bytes: u64,
+    /// Largest pack that is unplaced or retained outside stable VRAM and therefore needs the
+    /// active working buffer. Retained pinned/SSD packs must never shrink that buffer on retry.
+    max_active_pack: usize,
+    retained_nonresident: bool,
+}
+
+/// Retained stable placements are already reflected in actual free VRAM/RSS and are not charged
+/// again. Retained nonresident placements are also not reallocated, but still require working VRAM.
+fn device_demand(packs: impl IntoIterator<Item = (PackKind, usize, Option<PackTier>)>) -> DeviceDemand {
+    let mut demand = DeviceDemand::default();
+    for (kind, pack_bytes, tier) in packs {
+        if kind != PackKind::Device {
+            continue;
+        }
+        match tier {
+            Some(PackTier::Vram) => {}
+            Some(PackTier::PinnedRam | PackTier::Ssd) => {
+                demand.retained_nonresident = true;
+                demand.max_active_pack = demand.max_active_pack.max(pack_bytes);
+            }
+            None => {
+                demand.unplaced_bytes = demand.unplaced_bytes.saturating_add(pack_bytes as u64);
+                demand.max_active_pack = demand.max_active_pack.max(pack_bytes);
+            }
+        }
+    }
+    demand
+}
+
+fn finish_ssd_io<T>(stats: &mut WeightStreamStats, before: u64, after: u64, result: Result<T, String>) -> Result<T, String> {
+    // Physical I/O may have completed before an error; always retain its byte delta.
+    stats.ssd_read_bytes = stats.ssd_read_bytes.saturating_add(after.saturating_sub(before));
+    result
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackTier {
     Vram,
@@ -256,8 +311,7 @@ pub struct WeightStore<'a> {
 
 impl<'a> Drop for WeightStore<'a> {
     fn drop(&mut self) {
-        let _ = self.ctx.sync_dma();
-        let _ = self.ctx.sync_compute();
+        self.ctx.sync_before_drop();
     }
 }
 
@@ -366,11 +420,12 @@ impl<'a> WeightStore<'a> {
         if self.working.is_some() {
             return Ok(true);
         }
-        let available = available_vram(self.ctx, vram_budget_bytes);
-        if self.device_bytes().saturating_add(other_vram_demand) <= available {
+        let available = try_available_vram(self.ctx, vram_budget_bytes)?;
+        let demand = device_demand(self.packs.iter().map(|p| (p.layout.kind, p.layout.bytes, p.location.tier())));
+        if !demand.retained_nonresident && demand.unplaced_bytes.saturating_add(other_vram_demand) <= available {
             return Ok(false);
         }
-        let bytes = self.max_device_pack_bytes();
+        let bytes = demand.max_active_pack;
         if bytes == 0 {
             return Ok(false);
         }
@@ -387,25 +442,34 @@ impl<'a> WeightStore<'a> {
         if self.sealed {
             return Err("weight placement was already finalized".into());
         }
-        if self.working.is_none() && self.device_bytes() > available_vram(self.ctx, vram_budget_bytes) {
-            self.reserve_working(vram_budget_bytes)?;
-        }
-        self.sealed = true;
-        let result = self.finalize_inner(vram_budget_bytes, ram_cap_bytes);
-        if result.is_err() {
-            self.sealed = false;
-        }
+        // Keep the store unsealed until every placement and budget check succeeds. Existing
+        // placements are retained on error and skipped on retry; partial placement is never
+        // executable through resolve_pack/read_host. Include reservation in the same failure
+        // boundary so every error invalidates any active-pack marker.
+        let result = (|| {
+            if self.working.is_none() {
+                let available = try_available_vram(self.ctx, vram_budget_bytes)?;
+                let demand = device_demand(self.packs.iter().map(|p| (p.layout.kind, p.layout.bytes, p.location.tier())));
+                if demand.retained_nonresident || demand.unplaced_bytes > available {
+                    self.reserve_working(vram_budget_bytes)?;
+                }
+            }
+            self.finalize_inner(vram_budget_bytes, ram_cap_bytes)
+        })();
+        mark_finalize_result(&mut self.sealed, &mut self.current, result.is_ok());
         result
     }
 
     fn finalize_inner(&mut self, vram_budget_bytes: u64, ram_cap_bytes: u64) -> Result<PlacementReport, String> {
-        let mut available = available_vram(self.ctx, vram_budget_bytes);
+        let mut available = try_available_vram(self.ctx, vram_budget_bytes)?;
 
         // Stable VRAM-owned resident packs. Device packs are placed first so host-only packs
-        // cannot consume the working set or stable addresses needed by kernel packs.
+        // cannot consume the working set or stable addresses needed by kernel packs. Placements
+        // retained from a failed attempt are already reflected in actual free VRAM and must not
+        // be allocated or subtracted a second time on retry.
         for kind in [PackKind::Device, PackKind::Host] {
             for idx in 0..self.packs.len() {
-                if self.packs[idx].layout.kind != kind {
+                if self.packs[idx].layout.kind != kind || self.packs[idx].location.tier().is_some() {
                     continue;
                 }
                 let bytes = self.packs[idx].layout.bytes;
@@ -452,7 +516,7 @@ impl<'a> WeightStore<'a> {
             self.working = None;
             self.current = None;
         }
-        let (free, total) = self.ctx.mem_info();
+        let (free, total) = self.ctx.try_mem_info()?;
         let used = total.saturating_sub(free);
         if used > vram_budget_bytes {
             return Err(format!("weight placement exceeds the VRAM budget: actual {used} > {vram_budget_bytes} bytes; fixed/expert allocations leave insufficient working room"));
@@ -502,6 +566,7 @@ impl<'a> WeightStore<'a> {
     /// Set stable resident pointers immediately after finalization. Nonresident pointers stay
     /// zero until their pack is resolved; detached metadata remains available for rebinding.
     pub fn bind_resident(&self, weight: &mut WeightBuf<'a>) {
+        assert!(self.sealed, "weight placement is not finalized; bind_resident is forbidden until finalize succeeds");
         let Some(detached) = weight.detached else {
             return;
         };
@@ -512,6 +577,7 @@ impl<'a> WeightStore<'a> {
     /// Resolve a pack immediately before use and return its stable resident or active base.
     /// Compute is synchronized before the single working buffer is overwritten.
     pub fn resolve_pack(&mut self, key: PackKey) -> Result<CuDevicePtr, String> {
+        ensure_sealed(self.sealed, "resolve_pack")?;
         let pack = self.packs.get(key.0).ok_or_else(|| format!("invalid weight pack key {}", key.0))?;
         if pack.layout.kind != PackKind::Device {
             return Err(format!("host pack '{}' has no device pointer; use read_host", pack.layout.name));
@@ -545,10 +611,12 @@ impl<'a> WeightStore<'a> {
             }
             Some(PackTier::Ssd) => {
                 let before = self.readers.iter().map(|r| r.stats().bytes_read).sum::<u64>();
-                upload_layout(self.ctx, &self.packs[key.0].layout, &self.readers, &mut self.staging, &mut self.scratch, dst)?;
+                let result = upload_layout(self.ctx, &self.packs[key.0].layout, &self.readers, &mut self.staging, &mut self.scratch, dst);
+                // Physical I/O may have completed before a short read, dequantization, or upload
+                // failed. Always collect the delta before propagating that error.
                 let after = self.readers.iter().map(|r| r.stats().bytes_read).sum::<u64>();
+                finish_ssd_io(&mut self.stats, before, after, result)?;
                 self.stats.ssd_loads = self.stats.ssd_loads.saturating_add(1);
-                self.stats.ssd_read_bytes = self.stats.ssd_read_bytes.saturating_add(after.saturating_sub(before));
             }
             other => return Err(format!("pack '{}' has invalid unresolved location {:?}", self.packs[key.0].layout.name, other)),
         }
@@ -561,6 +629,7 @@ impl<'a> WeightStore<'a> {
     /// scratch. VRAM packs are downloaded synchronously, pinned packs are copied directly, and
     /// SSD packs are dequantized from bounded direct-I/O chunks. No whole tensor is allocated.
     pub fn read_host(&mut self, weight: &HostWeight, element_offset: usize, out: &mut [f32]) -> Result<(), String> {
+        ensure_sealed(self.sealed, "read_host")?;
         if out.len() > HOST_READ_ELEMS {
             return Err(format!("host weight read of {} elements exceeds the bounded {} element scratch limit", out.len(), HOST_READ_ELEMS));
         }
@@ -606,9 +675,9 @@ impl<'a> WeightStore<'a> {
             }
             PackTier::Ssd => {
                 let before = self.readers.iter().map(|r| r.stats().bytes_read).sum::<u64>();
-                read_pack_range(&self.packs[weight.pack.0].layout, &self.readers, byte_offset, bytes, &mut self.scratch)?;
+                let result = read_pack_range(&self.packs[weight.pack.0].layout, &self.readers, byte_offset, bytes, &mut self.scratch);
                 let after = self.readers.iter().map(|r| r.stats().bytes_read).sum::<u64>();
-                self.stats.ssd_read_bytes = self.stats.ssd_read_bytes.saturating_add(after.saturating_sub(before));
+                finish_ssd_io(&mut self.stats, before, after, result)?;
             }
         }
         Ok(())
@@ -624,10 +693,17 @@ pub fn ram_headroom_bytes(ram_cap_bytes: u64) -> u64 {
     (ram_cap_bytes / 8).clamp(8 * 1024 * 1024, 128 * 1024 * 1024)
 }
 
-pub fn available_vram(ctx: &CudaContext, vram_budget_bytes: u64) -> u64 {
-    let (free, total) = ctx.mem_info();
+pub fn try_available_vram(ctx: &CudaContext, vram_budget_bytes: u64) -> Result<u64, String> {
+    let (free, total) = ctx.try_mem_info()?;
     let used = total.saturating_sub(free);
-    vram_budget_bytes.saturating_sub(used).saturating_sub(VRAM_HEADROOM).min(free.saturating_sub(VRAM_HEADROOM))
+    Ok(vram_budget_bytes.saturating_sub(used).saturating_sub(VRAM_HEADROOM).min(free.saturating_sub(VRAM_HEADROOM)))
+}
+
+/// Compatibility for parent-owned runners that have not migrated to the fallible API yet.
+/// Fail loudly on probe errors; never convert an unavailable probe into enforceable zeroes.
+pub fn available_vram(ctx: &CudaContext, vram_budget_bytes: u64) -> u64 {
+    try_available_vram(ctx, vram_budget_bytes)
+        .unwrap_or_else(|e| panic!("VRAM budget probe unavailable; migrate this caller to try_available_vram: {e}"))
 }
 
 fn f32_pack_data(info: &TensorInfo) -> Result<PackData, String> {
@@ -871,6 +947,45 @@ mod tests {
         assert!(err.contains("RSS is unavailable"));
         assert_eq!(ram_remaining_after_rss(1024, Ok(256), 128).unwrap(), 640);
         assert_eq!(ram_remaining_after_rss(1024, Ok(2048), 128).unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_finalize_blocks_use_and_retry_preserves_active_pack_demand() {
+        let mut sealed = false;
+        let mut current = Some(PackKey(0));
+        mark_finalize_result(&mut sealed, &mut current, false);
+        assert!(!sealed);
+        assert_eq!(current, None);
+        assert!(ensure_sealed(sealed, "resolve_pack").unwrap_err().contains("not finalized"));
+        assert!(ensure_sealed(sealed, "read_host").unwrap_err().contains("not finalized"));
+
+        // A failed attempt may retain stable and nonresident placements. Retry allocates only the
+        // unplaced 512-byte pack, but the working set must still fit the retained 1024-byte SSD pack.
+        let demand = device_demand([
+            (PackKind::Device, 256, Some(PackTier::Vram)),
+            (PackKind::Device, 512, None),
+            (PackKind::Device, 1024, Some(PackTier::Ssd)),
+            (PackKind::Device, 128, Some(PackTier::PinnedRam)),
+            (PackKind::Host, 4096, None),
+        ]);
+        assert_eq!(demand.unplaced_bytes, 512);
+        assert_eq!(demand.max_active_pack, 1024);
+        assert!(demand.retained_nonresident);
+
+        mark_finalize_result(&mut sealed, &mut current, true);
+        assert!(sealed);
+        assert!(ensure_sealed(sealed, "resolve_pack").is_ok());
+        assert!(ensure_sealed(sealed, "read_host").is_ok());
+    }
+
+    #[test]
+    fn ssd_byte_delta_survives_an_operation_error() {
+        let mut stats = WeightStreamStats::default();
+        let result: Result<(), String> = finish_ssd_io(&mut stats, 100, 160, Err("short read after physical I/O".into()));
+        assert!(result.is_err());
+        assert_eq!(stats.ssd_read_bytes, 60);
+        finish_ssd_io(&mut stats, 160, 160, Ok(())).unwrap();
+        assert_eq!(stats.ssd_read_bytes, 60);
     }
 
     #[test]

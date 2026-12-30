@@ -74,7 +74,11 @@
 //! - **Uncensored/abliterated conversions**: supported only when produced by the same
 //!   VL converter (same architecture/tensor schema/layout); no such conversion was tested.
 
-use crate::dense::{load_tensor_as_f32_vec, load_tensor_f32_to_gpu, load_tensor_to_gpu, GpuWeight};
+use crate::dense::{register_tensor_to_gpu, GpuWeight};
+use crate::weight_stream::{
+    ram_headroom_bytes, try_available_vram, HostWeight, PackKey, PlacementReport, WeightBuf,
+    WeightStore, WeightStreamStats, HOST_READ_ELEMS,
+};
 use lmx_core::math::route_topk_group_limited;
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
@@ -642,23 +646,23 @@ fn validate_primary_schema(g: &GgufFile, c: &BailingMoe3Config) -> Result<(), St
 
 /// KDA (recurrent) layer weights + state.
 struct KdaLayer<'a> {
-    attn_norm: GpuBuf<'a>,
+    attn_norm: WeightBuf<'a>,
     wq: GpuWeight<'a>,
     wk: GpuWeight<'a>,
     wv: GpuWeight<'a>,
     wo: GpuWeight<'a>,
-    conv_w_q: GpuBuf<'a>,
-    conv_w_k: GpuBuf<'a>,
-    conv_w_v: GpuBuf<'a>,
+    conv_w_q: WeightBuf<'a>,
+    conv_w_k: WeightBuf<'a>,
+    conv_w_v: WeightBuf<'a>,
     ssm_f_a: GpuWeight<'a>,
     ssm_beta: GpuWeight<'a>,
     /// [n_head] — contains `exp(A_log)`, NOT raw `A_log`.
     /// The GGUF converter applies `torch.exp()` to the HF `A_log` parameter before writing.
     /// Runtime formula (bailingmoe3.cpp): `gate = sigmoid(raw * ssm_a) * lower_bound`.
-    ssm_a: GpuBuf<'a>,
-    ssm_dt_b: GpuBuf<'a>, // [d_inner] dt_bias
+    ssm_a: WeightBuf<'a>,
+    ssm_dt_b: WeightBuf<'a>, // [d_inner] dt_bias
     ssm_g_a: GpuWeight<'a>,
-    ssm_o_norm: GpuBuf<'a>, // [head_dim]
+    ssm_o_norm: WeightBuf<'a>, // [head_dim]
     conv_state_q: GpuBuf<'a>,
     conv_state_k: GpuBuf<'a>,
     conv_state_v: GpuBuf<'a>,
@@ -669,16 +673,16 @@ struct KdaLayer<'a> {
 /// Uses the absorbed (latent-space) attention path: the cache stores only
 /// [rmsnorm(latent), rope(k_rope)] per position, shared across all heads.
 struct MlaLayer<'a> {
-    attn_norm: GpuBuf<'a>,
+    attn_norm: WeightBuf<'a>,
     wq_a: GpuWeight<'a>,
-    attn_q_a_norm: GpuBuf<'a>,
+    attn_q_a_norm: WeightBuf<'a>,
     wq_b: GpuWeight<'a>,
     wkv_a_mqa: GpuWeight<'a>,
-    attn_kv_a_norm: GpuBuf<'a>,
-    // Custom absorbed-projection PTX kernels read f32 elements directly. Dequantize
-    // these two matrices at load instead of passing raw quantized pointers as f32.
-    wk_b: GpuBuf<'a>,
-    wv_b: GpuBuf<'a>,
+    attn_kv_a_norm: WeightBuf<'a>,
+    // Custom absorbed-projection PTX kernels read canonical f32 elements directly.
+    // These detached pack buffers are dequantized by WeightStore, never raw quant pointers.
+    wk_b: WeightBuf<'a>,
+    wv_b: WeightBuf<'a>,
     wqkv_gate: GpuWeight<'a>,
     wo: GpuWeight<'a>,
     /// Compressed KV cache: [max_ctx, kv_lora_rank + qk_rope_head_dim], f32.
@@ -691,11 +695,11 @@ struct MlaLayer<'a> {
     /// indexer_compressor_gate.weight [n_embd, indexer_head_dim] — pooling gate projection
     idx_wk_gate: GpuWeight<'a>,
     /// indexer_compressor_ape.weight [kpool, indexer_head_dim] — pooling APE bias (f32)
-    idx_ape: GpuBuf<'a>,
+    idx_ape: WeightBuf<'a>,
     /// indexer.k_norm.weight [indexer_head_dim] — LayerNorm weight (f32)
-    idx_k_norm_w: GpuBuf<'a>,
+    idx_k_norm_w: WeightBuf<'a>,
     /// indexer.k_norm.bias [indexer_head_dim] — LayerNorm bias (f32)
-    idx_k_norm_b: GpuBuf<'a>,
+    idx_k_norm_b: WeightBuf<'a>,
     /// indexer.attn_q_b.weight [q_lora_rank, indexer_n_head * indexer_head_dim] — query proj
     idx_wq_b: GpuWeight<'a>,
     /// indexer.proj.weight [n_embd, indexer_n_head] — per-head score weights
@@ -741,7 +745,7 @@ enum Ffn<'a> {
     },
     Moe {
         router_gpu: GpuWeight<'a>,
-        exp_bias_cpu: Vec<f32>,
+        exp_bias_cpu: HostWeight,
         shexp_gate: GpuWeight<'a>,
         shexp_up: GpuWeight<'a>,
         shexp_down: GpuWeight<'a>,
@@ -750,8 +754,9 @@ enum Ffn<'a> {
 }
 
 struct BailingLayer<'a> {
+    pack: PackKey,
     mixer: Mixer<'a>,
-    ffn_norm: GpuBuf<'a>,
+    ffn_norm: WeightBuf<'a>,
     ffn: Ffn<'a>,
 }
 
@@ -761,9 +766,10 @@ pub struct BailingMoe3Runner<'a> {
     kernels: &'a GpuKernels<'a>,
     readers: Vec<Arc<DirectFileReader>>,
     emb_info: TensorInfo,
-    output_norm: GpuBuf<'a>,
+    output_norm: WeightBuf<'a>,
     output: GpuWeight<'a>,
     layers: Vec<BailingLayer<'a>>,
+    weights: WeightStore<'a>,
     expert_vram: VramExpertPool<'a>,
     expert_ram: BoundedRamPool,
     // Scratch buffers
@@ -808,12 +814,17 @@ pub struct BailingMoe3Runner<'a> {
     // Host scratch
     router_logits_gpu: GpuBuf<'a>,
     router_logits: Vec<f32>,
+    /// Reusable bounded scratch for the host-pack router bias (512 elements in the primary schema).
+    router_bias: Vec<f32>,
     emb_raw: Vec<u8>,
     emb_f32: Vec<f32>,
     // CSA host scratch (for CPU top-k selection)
     idx_query_host: Vec<f32>,
     idx_weights_host: Vec<f32>,
     idx_pooled_host: Vec<f32>,
+    /// Load-accounted CSA score and sort-order scratch; no per-token O(max_ctx) Vecs.
+    idx_scores_host: Vec<f32>,
+    idx_order_host: Vec<usize>,
     idx_mask_host: Vec<f32>,
     /// All-ones [n_head] buffer used to compute plain sigmoid via kda_gate_f32
     /// (sigmoid(x * 1) * 1.0 = sigmoid(x)).
@@ -849,6 +860,207 @@ fn read_expert_blob(
     Ok(())
 }
 
+fn checked_product(dims: &[usize], what: &str) -> Result<usize, String> {
+    dims.iter().try_fold(1usize, |acc, &dim| {
+        acc.checked_mul(dim)
+            .ok_or_else(|| format!("{what} element count overflow"))
+    })
+}
+
+fn f32_bytes(elems: usize, what: &str) -> Result<usize, String> {
+    elems
+        .checked_mul(4)
+        .ok_or_else(|| format!("{what} byte size overflow"))
+}
+
+fn alloc_f32<'a>(ctx: &'a CudaContext, elems: usize, what: &str) -> Result<GpuBuf<'a>, String> {
+    ctx.alloc(f32_bytes(elems, what)?)
+}
+
+fn alloc_f32_product<'a>(
+    ctx: &'a CudaContext,
+    dims: &[usize],
+    what: &str,
+) -> Result<GpuBuf<'a>, String> {
+    alloc_f32(ctx, checked_product(dims, what)?, what)
+}
+
+fn alloc_zeroed_f32_product<'a>(
+    ctx: &'a CudaContext,
+    dims: &[usize],
+    what: &str,
+) -> Result<GpuBuf<'a>, String> {
+    let buf = alloc_f32_product(ctx, dims, what)?;
+    buf.zero()?;
+    Ok(buf)
+}
+
+fn host_f32_vec(elems: usize, what: &str) -> Result<Vec<f32>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(elems)
+        .map_err(|e| format!("{what} host allocation failed: {e}"))?;
+    out.resize(elems, 0.0);
+    Ok(out)
+}
+
+fn host_f32_product(dims: &[usize], what: &str) -> Result<Vec<f32>, String> {
+    host_f32_vec(checked_product(dims, what)?, what)
+}
+
+fn host_u8_vec(elems: usize, what: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(elems)
+        .map_err(|e| format!("{what} host allocation failed: {e}"))?;
+    out.resize(elems, 0);
+    Ok(out)
+}
+
+fn host_usize_vec(elems: usize, what: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(elems)
+        .map_err(|e| format!("{what} host allocation failed: {e}"))?;
+    out.resize(elems, 0);
+    Ok(out)
+}
+
+/// Download exactly `elems` f32 values into caller-owned scratch, without a temporary Vec.
+fn download_f32_into(
+    ctx: &CudaContext,
+    src: &GpuBuf<'_>,
+    dst: &mut [f32],
+    elems: usize,
+    what: &str,
+) -> Result<(), String> {
+    if dst.len() < elems {
+        return Err(format!(
+            "{what} host scratch has {} elements, need {elems}",
+            dst.len()
+        ));
+    }
+    let bytes = f32_bytes(elems, what)?;
+    let dst_bytes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, bytes) };
+    ctx.download_sync(dst_bytes, src.ptr)
+}
+
+fn align_256(value: usize, what: &str) -> Result<usize, String> {
+    value
+        .checked_add(255)
+        .map(|v| v / 256 * 256)
+        .ok_or_else(|| format!("{what} alignment overflow"))
+}
+
+fn checked_div_ceil(value: usize, divisor: usize, what: &str) -> Result<usize, String> {
+    if divisor == 0 {
+        return Err(format!("{what} has a zero divisor"));
+    }
+    value
+        .checked_add(divisor - 1)
+        .map(|v| v / divisor)
+        .ok_or_else(|| format!("{what} division overflow"))
+}
+
+trait LingPackWeight<'a> {
+    fn bind_pack(&mut self, base: u64);
+    fn bind_stable(&mut self, store: &WeightStore<'a>);
+}
+
+impl<'a> LingPackWeight<'a> for WeightBuf<'a> {
+    fn bind_pack(&mut self, base: u64) {
+        self.bind(base);
+    }
+
+    fn bind_stable(&mut self, store: &WeightStore<'a>) {
+        store.bind_resident(self);
+    }
+}
+
+impl<'a> LingPackWeight<'a> for GpuWeight<'a> {
+    fn bind_pack(&mut self, base: u64) {
+        self.buf.bind(base);
+    }
+
+    fn bind_stable(&mut self, store: &WeightStore<'a>) {
+        store.bind_resident(&mut self.buf);
+    }
+}
+
+/// Bind every device pointer owned by a layer pack. Mutable recurrent/KV/indexer state is
+/// deliberately excluded: it remains stable VRAM and is never part of the active pack buffer.
+fn bind_ling_layer<'a>(
+    l: &mut BailingLayer<'a>,
+    store: Option<&WeightStore<'a>>,
+    base: u64,
+) {
+    macro_rules! bind {
+        ($w:expr) => {
+            match store {
+                Some(s) => $w.bind_stable(s),
+                None => $w.bind_pack(base),
+            }
+        };
+    }
+
+    bind!(l.ffn_norm);
+    match &mut l.mixer {
+        Mixer::Kda(k) => {
+            bind!(k.attn_norm);
+            bind!(k.wq);
+            bind!(k.wk);
+            bind!(k.wv);
+            bind!(k.wo);
+            bind!(k.conv_w_q);
+            bind!(k.conv_w_k);
+            bind!(k.conv_w_v);
+            bind!(k.ssm_f_a);
+            bind!(k.ssm_beta);
+            bind!(k.ssm_a);
+            bind!(k.ssm_dt_b);
+            bind!(k.ssm_g_a);
+            bind!(k.ssm_o_norm);
+        }
+        Mixer::Mla(m) => {
+            bind!(m.attn_norm);
+            bind!(m.wq_a);
+            bind!(m.attn_q_a_norm);
+            bind!(m.wq_b);
+            bind!(m.wkv_a_mqa);
+            bind!(m.attn_kv_a_norm);
+            bind!(m.wk_b);
+            bind!(m.wv_b);
+            bind!(m.wqkv_gate);
+            bind!(m.wo);
+            bind!(m.idx_wk);
+            bind!(m.idx_wk_gate);
+            bind!(m.idx_ape);
+            bind!(m.idx_k_norm_w);
+            bind!(m.idx_k_norm_b);
+            bind!(m.idx_wq_b);
+            bind!(m.idx_w_proj);
+        }
+    }
+    match &mut l.ffn {
+        Ffn::Dense { w_gate, w_up, w_down, .. } => {
+            bind!(w_gate);
+            bind!(w_up);
+            bind!(w_down);
+        }
+        Ffn::Moe { router_gpu, shexp_gate, shexp_up, shexp_down, .. } => {
+            bind!(router_gpu);
+            bind!(shexp_gate);
+            bind!(shexp_up);
+            bind!(shexp_down);
+        }
+    }
+}
+
+impl<'a> Drop for BailingMoe3Runner<'a> {
+    fn drop(&mut self) {
+        // Runner fields are dropped after this guard. Finish queued compute and DMA before
+        // any fixed buffer, graph, pack, or expert-pool allocation can be released.
+        self.ctx.sync_before_drop();
+    }
+}
+
 impl<'a> BailingMoe3Runner<'a> {
     pub fn load(
         ctx: &'a CudaContext,
@@ -868,17 +1080,30 @@ impl<'a> BailingMoe3Runner<'a> {
         let emb_info = gguf.require_tensor("token_embd.weight")?.clone();
         let emb_rb = emb_info.require_quant()?.row_bytes(cfg.n_embd);
 
-        let output_norm =
-            load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor("output_norm.weight")?)?;
+        // Registration is lazy: no trunk/output tensor is uploaded or copied through a
+        // whole-tensor host Vec here. The output norm shares the output pack and is rebound
+        // before the complete norm/logits block.
+        let mut weights = WeightStore::new(ctx, readers.clone())?;
+        let output_pack = weights.create_pack("ling output")?;
+        let mut output_norm =
+            weights.register_f32(output_pack, gguf.require_tensor("output_norm.weight")?)?;
         let out_info = gguf.tensor("output.weight").unwrap_or(&emb_info);
-        let output = load_tensor_to_gpu(ctx, &readers, out_info)?;
+        let mut output = register_tensor_to_gpu(&mut weights, output_pack, out_info)?;
 
-        let d_inner = cfg.kda_d_inner();
+        let d_inner = checked_product(
+            &[cfg.kda_head_dim, cfg.n_head],
+            "Ling KDA inner width",
+        )?;
         let head_dim = cfg.kda_head_dim;
         let n_head = cfg.n_head;
         let d_conv = cfg.kda_conv_kernel;
-        let conv_state_len = d_inner * (d_conv - 1);
-        let ssm_state_len = n_head * head_dim * head_dim;
+        let conv_history = d_conv
+            .checked_sub(1)
+            .ok_or_else(|| "Ling KDA convolution width underflow".to_string())?;
+        let qk_total = cfg
+            .kv_lora_rank
+            .checked_add(cfg.qk_rope_head_dim)
+            .ok_or_else(|| "Ling MLA cache width overflow".to_string())?;
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let mut mla_layers_present = Vec::new();
@@ -888,87 +1113,92 @@ impl<'a> BailingMoe3Runner<'a> {
 
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
-            let attn_norm = load_tensor_f32_to_gpu(
-                ctx,
-                &readers,
-                gguf.require_tensor(&p("attn_norm.weight"))?,
-            )?;
+            let pack = weights.create_pack(format!("ling layer {i}"))?;
+            let attn_norm =
+                weights.register_f32(pack, gguf.require_tensor(&p("attn_norm.weight"))?)?;
 
             let mixer = match cfg.layer_kind[i] {
                 LayerKind::Kda => {
-                    let conv_state_q = ctx.alloc(conv_state_len * 4)?;
-                    conv_state_q.zero()?;
-                    let conv_state_k = ctx.alloc(conv_state_len * 4)?;
-                    conv_state_k.zero()?;
-                    let conv_state_v = ctx.alloc(conv_state_len * 4)?;
-                    conv_state_v.zero()?;
-                    let ssm_state = ctx.alloc(ssm_state_len * 4)?;
-                    ssm_state.zero()?;
+                    // Persistent recurrent state is stable VRAM, allocated before placement.
+                    let conv_state_q = alloc_zeroed_f32_product(
+                        ctx,
+                        &[d_inner, conv_history],
+                        "Ling KDA Q convolution state",
+                    )?;
+                    let conv_state_k = alloc_zeroed_f32_product(
+                        ctx,
+                        &[d_inner, conv_history],
+                        "Ling KDA K convolution state",
+                    )?;
+                    let conv_state_v = alloc_zeroed_f32_product(
+                        ctx,
+                        &[d_inner, conv_history],
+                        "Ling KDA V convolution state",
+                    )?;
+                    let ssm_state = alloc_zeroed_f32_product(
+                        ctx,
+                        &[n_head, head_dim, head_dim],
+                        "Ling KDA recurrent state",
+                    )?;
                     Mixer::Kda(KdaLayer {
                         attn_norm,
-                        wq: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        wq: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("attn_q.weight"))?,
                         )?,
-                        wk: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        wk: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("attn_k.weight"))?,
                         )?,
-                        wv: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        wv: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("attn_v.weight"))?,
                         )?,
-                        wo: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        wo: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("attn_output.weight"))?,
                         )?,
-                        conv_w_q: load_tensor_f32_to_gpu(
-                            ctx,
-                            &readers,
+                        conv_w_q: weights.register_f32(
+                            pack,
                             gguf.require_tensor(&p("ssm_conv1d_q.weight"))?,
                         )?,
-                        conv_w_k: load_tensor_f32_to_gpu(
-                            ctx,
-                            &readers,
+                        conv_w_k: weights.register_f32(
+                            pack,
                             gguf.require_tensor(&p("ssm_conv1d_k.weight"))?,
                         )?,
-                        conv_w_v: load_tensor_f32_to_gpu(
-                            ctx,
-                            &readers,
+                        conv_w_v: weights.register_f32(
+                            pack,
                             gguf.require_tensor(&p("ssm_conv1d_v.weight"))?,
                         )?,
-                        ssm_f_a: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        ssm_f_a: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("ssm_f_a.weight"))?,
                         )?,
-                        ssm_beta: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        ssm_beta: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("ssm_beta.weight"))?,
                         )?,
-                        ssm_a: load_tensor_f32_to_gpu(
-                            ctx,
-                            &readers,
+                        ssm_a: weights.register_f32(
+                            pack,
                             gguf.require_tensor(&p("ssm_a"))?,
                         )?,
-                        ssm_dt_b: load_tensor_f32_to_gpu(
-                            ctx,
-                            &readers,
+                        ssm_dt_b: weights.register_f32(
+                            pack,
                             gguf.require_tensor(&p("ssm_dt.bias"))?,
                         )?,
-                        ssm_g_a: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        ssm_g_a: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("ssm_g_a.weight"))?,
                         )?,
-                        ssm_o_norm: load_tensor_f32_to_gpu(
-                            ctx,
-                            &readers,
+                        ssm_o_norm: weights.register_f32(
+                            pack,
                             gguf.require_tensor(&p("ssm_norm.weight"))?,
                         )?,
                         conv_state_q,
@@ -980,84 +1210,142 @@ impl<'a> BailingMoe3Runner<'a> {
                 LayerKind::Mla => {
                     mla_layers_present.push(i);
                     let has_indexer = gguf.tensor(&p("indexer.attn_k.weight")).is_some();
-                    let qk_total = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
-                    let kv_cache = ctx.alloc(cfg.max_ctx * qk_total * 4)?;
-                    kv_cache.zero()?;
+                    let kv_cache = alloc_zeroed_f32_product(
+                        ctx,
+                        &[cfg.max_ctx, qk_total],
+                        "Ling MLA compressed KV cache",
+                    )?;
 
-                    // CSA indexer tensors + caches. All indexer tensors are F32
-                    // (converter tensor_force_quant forces F32 for indexer.*).
+                    // Indexer GEMM matrices retain their original raw F32 GGUF representation.
+                    // APE/LayerNorm controls are canonical-f32 pack entries. All caches remain
+                    // stable mutable GpuBufs outside the WeightStore working pack.
                     let idx_dim = cfg.indexer_head_dim;
                     let kpool = cfg.indexer_kpool.max(1);
+                    let pooled_blocks = checked_div_ceil(
+                        cfg.max_ctx,
+                        kpool,
+                        "Ling indexer pooled cache length",
+                    )?;
                     let (idx_wk, idx_wk_gate, idx_ape, idx_k_norm_w, idx_k_norm_b, idx_wq_b, idx_w_proj, idx_raw_k, idx_raw_gate, idx_pooled) =
                         if has_indexer {
-                            let wk = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("indexer.attn_k.weight"))?)?;
-                            let wk_gate = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("indexer_compressor_gate.weight"))?)?;
-                            let ape = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("indexer_compressor_ape.weight"))?)?;
-                            let knw = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("indexer.k_norm.weight"))?)?;
-                            let knb = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("indexer.k_norm.bias"))?)?;
-                            let wqb = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("indexer.attn_q_b.weight"))?)?;
-                            let wproj = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("indexer.proj.weight"))?)?;
-                            let raw_k = ctx.alloc(cfg.max_ctx * idx_dim * 4)?;
-                            raw_k.zero()?;
-                            let raw_gate = ctx.alloc(cfg.max_ctx * idx_dim * 4)?;
-                            raw_gate.zero()?;
-                            let pooled = ctx.alloc(cfg.max_ctx.div_ceil(kpool) * idx_dim * 4)?;
-                            pooled.zero()?;
+                            let wk = register_tensor_to_gpu(
+                                &mut weights,
+                                pack,
+                                gguf.require_tensor(&p("indexer.attn_k.weight"))?,
+                            )?;
+                            let wk_gate = register_tensor_to_gpu(
+                                &mut weights,
+                                pack,
+                                gguf.require_tensor(&p("indexer_compressor_gate.weight"))?,
+                            )?;
+                            let ape = weights.register_f32(
+                                pack,
+                                gguf.require_tensor(&p("indexer_compressor_ape.weight"))?,
+                            )?;
+                            let knw = weights.register_f32(
+                                pack,
+                                gguf.require_tensor(&p("indexer.k_norm.weight"))?,
+                            )?;
+                            let knb = weights.register_f32(
+                                pack,
+                                gguf.require_tensor(&p("indexer.k_norm.bias"))?,
+                            )?;
+                            let wqb = register_tensor_to_gpu(
+                                &mut weights,
+                                pack,
+                                gguf.require_tensor(&p("indexer.attn_q_b.weight"))?,
+                            )?;
+                            let wproj = register_tensor_to_gpu(
+                                &mut weights,
+                                pack,
+                                gguf.require_tensor(&p("indexer.proj.weight"))?,
+                            )?;
+                            let raw_k = alloc_zeroed_f32_product(
+                                ctx,
+                                &[cfg.max_ctx, idx_dim],
+                                "Ling raw indexer K cache",
+                            )?;
+                            let raw_gate = alloc_zeroed_f32_product(
+                                ctx,
+                                &[cfg.max_ctx, idx_dim],
+                                "Ling raw indexer gate cache",
+                            )?;
+                            let pooled = alloc_zeroed_f32_product(
+                                ctx,
+                                &[pooled_blocks, idx_dim],
+                                "Ling pooled indexer cache",
+                            )?;
                             (wk, wk_gate, ape, knw, knb, wqb, wproj, raw_k, raw_gate, pooled)
                         } else {
-                            // Dummy empty buffers for non-indexer MLA layers.
+                            // Non-indexer MLA layers never consume these values. Owned empty
+                            // buffers keep every handle valid without detached dummy pointers.
                             let empty_w = || -> Result<GpuWeight<'a>, String> {
-                                Ok(GpuWeight { buf: ctx.alloc(4)?, qt: QuantType::F32, rows: 1, cols: 1 })
+                                Ok(GpuWeight {
+                                    buf: WeightBuf::owned(alloc_f32(
+                                        ctx,
+                                        1,
+                                        "Ling dummy indexer weight",
+                                    )?),
+                                    qt: QuantType::F32,
+                                    rows: 1,
+                                    cols: 1,
+                                })
                             };
-                            let empty_b = || ctx.alloc(4);
-                            (empty_w()?, empty_w()?, empty_b()?, empty_b()?, empty_b()?, empty_w()?, empty_w()?, empty_b()?, empty_b()?, empty_b()?)
+                            let empty_packed = || -> Result<WeightBuf<'a>, String> {
+                                Ok(WeightBuf::owned(alloc_f32(
+                                    ctx,
+                                    1,
+                                    "Ling dummy indexer control",
+                                )?))
+                            };
+                            let empty_state = || -> Result<GpuBuf<'a>, String> {
+                                alloc_f32(ctx, 1, "Ling dummy indexer cache")
+                            };
+                            (empty_w()?, empty_w()?, empty_packed()?, empty_packed()?, empty_packed()?, empty_w()?, empty_w()?, empty_state()?, empty_state()?, empty_state()?)
                         };
 
                     Mixer::Mla(MlaLayer {
                         attn_norm,
-                        wq_a: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        wq_a: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("attn_q_a.weight"))?,
                         )?,
-                        attn_q_a_norm: load_tensor_f32_to_gpu(
-                            ctx,
-                            &readers,
+                        attn_q_a_norm: weights.register_f32(
+                            pack,
                             gguf.require_tensor(&p("attn_q_a_norm.weight"))?,
                         )?,
-                        wq_b: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        wq_b: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("attn_q_b.weight"))?,
                         )?,
-                        wkv_a_mqa: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        wkv_a_mqa: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("attn_kv_a_mqa.weight"))?,
                         )?,
-                        attn_kv_a_norm: load_tensor_f32_to_gpu(
-                            ctx,
-                            &readers,
+                        attn_kv_a_norm: weights.register_f32(
+                            pack,
                             gguf.require_tensor(&p("attn_kv_a_norm.weight"))?,
                         )?,
-                        wk_b: load_tensor_f32_to_gpu(
-                            ctx,
-                            &readers,
+                        // Custom PTX consumes canonical f32, never a source-quant pointer/qt pair.
+                        wk_b: weights.register_f32(
+                            pack,
                             gguf.require_tensor(&p("attn_k_b.weight"))?,
                         )?,
-                        wv_b: load_tensor_f32_to_gpu(
-                            ctx,
-                            &readers,
+                        wv_b: weights.register_f32(
+                            pack,
                             gguf.require_tensor(&p("attn_v_b.weight"))?,
                         )?,
-                        wqkv_gate: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        wqkv_gate: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("attn_gate.weight"))?,
                         )?,
-                        wo: load_tensor_to_gpu(
-                            ctx,
-                            &readers,
+                        wo: register_tensor_to_gpu(
+                            &mut weights,
+                            pack,
                             gguf.require_tensor(&p("attn_output.weight"))?,
                         )?,
                         kv_cache,
@@ -1077,15 +1365,23 @@ impl<'a> BailingMoe3Runner<'a> {
             };
 
             let ffn_norm =
-                load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_norm.weight"))?)?;
-
+                weights.register_f32(pack, gguf.require_tensor(&p("ffn_norm.weight"))?)?;
             let ffn = if i < cfg.leading_dense {
-                let g =
-                    load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_gate.weight"))?)?;
-                let u =
-                    load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_up.weight"))?)?;
-                let d =
-                    load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_down.weight"))?)?;
+                let g = register_tensor_to_gpu(
+                    &mut weights,
+                    pack,
+                    gguf.require_tensor(&p("ffn_gate.weight"))?,
+                )?;
+                let u = register_tensor_to_gpu(
+                    &mut weights,
+                    pack,
+                    gguf.require_tensor(&p("ffn_up.weight"))?,
+                )?;
+                let d = register_tensor_to_gpu(
+                    &mut weights,
+                    pack,
+                    gguf.require_tensor(&p("ffn_down.weight"))?,
+                )?;
                 max_ff = max_ff.max(g.rows);
                 Ffn::Dense {
                     w_gate: g,
@@ -1094,44 +1390,69 @@ impl<'a> BailingMoe3Runner<'a> {
                     ff: cfg.n_ff_dense,
                 }
             } else {
+                // Routed expert tensors stay exclusively in the established direct-I/O pool.
                 let gi = gguf.require_tensor(&p("ffn_gate_exps.weight"))?;
                 let ui = gguf.require_tensor(&p("ffn_up_exps.weight"))?;
                 let di = gguf.require_tensor(&p("ffn_down_exps.weight"))?;
                 let qg = gi.require_quant()?;
                 let qu = ui.require_quant()?;
                 let qd = di.require_quant()?;
-                let bg = qg.row_bytes(cfg.n_embd) * cfg.n_ff_exp;
-                let bu = qu.row_bytes(cfg.n_embd) * cfg.n_ff_exp;
-                let bd = qd.row_bytes(cfg.n_ff_exp) * cfg.n_embd;
-                let up_off = bg.div_ceil(256) * 256;
-                let dn_off = (up_off + bu).div_ceil(256) * 256;
-                let total_slot = (dn_off + bd).div_ceil(256) * 256;
+                let bg = checked_product(
+                    &[qg.row_bytes(cfg.n_embd), cfg.n_ff_exp],
+                    "Ling routed gate expert bytes",
+                )?;
+                let bu = checked_product(
+                    &[qu.row_bytes(cfg.n_embd), cfg.n_ff_exp],
+                    "Ling routed up expert bytes",
+                )?;
+                let bd = checked_product(
+                    &[qd.row_bytes(cfg.n_ff_exp), cfg.n_embd],
+                    "Ling routed down expert bytes",
+                )?;
+                let up_off = align_256(bg, "Ling routed up slot offset")?;
+                let dn_off = align_256(
+                    up_off
+                        .checked_add(bu)
+                        .ok_or_else(|| "Ling routed down slot offset overflow".to_string())?,
+                    "Ling routed down slot offset",
+                )?;
+                let total_slot = align_256(
+                    dn_off
+                        .checked_add(bd)
+                        .ok_or_else(|| "Ling routed expert slot size overflow".to_string())?,
+                    "Ling routed expert slot size",
+                )?;
                 slot_bytes = slot_bytes.max(total_slot);
-                total_moe_experts += cfg.n_expert;
+                total_moe_experts = total_moe_experts
+                    .checked_add(cfg.n_expert)
+                    .ok_or_else(|| "Ling routed expert count overflow".to_string())?;
 
-                let exp_bias_cpu =
-                    load_tensor_as_f32_vec(&readers, gguf.require_tensor(&p("exp_probs_b.bias"))?)?;
+                let host_pack = weights.create_host_pack(format!("ling router bias layer {i}"))?;
+                let exp_bias_cpu = weights.register_host_f32(
+                    host_pack,
+                    gguf.require_tensor(&p("exp_probs_b.bias"))?,
+                )?;
 
                 Ffn::Moe {
-                    router_gpu: load_tensor_to_gpu(
-                        ctx,
-                        &readers,
+                    router_gpu: register_tensor_to_gpu(
+                        &mut weights,
+                        pack,
                         gguf.require_tensor(&p("ffn_gate_inp.weight"))?,
                     )?,
                     exp_bias_cpu,
-                    shexp_gate: load_tensor_to_gpu(
-                        ctx,
-                        &readers,
+                    shexp_gate: register_tensor_to_gpu(
+                        &mut weights,
+                        pack,
                         gguf.require_tensor(&p("ffn_gate_shexp.weight"))?,
                     )?,
-                    shexp_up: load_tensor_to_gpu(
-                        ctx,
-                        &readers,
+                    shexp_up: register_tensor_to_gpu(
+                        &mut weights,
+                        pack,
                         gguf.require_tensor(&p("ffn_up_shexp.weight"))?,
                     )?,
-                    shexp_down: load_tensor_to_gpu(
-                        ctx,
-                        &readers,
+                    shexp_down: register_tensor_to_gpu(
+                        &mut weights,
+                        pack,
                         gguf.require_tensor(&p("ffn_down_shexp.weight"))?,
                     )?,
                     disk: MoeDiskInfo {
@@ -1155,39 +1476,155 @@ impl<'a> BailingMoe3Runner<'a> {
             };
 
             layers.push(BailingLayer {
+                pack,
                 mixer,
                 ffn_norm,
                 ffn,
             });
         }
 
-        // VRAM expert pool sizing (same strategy as moe_generic.rs).
-        let (free_vram, total_vram) = ctx.mem_info();
-        let used_now = total_vram.saturating_sub(free_vram);
-        let reserve: u64 = 64 * 1024 * 1024 + (cfg.vocab as u64) * 4;
-        let avail = vram_budget_bytes
-            .saturating_sub(used_now)
-            .min(free_vram.saturating_sub(256 * 1024 * 1024))
-            .saturating_sub(reserve);
-        let vram_slots = if total_moe_experts > 0 && slot_bytes > 0 {
-            let slots = ((avail / (slot_bytes as u64)) as usize).min(total_moe_experts);
-            if slots == 0 {
-                return Err(format!(
-                    "no VRAM remains for one routed-expert slot ({slot_bytes} bytes); refusing to exceed the VRAM budget"
-                ));
-            }
-            slots
-        } else {
-            1
-        };
-        let mut expert_vram = VramExpertPool::new(ctx, vram_slots, slot_bytes.max(256))?;
-        let rss_now = lmx_core::current_rss_bytes();
-        let ram_cap = if vram_slots >= total_moe_experts {
+        // Allocate every fixed GPU/host scratch buffer before reserving the active trunk pack,
+        // so mem_info and RSS placement checks include the real persistent footprint.
+        let mut ones_host = host_f32_vec(n_head, "Ling ones-head control")?;
+        ones_host.fill(1.0);
+        let ones_head = ctx.upload_vec_f32(&ones_host)?;
+        drop(ones_host);
+
+        let x = alloc_f32_product(ctx, &[cfg.n_embd], "Ling x scratch")?;
+        let normed = alloc_f32_product(ctx, &[cfg.n_embd], "Ling normed scratch")?;
+        let q_raw = alloc_f32_product(ctx, &[d_inner], "Ling Q scratch")?;
+        let k_raw = alloc_f32_product(ctx, &[d_inner], "Ling K scratch")?;
+        let v_raw = alloc_f32_product(ctx, &[d_inner], "Ling V scratch")?;
+        let q_conv = alloc_f32_product(ctx, &[d_inner], "Ling Q convolution scratch")?;
+        let k_conv = alloc_f32_product(ctx, &[d_inner], "Ling K convolution scratch")?;
+        let v_conv = alloc_f32_product(ctx, &[d_inner], "Ling V convolution scratch")?;
+        let gate_raw = alloc_f32_product(ctx, &[d_inner], "Ling gate scratch")?;
+        let gate = alloc_f32_product(ctx, &[d_inner], "Ling KDA gate scratch")?;
+        let beta = alloc_f32_product(ctx, &[n_head], "Ling beta scratch")?;
+        let kda_out = alloc_f32_product(ctx, &[d_inner], "Ling KDA output scratch")?;
+        let out_gate = alloc_f32_product(ctx, &[d_inner], "Ling output gate scratch")?;
+        let proj = alloc_f32_product(ctx, &[cfg.n_embd], "Ling projection scratch")?;
+        let ffn_inp = alloc_f32_product(ctx, &[cfg.n_embd], "Ling FFN input scratch")?;
+        let g_buf = alloc_f32_product(ctx, &[max_ff], "Ling gate FFN scratch")?;
+        let u_buf = alloc_f32_product(ctx, &[max_ff], "Ling up FFN scratch")?;
+        let o_buf = alloc_f32_product(ctx, &[cfg.n_embd], "Ling expert output scratch")?;
+        let acc = alloc_f32_product(ctx, &[cfg.n_embd], "Ling expert accumulator")?;
+        let shared_out = alloc_f32_product(ctx, &[cfg.n_embd], "Ling shared output scratch")?;
+        let logits = alloc_f32_product(ctx, &[cfg.vocab], "Ling logits scratch")?;
+        let argmax_out = alloc_f32(ctx, 1, "Ling argmax scratch")?;
+        let router_logits_gpu =
+            alloc_f32_product(ctx, &[cfg.n_expert], "Ling router logits GPU scratch")?;
+
+        let mla_q_lora =
+            alloc_f32_product(ctx, &[cfg.q_lora_rank.max(1)], "Ling MLA Q LoRA scratch")?;
+        let mla_q_full = alloc_f32_product(
+            ctx,
+            &[cfg.n_head, cfg.qk_head_dim()],
+            "Ling MLA full Q scratch",
+        )?;
+        let mla_q_nope = alloc_f32_product(
+            ctx,
+            &[cfg.n_head, cfg.qk_nope_head_dim],
+            "Ling MLA NoPE Q scratch",
+        )?;
+        let mla_q_abs = alloc_f32_product(
+            ctx,
+            &[cfg.n_head, cfg.kv_lora_rank],
+            "Ling MLA absorbed Q scratch",
+        )?;
+        let mla_q_eff = alloc_f32_product(
+            ctx,
+            &[cfg.n_head, qk_total],
+            "Ling MLA effective Q scratch",
+        )?;
+        let mla_kv_all =
+            alloc_f32_product(ctx, &[qk_total], "Ling MLA compressed KV scratch")?;
+        let mla_attn_out = alloc_f32_product(
+            ctx,
+            &[cfg.n_head, cfg.kv_lora_rank],
+            "Ling MLA attention output scratch",
+        )?;
+        let mla_v_up = alloc_f32_product(
+            ctx,
+            &[cfg.n_head, cfg.v_head_dim],
+            "Ling MLA V up-projection scratch",
+        )?;
+        let mla_gate = alloc_f32_product(ctx, &[cfg.n_head], "Ling MLA head gate scratch")?;
+
+        let idx_k = alloc_f32_product(
+            ctx,
+            &[cfg.indexer_head_dim.max(1)],
+            "Ling indexer K scratch",
+        )?;
+        let idx_gate = alloc_f32_product(
+            ctx,
+            &[cfg.indexer_head_dim.max(1)],
+            "Ling indexer gate scratch",
+        )?;
+        let idx_query_elems = checked_product(
+            &[cfg.indexer_n_head, cfg.indexer_head_dim],
+            "Ling indexer query scratch",
+        )?
+        .max(1);
+        let idx_query = alloc_f32(ctx, idx_query_elems, "Ling indexer query scratch")?;
+        let idx_weights = alloc_f32_product(
+            ctx,
+            &[cfg.indexer_n_head.max(1)],
+            "Ling indexer weight scratch",
+        )?;
+        let idx_mask =
+            alloc_f32_product(ctx, &[cfg.max_ctx], "Ling CSA keep/drop mask")?;
+
+        let router_logits = host_f32_vec(cfg.n_expert, "Ling router logits host scratch")?;
+        let router_bias = host_f32_vec(cfg.n_expert, "Ling router bias host scratch")?;
+        let emb_raw = host_u8_vec(emb_rb, "Ling embedding row scratch")?;
+        let emb_f32 = host_f32_vec(cfg.n_embd, "Ling embedding f32 scratch")?;
+        let idx_query_host =
+            host_f32_vec(idx_query_elems, "Ling indexer query host scratch")?;
+        let idx_weights_host = host_f32_vec(
+            cfg.indexer_n_head.max(1),
+            "Ling indexer weights host scratch",
+        )?;
+        let pooled_blocks = checked_div_ceil(
+            cfg.max_ctx,
+            cfg.indexer_kpool.max(1),
+            "Ling indexer host pool length",
+        )?;
+        let idx_pooled_host = host_f32_product(
+            &[pooled_blocks, cfg.indexer_head_dim.max(1)],
+            "Ling pooled indexer host scratch",
+        )?;
+        // These context-sized score/order buffers are touched before reservation so the
+        // hard RSS cap includes them; active CSA selection reuses them without allocating.
+        let idx_scores_host =
+            host_f32_vec(pooled_blocks, "Ling CSA block-score host scratch")?;
+        let idx_order_host =
+            host_usize_vec(pooled_blocks, "Ling CSA sort-order host scratch")?;
+        let idx_mask_host = host_f32_vec(cfg.max_ctx, "Ling CSA mask host scratch")?;
+
+        // Reserve the trunk working buffer before the expert arena can consume VRAM. Fixed
+        // state/scratch is already allocated and therefore already reflected in available_vram.
+        let expert_demand = (total_moe_experts as u64)
+            .checked_mul(slot_bytes.max(256) as u64)
+            .ok_or_else(|| "Ling routed-expert VRAM demand overflow".to_string())?;
+        let trunk_streaming =
+            weights.reserve_working_with_demand(vram_budget_bytes, expert_demand)?;
+        let mut avail = try_available_vram(ctx, vram_budget_bytes)?;
+        if !trunk_streaming {
+            avail = avail.saturating_sub(weights.total_bytes());
+        }
+        let vram_slots = if total_moe_experts == 0 {
             0
         } else {
-            ram_cap_bytes.saturating_sub(rss_now)
+            ((avail / (slot_bytes.max(256) as u64)) as usize).min(total_moe_experts)
         };
-        let expert_ram = BoundedRamPool::new(ram_cap);
+        if total_moe_experts > 0 && vram_slots == 0 {
+            return Err(format!(
+                "no VRAM remains for one routed-expert slot ({} bytes) after reserving the trunk working set; increase the VRAM budget",
+                slot_bytes.max(256)
+            ));
+        }
+        let mut expert_vram = VramExpertPool::new(ctx, vram_slots, slot_bytes.max(256))?;
 
         let mut preloaded = 0usize;
         'outer: for (li, l) in layers.iter().enumerate() {
@@ -1196,7 +1633,10 @@ impl<'a> BailingMoe3Runner<'a> {
                     if preloaded >= vram_slots {
                         break 'outer;
                     }
-                    let tot = disk.down_slot_off + disk.down_exp_bytes;
+                    let tot = disk
+                        .down_slot_off
+                        .checked_add(disk.down_exp_bytes)
+                        .ok_or_else(|| "Ling routed expert payload size overflow".to_string())?;
                     expert_vram.insert_with((li as u32, e as u32), tot, false, |dst| {
                         read_expert_blob(&readers, disk, e, dst)
                     })?;
@@ -1206,54 +1646,73 @@ impl<'a> BailingMoe3Runner<'a> {
         }
         ctx.sync_dma()?;
 
-        let ones_head = ctx.upload_vec_f32(&vec![1.0f32; cfg.n_head])?;
+        weights.finalize(vram_budget_bytes, ram_cap_bytes)?;
+        weights.bind_resident(&mut output_norm);
+        weights.bind_resident(&mut output.buf);
+        for l in &mut layers {
+            bind_ling_layer(l, Some(&weights), 0);
+        }
+
+        // Trunk pinned packs and expert-pool staging are included in RSS now. Only the
+        // remainder, after the shared headroom reserve, is available to routed-expert RAM.
+        let ram_cap = if vram_slots >= total_moe_experts {
+            0
+        } else {
+            ram_cap_bytes
+                .saturating_sub(lmx_core::try_current_rss_bytes()?)
+                .saturating_sub(ram_headroom_bytes(ram_cap_bytes))
+        };
+        let expert_ram = BoundedRamPool::new(ram_cap);
 
         Ok(Self {
-            x: ctx.alloc(cfg.n_embd * 4)?,
-            normed: ctx.alloc(cfg.n_embd * 4)?,
-            q_raw: ctx.alloc(d_inner * 4)?,
-            k_raw: ctx.alloc(d_inner * 4)?,
-            v_raw: ctx.alloc(d_inner * 4)?,
-            q_conv: ctx.alloc(d_inner * 4)?,
-            k_conv: ctx.alloc(d_inner * 4)?,
-            v_conv: ctx.alloc(d_inner * 4)?,
-            gate_raw: ctx.alloc(d_inner * 4)?,
-            gate: ctx.alloc(d_inner * 4)?,
-            beta: ctx.alloc(n_head * 4)?,
-            kda_out: ctx.alloc(d_inner * 4)?,
-            out_gate: ctx.alloc(d_inner * 4)?,
-            proj: ctx.alloc(cfg.n_embd * 4)?,
-            ffn_inp: ctx.alloc(cfg.n_embd * 4)?,
-            g_buf: ctx.alloc(max_ff * 4)?,
-            u_buf: ctx.alloc(max_ff * 4)?,
-            o_buf: ctx.alloc(cfg.n_embd * 4)?,
-            acc: ctx.alloc(cfg.n_embd * 4)?,
-            shared_out: ctx.alloc(cfg.n_embd * 4)?,
-            logits: ctx.alloc(cfg.vocab * 4)?,
-            argmax_out: ctx.alloc(4)?,
-            router_logits_gpu: ctx.alloc(cfg.n_expert * 4)?,
-            router_logits: vec![0.0f32; cfg.n_expert],
-            emb_raw: vec![0u8; emb_rb],
-            emb_f32: vec![0.0f32; cfg.n_embd],
+            x,
+            normed,
+            q_raw,
+            k_raw,
+            v_raw,
+            q_conv,
+            k_conv,
+            v_conv,
+            gate_raw,
+            gate,
+            beta,
+            kda_out,
+            out_gate,
+            proj,
+            ffn_inp,
+            g_buf,
+            u_buf,
+            o_buf,
+            acc,
+            shared_out,
+            logits,
+            argmax_out,
+            router_logits_gpu,
+            router_logits,
+            router_bias,
+            emb_raw,
+            emb_f32,
             ones_head,
-            mla_q_lora: ctx.alloc(cfg.q_lora_rank.max(1) * 4)?,
-            mla_q_full: ctx.alloc(cfg.n_head * cfg.qk_head_dim() * 4)?,
-            mla_q_nope: ctx.alloc(cfg.n_head * cfg.qk_nope_head_dim * 4)?,
-            mla_q_abs: ctx.alloc(cfg.n_head * cfg.kv_lora_rank * 4)?,
-            mla_q_eff: ctx.alloc(cfg.n_head * (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * 4)?,
-            mla_kv_all: ctx.alloc((cfg.kv_lora_rank + cfg.qk_rope_head_dim) * 4)?,
-            mla_attn_out: ctx.alloc(cfg.n_head * cfg.kv_lora_rank * 4)?,
-            mla_v_up: ctx.alloc(cfg.n_head * cfg.v_head_dim * 4)?,
-            mla_gate: ctx.alloc(cfg.n_head * 4)?,
-            idx_k: ctx.alloc(cfg.indexer_head_dim.max(1) * 4)?,
-            idx_gate: ctx.alloc(cfg.indexer_head_dim.max(1) * 4)?,
-            idx_query: ctx.alloc((cfg.indexer_n_head * cfg.indexer_head_dim).max(1) * 4)?,
-            idx_weights: ctx.alloc(cfg.indexer_n_head.max(1) * 4)?,
-            idx_mask: ctx.alloc(cfg.max_ctx * 4)?,
-            idx_query_host: vec![0.0; (cfg.indexer_n_head * cfg.indexer_head_dim).max(1)],
-            idx_weights_host: vec![0.0; cfg.indexer_n_head.max(1)],
-            idx_pooled_host: vec![0.0; cfg.max_ctx.div_ceil(cfg.indexer_kpool.max(1)) * cfg.indexer_head_dim.max(1)],
-            idx_mask_host: vec![0.0; cfg.max_ctx],
+            mla_q_lora,
+            mla_q_full,
+            mla_q_nope,
+            mla_q_abs,
+            mla_q_eff,
+            mla_kv_all,
+            mla_attn_out,
+            mla_v_up,
+            mla_gate,
+            idx_k,
+            idx_gate,
+            idx_query,
+            idx_weights,
+            idx_mask,
+            idx_query_host,
+            idx_weights_host,
+            idx_pooled_host,
+            idx_scores_host,
+            idx_order_host,
+            idx_mask_host,
             kv_quant,
             cfg,
             ctx,
@@ -1263,6 +1722,7 @@ impl<'a> BailingMoe3Runner<'a> {
             output_norm,
             output,
             layers,
+            weights,
             expert_vram,
             expert_ram,
             total_moe_experts,
@@ -1302,6 +1762,39 @@ impl<'a> BailingMoe3Runner<'a> {
         self.expert_ram.stats()
     }
 
+    fn resolve_layer(&mut self, index: usize) -> Result<(), String> {
+        let key = self.layers[index].pack;
+        let base = self.weights.resolve_pack(key)?;
+        bind_ling_layer(&mut self.layers[index], None, base);
+        Ok(())
+    }
+
+    fn resolve_output(&mut self) -> Result<(), String> {
+        let key = self
+            .output
+            .buf
+            .pack_key()
+            .ok_or_else(|| "Ling output weight is not pack-managed".to_string())?;
+        let base = self.weights.resolve_pack(key)?;
+        self.output_norm.bind(base);
+        self.output.buf.bind(base);
+        Ok(())
+    }
+
+    pub fn weight_placement(&self) -> PlacementReport {
+        self.weights.placement()
+    }
+
+    pub fn weight_stats(&self) -> WeightStreamStats {
+        self.weights.stats()
+    }
+
+    pub fn reset_weight_stats(&mut self) {
+        self.weights.reset_stats();
+        self.expert_vram.reset_stats();
+        self.expert_ram.reset_stats();
+    }
+
     pub fn step(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<(), String> {
         if pos >= self.cfg.max_ctx {
             return Err(format!("context limit {} reached", self.cfg.max_ctx));
@@ -1334,6 +1827,8 @@ impl<'a> BailingMoe3Runner<'a> {
         let eps = self.cfg.rms_eps;
 
         for li in 0..self.cfg.n_layer {
+            // Resolve and rebind the complete layer before reading any packed norm or weight.
+            self.resolve_layer(li)?;
             let l = &self.layers[li];
 
             // === Mixer ===
@@ -1674,32 +2169,69 @@ impl<'a> BailingMoe3Runner<'a> {
                             let n_complete = seq_len / kpool;
                             let top_k_blocks = self.cfg.indexer_top_k / kpool;
 
-                            // Download query, weights, and pooled keys for CPU selection
-                            let q_vec = self.ctx.download_vec_f32(&self.idx_query, idx_heads * idx_dim)?;
-                            self.idx_query_host[..q_vec.len()].copy_from_slice(&q_vec);
-                            let w_vec = self.ctx.download_vec_f32(&self.idx_weights, idx_heads)?;
-                            self.idx_weights_host[..w_vec.len()].copy_from_slice(&w_vec);
-                            let pooled_len = n_complete * idx_dim;
-                            let p_vec = self.ctx.download_vec_f32(&m.idx_pooled, pooled_len)?;
-                            self.idx_pooled_host.resize(pooled_len, 0.0);
-                            self.idx_pooled_host[..p_vec.len()].copy_from_slice(&p_vec);
+                            // Download directly into load-accounted host scratch. No
+                            // query/pooled/mask temporary Vec is created at long context.
+                            let query_len = checked_product(
+                                &[idx_heads, idx_dim],
+                                "Ling indexer query download",
+                            )?;
+                            let pooled_len = checked_product(
+                                &[n_complete, idx_dim],
+                                "Ling pooled indexer download",
+                            )?;
+                            download_f32_into(
+                                self.ctx,
+                                &self.idx_query,
+                                &mut self.idx_query_host,
+                                query_len,
+                                "Ling indexer query download",
+                            )?;
+                            download_f32_into(
+                                self.ctx,
+                                &self.idx_weights,
+                                &mut self.idx_weights_host,
+                                idx_heads,
+                                "Ling indexer weight download",
+                            )?;
+                            download_f32_into(
+                                self.ctx,
+                                &m.idx_pooled,
+                                &mut self.idx_pooled_host,
+                                pooled_len,
+                                "Ling pooled indexer download",
+                            )?;
+                            if n_complete > self.idx_scores_host.len()
+                                || n_complete > self.idx_order_host.len()
+                                || seq_len > self.idx_mask_host.len()
+                            {
+                                return Err("Ling CSA host scratch is smaller than the active sequence".into());
+                            }
 
-                            // Compute block scores and build mask on CPU
-                            let scores = lmx_core::math::csa_block_scores(
-                                &self.idx_query_host[..idx_heads * idx_dim],
+                            // Compute scores, sort the reusable order prefix, and build the
+                            // explicit keep/drop mask entirely in caller-owned scratch.
+                            lmx_core::math::csa_block_scores_into(
+                                &self.idx_query_host[..query_len],
                                 &self.idx_pooled_host[..pooled_len],
                                 &self.idx_weights_host[..idx_heads],
-                                idx_heads, idx_dim, n_complete,
+                                idx_heads,
+                                idx_dim,
+                                n_complete,
+                                &mut self.idx_scores_host,
                             );
-                            let mask = lmx_core::math::csa_build_mask(
-                                &scores, seq_len, kpool, top_k_blocks,
+                            lmx_core::math::csa_build_mask_into(
+                                &self.idx_scores_host[..n_complete],
+                                seq_len,
+                                kpool,
+                                top_k_blocks,
+                                &mut self.idx_mask_host,
+                                &mut self.idx_order_host,
                             );
-                            self.idx_mask_host[..seq_len].copy_from_slice(&mask);
-                            // Upload mask to GPU
+                            // Upload mask to GPU directly from the reusable host slice.
+                            let mask_byte_len = f32_bytes(seq_len, "Ling CSA mask upload")?;
                             let mask_bytes = unsafe {
                                 std::slice::from_raw_parts(
                                     self.idx_mask_host.as_ptr() as *const u8,
-                                    seq_len * 4,
+                                    mask_byte_len,
                                 )
                             };
                             self.ctx.upload_sync(self.idx_mask.ptr, mask_bytes)?;
@@ -1851,9 +2383,24 @@ impl<'a> BailingMoe3Runner<'a> {
                     };
                     self.ctx
                         .download_sync(rl_bytes, self.router_logits_gpu.ptr)?;
+                    // The bias is host-pack metadata, not a resident whole-tensor Vec. Fill the
+                    // reusable bounded scratch immediately before selection-only routing.
+                    let bias = exp_bias_cpu.clone();
+                    if bias.elems() != self.cfg.n_expert {
+                        return Err(format!(
+                            "Ling router bias has {} elements, expected {}",
+                            bias.elems(),
+                            self.cfg.n_expert
+                        ));
+                    }
+                    let mut bias_offset = 0usize;
+                    for dst in self.router_bias.chunks_mut(HOST_READ_ELEMS) {
+                        self.weights.read_host(&bias, bias_offset, dst)?;
+                        bias_offset += dst.len();
+                    }
                     let sel = route_topk_group_limited(
                         &self.router_logits,
-                        Some(exp_bias_cpu),
+                        Some(self.router_bias.as_slice()),
                         self.cfg.n_used,
                         self.cfg.n_group,
                         self.cfg.topk_group,
@@ -1911,7 +2458,7 @@ impl<'a> BailingMoe3Runner<'a> {
                             };
                             if let Some(cached) = self.expert_ram.get(ck) {
                                 self.expert_vram.insert_bytes(key, cached, false, true)?
-                            } else if self.expert_ram.stats().cap_bytes >= tot as u64 {
+                            } else if self.expert_ram.can_insert(ck, tot) {
                                 let mut host = vec![0u8; tot];
                                 read_expert_blob(&self.readers, disk, eid, &mut host)?;
                                 let p = self.expert_vram.insert_bytes(key, &host, false, true)?;
@@ -1981,6 +2528,8 @@ impl<'a> BailingMoe3Runner<'a> {
         }
 
         if compute_logits {
+            // The output norm and matrix share one pack; resolve before the entire output block.
+            self.resolve_output()?;
             self.kernels.rmsnorm_f32(
                 self.normed.ptr,
                 self.x.ptr,
@@ -2015,5 +2564,45 @@ impl<'a> BailingMoe3Runner<'a> {
 
     pub fn download_logits(&self) -> Result<Vec<f32>, String> {
         self.ctx.download_vec_f32(&self.logits, self.cfg.vocab)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ling_checked_context_allocations_reject_overflow() {
+        assert_eq!(
+            checked_product(&[8192, 576], "test KV cache").unwrap(),
+            4_718_592
+        );
+        assert!(checked_product(&[usize::MAX, 2], "test overflow").is_err());
+        assert!(f32_bytes(usize::MAX, "test bytes").is_err());
+        assert_eq!(checked_div_ceil(2051, 4, "test pool").unwrap(), 513);
+        assert_eq!(checked_div_ceil(2052, 4, "test pool").unwrap(), 513);
+        assert_eq!(checked_div_ceil(2053, 4, "test pool").unwrap(), 514);
+        assert!(checked_div_ceil(usize::MAX, 4, "test overflow").is_err());
+        assert!(checked_div_ceil(1, 0, "test zero divisor").is_err());
+    }
+
+    #[test]
+    fn ling_direct_io_slot_alignment_is_exact_and_checked() {
+        assert_eq!(align_256(0, "test slot").unwrap(), 0);
+        assert_eq!(align_256(1, "test slot").unwrap(), 256);
+        assert_eq!(align_256(256, "test slot").unwrap(), 256);
+        assert_eq!(align_256(257, "test slot").unwrap(), 512);
+        assert!(align_256(usize::MAX, "test overflow").is_err());
+    }
+
+    #[test]
+    fn ling_host_scratch_has_a_fixed_reusable_size() {
+        let mut scratch = host_f32_vec(512, "test router bias").unwrap();
+        assert_eq!(scratch.len(), 512);
+        scratch.fill(3.0);
+        assert!(scratch.iter().all(|v| *v == 3.0));
+        scratch.fill(0.0);
+        assert!(scratch.iter().all(|v| *v == 0.0));
+        assert!(host_f32_vec(usize::MAX, "test overflow").is_err());
     }
 }

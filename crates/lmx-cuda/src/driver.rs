@@ -3,6 +3,7 @@
 
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::io::Write;
 use std::ptr;
 
 pub type CuResult = c_int;
@@ -223,6 +224,13 @@ pub struct CudaContext {
 unsafe impl Send for CudaContext {}
 unsafe impl Sync for CudaContext {}
 
+fn validate_mem_info(free: usize, total: usize) -> Result<(u64, u64), String> {
+    if total == 0 || free > total {
+        return Err(format!("cuMemGetInfo returned invalid memory information (free={free}, total={total})"));
+    }
+    Ok((free as u64, total as u64))
+}
+
 impl CudaContext {
     pub fn new(device_index: i32) -> Result<Self, String> {
         let api = CudaApi::load()?;
@@ -308,11 +316,23 @@ impl CudaContext {
         self.api.check(unsafe { (self.api.cuCtxSetCurrent)(self.ctx) }, "cuCtxSetCurrent")
     }
 
-    pub fn mem_info(&self) -> (u64, u64) {
-        let _ = self.make_current();
+    /// Return actual device memory information, propagating context and driver failures.
+    /// Budget and placement code must use this fallible API rather than treating a failed
+    /// probe as zero usage or zero free memory.
+    pub fn try_mem_info(&self) -> Result<(u64, u64), String> {
+        self.make_current()?;
         let (mut free, mut total) = (0usize, 0usize);
-        unsafe { (self.api.cuMemGetInfo_v2)(&mut free, &mut total) };
-        (free as u64, total as u64)
+        self.api
+            .check(unsafe { (self.api.cuMemGetInfo_v2)(&mut free, &mut total) }, "cuMemGetInfo")?;
+        validate_mem_info(free, total)
+    }
+
+    /// Compatibility wrapper for parent-owned display call sites that have not migrated yet.
+    /// It fails loudly instead of silently turning a probe failure into `(0, 0)`. New
+    /// enforcement code must call `try_mem_info` and propagate the error.
+    pub fn mem_info(&self) -> (u64, u64) {
+        self.try_mem_info()
+            .unwrap_or_else(|e| panic!("CUDA VRAM probe unavailable: {e}"))
     }
 
     pub fn alloc(&self, bytes: usize) -> Result<GpuBuf<'_>, String> {
@@ -399,6 +419,30 @@ impl CudaContext {
 
     pub fn sync_dma(&self) -> Result<(), String> {
         self.api.check(unsafe { (self.api.cuStreamSynchronize)(self.dma_stream) }, "sync_dma")
+    }
+
+    /// Fail-closed synchronization for owners whose fields release CUDA allocations after `Drop`.
+    /// A `Drop` implementation cannot propagate an error, and panicking would still unwind into
+    /// those field destructors. Abort instead if either sync fails, so no buffer is freed while
+    /// queued work may still reference it.
+    pub fn sync_before_drop(&self) {
+        let current = self.make_current();
+        let compute = self.sync_compute();
+        let dma = self.sync_dma();
+        let failed = current.is_err() || compute.is_err() || dma.is_err();
+        let mut stderr = std::io::stderr().lock();
+        if let Err(e) = current {
+            let _ = writeln!(stderr, "fatal: CUDA context activation failed during destruction: {e}");
+        }
+        if let Err(e) = compute {
+            let _ = writeln!(stderr, "fatal: compute-stream synchronization failed during destruction: {e}");
+        }
+        if let Err(e) = dma {
+            let _ = writeln!(stderr, "fatal: DMA-stream synchronization failed during destruction: {e}");
+        }
+        if failed {
+            std::process::abort();
+        }
     }
 
     pub fn create_event(&self, disable_timing: bool) -> Result<CuEvent, String> {
@@ -575,6 +619,9 @@ impl CudaContext {
 
 impl Drop for CudaContext {
     fn drop(&mut self) {
+        // Context destruction must not race work that still references its streams or buffers.
+        // Abort before destroying anything if activation or either stream sync fails.
+        self.sync_before_drop();
         unsafe {
             if !self.compute_stream.is_null() {
                 (self.api.cuStreamDestroy_v2)(self.compute_stream);
@@ -698,5 +745,17 @@ impl<'a> Drop for CudaGraph<'a> {
             }
             self.exec = ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_mem_info;
+
+    #[test]
+    fn invalid_vram_probe_results_are_errors_not_zero_usage() {
+        assert_eq!(validate_mem_info(4096, 8192).unwrap(), (4096, 8192));
+        assert!(validate_mem_info(0, 0).is_err());
+        assert!(validate_mem_info(8193, 8192).is_err());
     }
 }

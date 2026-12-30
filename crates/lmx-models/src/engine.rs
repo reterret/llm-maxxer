@@ -8,7 +8,7 @@ use crate::nemochonk::NemoRunner;
 use crate::qwen4exp::Qwen4Runner;
 use crate::sampler::{repeat_penalty_pairs, Sampler, SamplerConfig, REPEAT_PENALTY_WINDOW};
 use crate::weight_stream::ram_headroom_bytes;
-use lmx_core::planner::{current_rss_bytes, peak_rss_bytes, try_current_rss_bytes};
+use lmx_core::planner::{try_current_rss_bytes, try_peak_rss_bytes};
 use lmx_core::KvQuant;
 use lmx_cuda::{CudaContext, GpuBuf, GpuKernels};
 use lmx_io::{DirectFileReader, GgufFile, Tokenizer};
@@ -100,6 +100,14 @@ pub struct Engine<'a> {
     kv_tokens: Vec<u32>,
 }
 
+impl<'a> Drop for Engine<'a> {
+    fn drop(&mut self) {
+        // Engine owns repeat_pairs in addition to the runner. Synchronize before any field drops,
+        // independently of field declaration order and of each runner's own destruction guard.
+        self.ctx.sync_before_drop();
+    }
+}
+
 impl<'a> Engine<'a> {
     pub fn load(
         ctx: &'a CudaContext,
@@ -157,7 +165,7 @@ impl<'a> Engine<'a> {
         };
 
         let repeat_pairs = ctx.alloc(REPEAT_PENALTY_WINDOW * 8)?;
-        let (free_vram, total_vram) = ctx.mem_info();
+        let (free_vram, total_vram) = ctx.try_mem_info()?;
         let used_vram = total_vram.saturating_sub(free_vram);
         let rss = try_current_rss_bytes()?;
         let ram_headroom = ram_headroom_bytes(ram_cap);
@@ -169,9 +177,20 @@ impl<'a> Engine<'a> {
     }
 
     pub fn summary(&self) -> String {
-        let (free_v, tot_v) = self.ctx.mem_info();
-        let used_mb = (tot_v.saturating_sub(free_v)) as f64 / (1024.0 * 1024.0);
-        let rss_mb = current_rss_bytes() as f64 / (1024.0 * 1024.0);
+        // This display-only API cannot return Result. Never render a failed probe as zero;
+        // enforcement paths use try_mem_info/try_current_rss_bytes and propagate failures.
+        let vram_label = match self.ctx.try_mem_info() {
+            Ok((free_v, tot_v)) => format!(
+                "VRAM {:.0}/{:.0} MiB",
+                tot_v.saturating_sub(free_v) as f64 / (1024.0 * 1024.0),
+                tot_v as f64 / (1024.0 * 1024.0)
+            ),
+            Err(e) => format!("VRAM unavailable ({e})"),
+        };
+        let rss_label = match try_current_rss_bytes() {
+            Ok(rss) => format!("Host RSS {:.1} MiB (cap {} MiB)", rss as f64 / (1024.0 * 1024.0), self.opts.ram_cap_mb),
+            Err(e) => format!("Host RSS unavailable ({e}; cap {} MiB)", self.opts.ram_cap_mb),
+        };
         let mode = match &self.runner {
             Runner::Dense(d) => format!("Dense ({} phys x {} loops = {} logical layers; {})", d.cfg.n_phys, d.cfg.n_loops, d.cfg.n_logical(), d.weight_placement().summary()),
             Runner::MuseGlimmer(m) => format!("Muse Glimmer ({}L, SWA={}, Direct-NVMe={}; {})", m.cfg.n_layer, m.cfg.swa_window, self.unbuffered, m.weight_placement().summary()),
@@ -193,7 +212,7 @@ impl<'a> Engine<'a> {
             Runner::BailingMoe3(_) => "MLA/indexer=F32 (KV option not applied)".to_string(),
             _ => self.opts.kv_quant.label().to_string(),
         };
-        format!("{} | {} | KV={} | VRAM {:.0}/{:.0} MiB | Host RSS {:.1} MiB (cap {} MiB)", self.gguf.model_name(), mode, kv_label, used_mb, tot_v as f64 / (1024.0 * 1024.0), rss_mb, self.opts.ram_cap_mb)
+        format!("{} | {} | KV={} | {} | {}", self.gguf.model_name(), mode, kv_label, vram_label, rss_label)
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
@@ -427,7 +446,9 @@ impl<'a> Engine<'a> {
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         self.kv_tokens = kv;
 
-        let (free_v, tot_v) = self.ctx.mem_info();
+        let (free_v, tot_v) = self.ctx.try_mem_info()?;
+        let rss_bytes = try_current_rss_bytes()?;
+        let peak_rss_bytes = try_peak_rss_bytes()?;
         let (v_hits, v_misses, r_hits) = match &self.runner {
             Runner::Dense(_) | Runner::MuseGlimmer(_) => (0, 0, 0),
             Runner::Nemo(n) => {
@@ -501,8 +522,8 @@ impl<'a> Engine<'a> {
             },
             vram_used_mb: (tot_v.saturating_sub(free_v)) as f64 / (1024.0 * 1024.0),
             vram_total_mb: (tot_v as f64) / (1024.0 * 1024.0),
-            rss_mb: (current_rss_bytes() as f64) / (1024.0 * 1024.0),
-            peak_rss_mb: (peak_rss_bytes() as f64) / (1024.0 * 1024.0),
+            rss_mb: (rss_bytes as f64) / (1024.0 * 1024.0),
+            peak_rss_mb: (peak_rss_bytes as f64) / (1024.0 * 1024.0),
             ram_cap_mb: self.opts.ram_cap_mb as f64,
             expert_vram_hits: v_hits,
             expert_vram_misses: v_misses,

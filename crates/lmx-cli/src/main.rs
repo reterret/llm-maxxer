@@ -1,7 +1,7 @@
 //! LLM Maxxer CLI: Big models. Tiny RAM. Pure Rust.
 
 use lmx_core::math::{apply_rope_head, l2_norm_inplace, relu_sqr, rmsnorm, sigmoid, silu, softmax_inplace, softplus};
-use lmx_core::planner::{current_rss_bytes, format_bytes, peak_rss_bytes, system_ram_bytes, MemoryTierPlan, TierConfig};
+use lmx_core::planner::{format_bytes, system_ram_bytes, try_current_rss_bytes, try_peak_rss_bytes, MemoryTierPlan, TierConfig};
 use lmx_core::quant::{dot_quant_f32, f16_to_f32, f32_to_f16};
 use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{run_gpu_benchmarks, CudaContext, GpuKernels};
@@ -13,6 +13,14 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Instant;
 
 const TAGLINE: &str = "Big models. Tiny RAM. Pure Rust.";
+
+fn display_byte_probe(probe: Result<u64, String>) -> String {
+    probe.map(format_bytes).unwrap_or_else(|_| "unavailable".to_string())
+}
+
+fn probe_mb(probe: Result<u64, String>) -> Option<f64> {
+    probe.ok().map(|bytes| bytes as f64 / (1024.0 * 1024.0))
+}
 
 fn print_help() {
     println!(
@@ -74,7 +82,7 @@ fn cmd_doctor(device: i32) -> Result<(), String> {
         "Host RAM : {} total | {} available | RSS now: {}",
         format_bytes(tot_ram),
         format_bytes(avail_ram),
-        format_bytes(current_rss_bytes())
+        display_byte_probe(try_current_rss_bytes())
     );
     let ctx = CudaContext::new(device)?;
     let info = &ctx.info;
@@ -97,7 +105,10 @@ fn cmd_doctor(device: i32) -> Result<(), String> {
     }
     let t0 = Instant::now();
     let _k = GpuKernels::compile(&ctx)?;
-    println!("PTX JIT  : 121 clean-room kernels compiled in {:.1} ms (zero nvcc!)", t0.elapsed().as_secs_f64() * 1000.0);
+    let kernel_count = lmx_cuda::ptx::build_ptx_source(info.sm_major, info.sm_minor)
+        .matches(".visible .entry")
+        .count();
+    println!("PTX JIT  : {kernel_count} clean-room kernels compiled in {:.1} ms (zero nvcc!)", t0.elapsed().as_secs_f64() * 1000.0);
     Ok(())
 }
 
@@ -220,7 +231,7 @@ fn cmd_inspect(path: &str, vram_mb: u64, ram_cap_mb: u64) -> Result<(), String> 
     println!("  -> Expert RAM : {} experts ({})", plan.ram_expert_slots, format_bytes(plan.ram_expert_bytes));
     println!("  -> Expert NVMe: {} experts ({})", plan.nvme_only_experts, format_bytes(plan.nvme_only_bytes));
     println!("  Mode          : {}", if plan.full_vram() { "FULL VRAM (idealized estimate)" } else { "TIERED VRAM + PINNED RAM + DIRECT-NVME STREAM (idealized estimate)" });
-    println!("Inspector RSS : {}", format_bytes(current_rss_bytes()));
+    println!("Inspector RSS : {}", display_byte_probe(try_current_rss_bytes()));
     Ok(())
 }
 
@@ -1217,8 +1228,8 @@ fn cmd_serve(engine: &mut Engine, host: &str, port: u16) -> Result<(), String> {
                 &mut stream,
                 "200 OK",
                 &json!({
-                    "rss_mb": current_rss_bytes() as f64 / (1024.0 * 1024.0),
-                    "peak_rss_mb": peak_rss_bytes() as f64 / (1024.0 * 1024.0),
+                    "rss_mb": probe_mb(try_current_rss_bytes()),
+                    "peak_rss_mb": probe_mb(try_peak_rss_bytes()),
                     "last_gen": last_stats
                 }),
             );

@@ -7,8 +7,8 @@
 //! - Sparse SwiGLU MoE (softmax + normalized top-k + sigmoid-gated shared expert) with 3-tier SSD streaming!
 
 use crate::dense::{register_tensor_to_gpu, GpuWeight};
-use crate::weight_stream::{available_vram, ram_headroom_bytes, HostWeight, PackKey, PlacementReport, WeightBuf, WeightStore, WeightStreamStats};
-use lmx_core::math::{route_topk, sigmoid, silu, softplus};
+use crate::weight_stream::{try_available_vram, ram_headroom_bytes, HostWeight, PackKey, PlacementReport, WeightBuf, WeightStore, WeightStreamStats};
+use lmx_core::math::{sigmoid, silu, softmax_inplace, softplus};
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{CudaContext, GpuBuf, GpuKernels, VramExpertPool, VramPoolStats};
@@ -139,6 +139,155 @@ impl Qwen4Config {
 
 const HOST_SCRATCH_ELEMS: usize = 16 * 1024;
 
+/// Fixed-capacity PLE token window. All storage is allocated and touched before weight
+/// finalization; pushing never grows the allocation and only the latest `ple_ngram` tokens remain.
+struct TokenHistory {
+    tokens: Vec<u32>,
+    len: usize,
+}
+
+impl TokenHistory {
+    fn new(capacity: usize, eos: u32) -> Self {
+        Self { tokens: vec![eos; capacity], len: 0 }
+    }
+
+    fn push(&mut self, token: u32) -> Result<(), String> {
+        if self.tokens.is_empty() {
+            return Err("PLE token history has zero capacity".into());
+        }
+        if self.len < self.tokens.len() {
+            self.tokens[self.len] = token;
+            self.len += 1;
+        } else {
+            self.tokens.copy_within(1.., 0);
+            let last = self.tokens.len() - 1;
+            self.tokens[last] = token;
+        }
+        Ok(())
+    }
+
+    fn back(&self, back: usize) -> Option<u32> {
+        if back < self.len { Some(self.tokens[self.len - 1 - back]) } else { None }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+/// Reusable HC temporary storage. `inject_len` preserves the old empty-inject representation for
+/// blocks without an inject projection while layer blocks retain exactly `hc` entries.
+struct HcWorkspace {
+    xn: Vec<f32>,
+    lo: Vec<f32>,
+    mixed: Vec<f32>,
+    inject: Vec<f32>,
+    inject_len: usize,
+}
+
+impl HcWorkspace {
+    fn new(hc_dim: usize, max_low_rank: usize, n_embd: usize, hc: usize) -> Self {
+        Self {
+            xn: vec![0.0; hc_dim],
+            lo: vec![0.0; max_low_rank],
+            mixed: vec![0.0; n_embd],
+            inject: vec![0.0; hc],
+            inject_len: 0,
+        }
+    }
+
+    fn inject_slice(&self) -> &[f32] {
+        &self.inject[..self.inject_len]
+    }
+}
+
+/// All simultaneous PLE temporaries, allocated and zero-touched before RSS finalization.
+struct PleWorkspace {
+    raw_row: Vec<u8>,
+    emb: Vec<f32>,
+    ctx_toks: Vec<u64>,
+    key: Vec<f32>,
+    val: Vec<f32>,
+    kn: Vec<f32>,
+    qn: Vec<f32>,
+    gated: Vec<f32>,
+    normed: Vec<f32>,
+    conv_out: Vec<f32>,
+}
+
+impl PleWorkspace {
+    fn new(cfg: &Qwen4Config, raw_row_bytes: usize, hc_dim: usize, n_embd: usize) -> Result<Self, String> {
+        let emb_elems = cfg.ple_heads.checked_mul(cfg.ple_dim).ok_or_else(|| "PLE embedding workspace size overflow".to_string())?;
+        Ok(Self {
+            raw_row: vec![0u8; raw_row_bytes],
+            emb: vec![0.0; emb_elems],
+            ctx_toks: vec![cfg.ple_eos as u64; cfg.ple_ngram],
+            key: vec![0.0; hc_dim],
+            val: vec![0.0; n_embd],
+            kn: vec![0.0; hc_dim],
+            qn: vec![0.0; hc_dim],
+            gated: vec![0.0; hc_dim],
+            normed: vec![0.0; hc_dim],
+            conv_out: vec![0.0; hc_dim],
+        })
+    }
+}
+
+/// Allocation-free equivalent of Qwen4's `route_topk(..., None, true, k, false, true, scale)`
+/// call (softmax gating). Capacities are checked so a valid step cannot silently grow host RAM.
+struct RouteWorkspace {
+    probs: Vec<f32>,
+    cands: Vec<(usize, f32, f32)>,
+    selected: Vec<(usize, f32)>,
+}
+
+impl RouteWorkspace {
+    fn new(n: usize, k: usize) -> Self {
+        let mut cands = vec![(0usize, 0.0f32, 0.0f32); n];
+        cands.clear();
+        let mut selected = vec![(0usize, 0.0f32); k.min(n)];
+        selected.clear();
+        Self { probs: vec![0.0; n], cands, selected }
+    }
+}
+
+fn route_softmax_topk_into(logits: &[f32], k: usize, scale: f32, ws: &mut RouteWorkspace) -> Result<(), String> {
+    let n = logits.len();
+    let k = k.min(n);
+    if ws.probs.len() != n || ws.cands.capacity() < n || ws.selected.capacity() < k {
+        return Err("Qwen4 router workspace was not preallocated for the model dimensions".into());
+    }
+    for i in 0..n {
+        ws.probs[i] = logits[i];
+    }
+    softmax_inplace(&mut ws.probs);
+    ws.cands.clear();
+    for i in 0..n {
+        ws.cands.push((i, ws.probs[i], ws.probs[i]));
+    }
+    ws.cands.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    ws.cands.truncate(k);
+    let sum = ws.cands.iter().map(|c| c.2).sum::<f32>().max(1e-20);
+    ws.selected.clear();
+    for &(idx, _, w) in ws.cands.iter() {
+        ws.selected.push((idx, (w / sum) * scale));
+    }
+    Ok(())
+}
+
+fn download_f32_into(ctx: &CudaContext, buf: &GpuBuf<'_>, count: usize, out: &mut [f32]) -> Result<(), String> {
+    if out.len() < count {
+        return Err(format!("download workspace has {} elements but {count} are required", out.len()));
+    }
+    let bytes_len = count.checked_mul(4).ok_or_else(|| "download byte size overflow".to_string())?;
+    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, bytes_len) };
+    ctx.download_sync(bytes, buf.ptr)
+}
+
 fn host_dot(store: &mut WeightStore<'_>, weight: &HostWeight, offset: usize, input: &[f32], scratch: &mut [f32]) -> Result<f32, String> {
     if scratch.is_empty() {
         return Err("host weight scratch is empty".into());
@@ -224,47 +373,54 @@ impl HcBlock {
         Ok(Self { norm, down, up, inject })
     }
 
-    fn mix(&self, store: &mut WeightStore<'_>, scratch: &mut [f32], x: &[f32], hc: usize, n_embd: usize, eps: f32) -> Result<(Vec<f32>, Vec<f32>), String> {
-        let hc_dim = hc.checked_mul(n_embd).ok_or_else(|| "HC dimension overflow".to_string())?;
-        if x.len() < hc_dim || self.norm.elems() < hc_dim || hc_dim == 0 {
-            return Err("invalid HC input or norm size".into());
-        }
-        let mut xn = vec![0.0f32; hc_dim];
-        for c in 0..hc {
-            let s = c * n_embd;
-            host_rmsnorm(store, &self.norm, s, &x[s..s + n_embd], eps, &mut xn[s..s + n_embd], scratch)?;
-        }
-        if self.down.elems() % hc_dim != 0 {
+    fn low_rank(&self, hc_dim: usize) -> Result<usize, String> {
+        if hc_dim == 0 || self.down.elems() % hc_dim != 0 {
             return Err("HC down projection has an invalid row layout".into());
         }
         let lr = self.down.elems() / hc_dim;
         if self.up.elems() != hc_dim.saturating_mul(lr) {
             return Err("HC up projection has an invalid row layout".into());
         }
-        let mut lo = vec![0.0f32; lr];
+        Ok(lr)
+    }
+
+    fn mix(&self, store: &mut WeightStore<'_>, scratch: &mut [f32], x: &[f32], hc: usize, n_embd: usize, eps: f32, out: &mut HcWorkspace) -> Result<(), String> {
+        let hc_dim = hc.checked_mul(n_embd).ok_or_else(|| "HC dimension overflow".to_string())?;
+        if x.len() < hc_dim || self.norm.elems() < hc_dim || hc_dim == 0 {
+            return Err("invalid HC input or norm size".into());
+        }
+        if out.xn.len() < hc_dim || out.mixed.len() < n_embd || out.inject.len() < hc {
+            return Err("HC workspace was not preallocated for the model dimensions".into());
+        }
+        out.inject_len = 0;
+        for c in 0..hc {
+            let s = c * n_embd;
+            host_rmsnorm(store, &self.norm, s, &x[s..s + n_embd], eps, &mut out.xn[s..s + n_embd], scratch)?;
+        }
+        let lr = self.low_rank(hc_dim)?;
+        if lr > out.lo.len() {
+            return Err(format!("HC low-rank workspace has {} elements but {lr} are required", out.lo.len()));
+        }
         let inv_hc = 1.0 / (hc as f32);
         for i in 0..lr {
-            let dot = host_dot(store, &self.down, i * hc_dim, &xn, scratch)?;
-            lo[i] = silu(dot * inv_hc);
+            let dot = host_dot(store, &self.down, i * hc_dim, &out.xn[..hc_dim], scratch)?;
+            out.lo[i] = silu(dot * inv_hc);
         }
-        let mut mixed = vec![0.0f32; n_embd];
+        out.mixed[..n_embd].fill(0.0);
         for j in 0..hc_dim {
-            let dot = host_dot(store, &self.up, j * lr, &lo, scratch)?;
-            mixed[j % n_embd] += xn[j] * sigmoid(dot) * inv_hc;
+            let dot = host_dot(store, &self.up, j * lr, &out.lo[..lr], scratch)?;
+            out.mixed[j % n_embd] += out.xn[j] * sigmoid(dot) * inv_hc;
         }
-        let inject_out = if let Some(ref inject) = self.inject {
+        if let Some(ref inject) = self.inject {
             if inject.elems() != hc.saturating_mul(hc_dim) {
                 return Err("HC inject projection has an invalid row layout".into());
             }
-            let mut inj = vec![0.0f32; hc];
             for c in 0..hc {
-                inj[c] = host_dot(store, inject, c * hc_dim, &xn, scratch)?;
+                out.inject[c] = host_dot(store, inject, c * hc_dim, &out.xn[..hc_dim], scratch)?;
             }
-            inj
-        } else {
-            Vec::new()
-        };
-        Ok((mixed, inject_out))
+            out.inject_len = hc;
+        }
+        Ok(())
     }
 
     fn combine(residual: &mut [f32], block_out: &[f32], inject: &[f32], hc: usize, n_embd: usize) {
@@ -328,7 +484,9 @@ pub struct Qwen4Runner<'a> {
     ple_norm_c: Option<HostWeight>,
     ple_conv1d: Option<HostWeight>,
     ple_hist: Vec<f32>,
-    token_history: Vec<u32>,
+    token_history: TokenHistory,
+    hc_workspace: HcWorkspace,
+    ple_workspace: PleWorkspace,
     hc_head: HcBlock,
     output_norm: Option<WeightBuf<'a>>,
     output: GpuWeight<'a>,
@@ -367,10 +525,20 @@ pub struct Qwen4Runner<'a> {
     tmp_q_split: Vec<f32>,
     tmp_g_split: Vec<f32>,
     host_scratch: Vec<f32>,
+    download_scratch: Vec<f32>,
+    route_workspace: RouteWorkspace,
     kv_quant: KvQuant,
     pub total_moe_experts: usize,
     pub vram_preload_experts: usize,
     weights: WeightStore<'a>,
+}
+
+impl<'a> Drop for Qwen4Runner<'a> {
+    fn drop(&mut self) {
+        // Fields drop after this guard. Finish queued work before any fixed buffer, graph, pack,
+        // or expert allocation can be released; WeightStore::drop alone would run too late.
+        self.ctx.sync_before_drop();
+    }
 }
 
 fn read_qwen4_expert(readers: &[Arc<DirectFileReader>], d: &Qwen4ExpertDisk, e: usize, dst: &mut [u8]) -> Result<(), String> {
@@ -572,7 +740,7 @@ impl<'a> Qwen4Runner<'a> {
         let reserve: u64 = 96 * 1024 * 1024 + (cfg.vocab as u64) * 4;
         let expert_demand = (total_moe_experts as u64).saturating_mul(slot_bytes.max(256) as u64);
         let trunk_streaming = weights.reserve_working_with_demand(vram_budget_bytes, expert_demand.saturating_add(reserve))?;
-        let mut avail = available_vram(ctx, vram_budget_bytes).saturating_sub(reserve);
+        let mut avail = try_available_vram(ctx, vram_budget_bytes)?.saturating_sub(reserve);
         if !trunk_streaming {
             avail = avail.saturating_sub(weights.device_bytes());
         }
@@ -580,7 +748,7 @@ impl<'a> Qwen4Runner<'a> {
         if total_moe_experts > 0 && vram_slots == 0 {
             return Err(format!("no VRAM remains for one routed-expert slot ({} bytes) after reserving the trunk working set; increase the VRAM budget", slot_bytes.max(256)));
         }
-        let mut expert_vram = VramExpertPool::new(ctx, vram_slots.max(1), slot_bytes.max(256))?;
+        let mut expert_vram = VramExpertPool::new(ctx, vram_slots, slot_bytes.max(256))?;
 
         // Assigned after weight finalization so trunk pinned packs and expert RAM share the cap.
         let expert_ram = BoundedRamPool::new(0);
@@ -598,9 +766,26 @@ impl<'a> Qwen4Runner<'a> {
         }
         ctx.sync_dma()?;
 
-        let hist_len = cfg.ple_conv_k.saturating_sub(1) * cfg.ple_ngram;
-        let hc_dim = cfg.hc_mult * cfg.n_embd;
-        let q_dim = cfg.n_head * cfg.head_dim;
+        let hist_len = cfg.ple_conv_k.saturating_sub(1).checked_mul(cfg.ple_ngram).ok_or_else(|| "PLE history size overflow".to_string())?;
+        let hc_dim = cfg.hc_mult.checked_mul(cfg.n_embd).ok_or_else(|| "HC dimension overflow".to_string())?;
+        let q_dim = cfg.n_head.checked_mul(cfg.head_dim).ok_or_else(|| "Qwen4 Q dimension overflow".to_string())?;
+        let ple_hist_elems = hist_len.checked_mul(hc_dim).ok_or_else(|| "PLE history byte size overflow".to_string())?;
+        let mut max_low_rank = hc_head.low_rank(hc_dim)?;
+        for l in &layers {
+            max_low_rank = max_low_rank.max(l.hc_attn.low_rank(hc_dim)?).max(l.hc_ffn.low_rank(hc_dim)?);
+        }
+        let ple_raw_row_bytes = match ple_info.as_ref() {
+            Some(info) => info.require_quant()?.row_bytes(cfg.ple_dim),
+            None => 0,
+        };
+        // Every reusable host workspace is allocated and zero-touched before finalize measures
+        // RSS. No valid step needs to grow these allocations or retain an unbounded token history.
+        let hc_workspace = HcWorkspace::new(hc_dim, max_low_rank, cfg.n_embd, cfg.hc_mult);
+        let ple_workspace = PleWorkspace::new(&cfg, ple_raw_row_bytes, hc_dim, cfg.n_embd)?;
+        let token_history = TokenHistory::new(cfg.ple_ngram, cfg.ple_eos);
+        let download_len = q_dim.checked_mul(2).ok_or_else(|| "Qwen4 download workspace overflow".to_string())?.max(cfg.n_embd);
+        let download_scratch = vec![0.0f32; download_len];
+        let route_workspace = RouteWorkspace::new(cfg.n_expert, cfg.n_used);
 
         let mut runner = Self {
             cur: ctx.alloc(cfg.n_embd * 4)?,
@@ -634,9 +819,13 @@ impl<'a> Qwen4Runner<'a> {
             tmp_q_split: vec![0.0f32; q_dim],
             tmp_g_split: vec![0.0f32; q_dim],
             host_scratch: vec![0.0f32; HOST_SCRATCH_ELEMS],
+            download_scratch,
+            route_workspace,
             kv_quant,
-            ple_hist: vec![0.0f32; hist_len * hc_dim],
-            token_history: Vec::new(),
+            ple_hist: vec![0.0f32; ple_hist_elems],
+            token_history,
+            hc_workspace,
+            ple_workspace,
             cfg,
             ctx,
             kernels,
@@ -722,32 +911,49 @@ impl<'a> Qwen4Runner<'a> {
 
     /// Gather Direct-NVMe Engram PLE n-gram hash rows for the current token (0 bytes RAM cache pollution!).
     fn apply_ple(&mut self, token_id: u32) -> Result<(), String> {
-        let (Some(pinfo), Some(pk), Some(pv), Some(nk), Some(nq), Some(nc), Some(cw)) = (self.ple_info.clone(), self.ple_key.clone(), self.ple_val.clone(), self.ple_norm_k.clone(), self.ple_norm_q.clone(), self.ple_norm_c.clone(), self.ple_conv1d.clone()) else {
+        let (Some(pk), Some(pv), Some(nk), Some(nq), Some(nc), Some(cw)) = (self.ple_key.clone(), self.ple_val.clone(), self.ple_norm_k.clone(), self.ple_norm_q.clone(), self.ple_norm_c.clone(), self.ple_conv1d.clone()) else {
             return Ok(());
         };
-        self.token_history.push(token_id);
-
+        let Some(pinfo) = self.ple_info.as_ref() else {
+            return Ok(());
+        };
         let qt = pinfo.require_quant()?;
+        let ple_file_offset = pinfo.file_offset;
+        let ple_shard = pinfo.shard_idx;
+        self.token_history.push(token_id)?;
+
         let rb = qt.row_bytes(self.cfg.ple_dim);
-        let mut raw_row = vec![0u8; rb];
-        let mut ple_emb = vec![0.0f32; self.cfg.ple_heads * self.cfg.ple_dim];
+        let ple_in = self.cfg.ple_heads.checked_mul(self.cfg.ple_dim).ok_or_else(|| "PLE embedding size overflow".to_string())?;
+        let hc_dim = self.cfg.hc_mult.checked_mul(self.cfg.n_embd).ok_or_else(|| "HC dimension overflow".to_string())?;
+        if self.ple_workspace.raw_row.len() < rb
+            || self.ple_workspace.emb.len() < ple_in
+            || self.ple_workspace.ctx_toks.len() < self.cfg.ple_ngram
+            || self.ple_workspace.key.len() < hc_dim
+            || self.ple_workspace.kn.len() < hc_dim
+            || self.ple_workspace.qn.len() < hc_dim
+            || self.ple_workspace.gated.len() < hc_dim
+            || self.ple_workspace.normed.len() < hc_dim
+            || self.ple_workspace.val.len() < self.cfg.n_embd
+        {
+            return Err("PLE workspace was not preallocated for the model dimensions".into());
+        }
 
         // Compute XOR rolling hash per n-gram order n = 2..=ple_ngram.
         // Prior EOS resets earlier context without cutting the current token itself.
-        let mut ctx_toks = vec![self.cfg.ple_eos as u64; self.cfg.ple_ngram];
+        self.ple_workspace.ctx_toks[..self.cfg.ple_ngram].fill(self.cfg.ple_eos as u64);
         let len = self.token_history.len();
         if len > 0 {
-            ctx_toks[0] = self.token_history[len - 1] as u64;
+            self.ple_workspace.ctx_toks[0] = self.token_history.back(0).ok_or_else(|| "PLE current token is missing".to_string())? as u64;
             let mut cut = false;
             for s in 1..self.cfg.ple_ngram {
                 if s >= len {
                     cut = true;
                 } else {
-                    let prev = self.token_history[len - 1 - s];
+                    let prev = self.token_history.back(s).ok_or_else(|| "PLE history window is inconsistent".to_string())?;
                     if prev == self.cfg.ple_eos {
                         cut = true;
                     }
-                    ctx_toks[s] = if cut { self.cfg.ple_eos as u64 } else { prev as u64 };
+                    self.ple_workspace.ctx_toks[s] = if cut { self.cfg.ple_eos as u64 } else { prev as u64 };
                 }
             }
         }
@@ -761,7 +967,7 @@ impl<'a> Qwen4Runner<'a> {
             let mut mixed = 0u64;
             for j in 0..n {
                 let m = self.cfg.ple_mult.get(j).copied().unwrap_or(1);
-                mixed ^= ctx_toks[j].wrapping_mul(m);
+                mixed ^= self.ple_workspace.ctx_toks[j].wrapping_mul(m);
             }
             for _ in 0..heads_per {
                 if h_idx >= self.cfg.ple_heads {
@@ -770,18 +976,16 @@ impl<'a> Qwen4Runner<'a> {
                 let vocab_h = self.cfg.ple_vocabs.get(h_idx).copied().unwrap_or(1).max(1);
                 let off_h = self.cfg.ple_offsets.get(h_idx).copied().unwrap_or(0);
                 let row = (mixed % vocab_h) + off_h;
-                let file_off = pinfo.file_offset + row * (rb as u64);
-                self.readers[pinfo.shard_idx].read_exact_at(file_off, &mut raw_row)?;
-                let dst = &mut ple_emb[h_idx * self.cfg.ple_dim..(h_idx + 1) * self.cfg.ple_dim];
-                dequantize_row(qt, &raw_row, dst);
+                let file_off = ple_file_offset + row * (rb as u64);
+                self.readers[ple_shard].read_exact_at(file_off, &mut self.ple_workspace.raw_row[..rb])?;
+                let dst = &mut self.ple_workspace.emb[h_idx * self.cfg.ple_dim..(h_idx + 1) * self.cfg.ple_dim];
+                dequantize_row(qt, &self.ple_workspace.raw_row[..rb], dst);
                 h_idx += 1;
             }
         }
 
         let hc = self.cfg.hc_mult;
         let ne = self.cfg.n_embd;
-        let hc_dim = hc * ne;
-        let ple_in = ple_emb.len();
         let key_elems = hc_dim.checked_mul(ple_in).ok_or_else(|| "PLE key size overflow".to_string())?;
         let val_elems = ne.checked_mul(ple_in).ok_or_else(|| "PLE value size overflow".to_string())?;
         let conv_elems = hc_dim.checked_mul(self.cfg.ple_conv_k).ok_or_else(|| "PLE convolution size overflow".to_string())?;
@@ -789,46 +993,42 @@ impl<'a> Qwen4Runner<'a> {
             return Err("PLE host weight dimensions do not match the model configuration".into());
         }
 
-        let mut key = vec![0.0f32; hc_dim];
         for i in 0..hc_dim {
-            key[i] = host_dot(&mut self.weights, &pk, i * ple_in, &ple_emb, &mut self.host_scratch)?;
+            self.ple_workspace.key[i] = host_dot(&mut self.weights, &pk, i * ple_in, &self.ple_workspace.emb[..ple_in], &mut self.host_scratch)?;
         }
-        let mut val = vec![0.0f32; ne];
         for i in 0..ne {
-            val[i] = host_dot(&mut self.weights, &pv, i * ple_in, &ple_emb, &mut self.host_scratch)?;
+            self.ple_workspace.val[i] = host_dot(&mut self.weights, &pv, i * ple_in, &self.ple_workspace.emb[..ple_in], &mut self.host_scratch)?;
         }
 
-        let mut kn = vec![0.0f32; hc_dim];
-        let mut qn = vec![0.0f32; hc_dim];
         for c in 0..hc {
             let s = c * ne;
-            host_rmsnorm(&mut self.weights, &nk, s, &key[s..s + ne], self.cfg.eps, &mut kn[s..s + ne], &mut self.host_scratch)?;
-            host_rmsnorm(&mut self.weights, &nq, s, &self.streams_cpu[s..s + ne], self.cfg.eps, &mut qn[s..s + ne], &mut self.host_scratch)?;
+            host_rmsnorm(&mut self.weights, &nk, s, &self.ple_workspace.key[s..s + ne], self.cfg.eps, &mut self.ple_workspace.kn[s..s + ne], &mut self.host_scratch)?;
+            host_rmsnorm(&mut self.weights, &nq, s, &self.streams_cpu[s..s + ne], self.cfg.eps, &mut self.ple_workspace.qn[s..s + ne], &mut self.host_scratch)?;
         }
 
-        let mut gated = vec![0.0f32; hc_dim];
         let inv_sq = 1.0 / (ne as f32).sqrt();
         for c in 0..hc {
             let s = c * ne;
-            let dot: f32 = kn[s..s + ne].iter().zip(qn[s..s + ne].iter()).map(|(a, b)| a * b).sum();
+            let dot: f32 = self.ple_workspace.kn[s..s + ne].iter().zip(self.ple_workspace.qn[s..s + ne].iter()).map(|(a, b)| a * b).sum();
             let sd = dot * inv_sq;
             let g = sigmoid(sd.signum() * sd.abs().max(1e-6).sqrt());
             for d in 0..ne {
-                gated[s + d] = val[d] * g;
+                self.ple_workspace.gated[s + d] = self.ple_workspace.val[d] * g;
             }
         }
 
-        let mut normed = vec![0.0f32; hc_dim];
         for c in 0..hc {
             let s = c * ne;
-            host_rmsnorm(&mut self.weights, &nc, s, &gated[s..s + ne], self.cfg.eps, &mut normed[s..s + ne], &mut self.host_scratch)?;
+            host_rmsnorm(&mut self.weights, &nc, s, &self.ple_workspace.gated[s..s + ne], self.cfg.eps, &mut self.ple_workspace.normed[s..s + ne], &mut self.host_scratch)?;
         }
 
         // Depthwise dilated causal conv over `ple_hist`, reading one bounded coefficient row.
         let kern = self.cfg.ple_conv_k;
         let dil = self.cfg.ple_ngram;
-        let hist = kern.saturating_sub(1) * dil;
-        let mut conv_out = vec![0.0f32; hc_dim];
+        let hist = kern.saturating_sub(1).checked_mul(dil).ok_or_else(|| "PLE convolution history overflow".to_string())?;
+        if self.ple_workspace.conv_out.len() < hc_dim || self.ple_hist.len() < hist.saturating_mul(hc_dim) {
+            return Err("PLE convolution workspace was not preallocated for the model dimensions".into());
+        }
         for ch in 0..hc_dim {
             let mut sum = 0.0f32;
             let mut k = 0usize;
@@ -838,19 +1038,19 @@ impl<'a> Qwen4Runner<'a> {
                 for j in 0..take {
                     let kk = k + j;
                     let back = (kern - 1 - kk) * dil;
-                    let xv = if back == 0 { normed[ch] } else { self.ple_hist[(hist - back) * hc_dim + ch] };
+                    let xv = if back == 0 { self.ple_workspace.normed[ch] } else { self.ple_hist[(hist - back) * hc_dim + ch] };
                     sum += xv * self.host_scratch[j];
                 }
                 k += take;
             }
-            conv_out[ch] = silu(sum);
+            self.ple_workspace.conv_out[ch] = silu(sum);
         }
         if hist > 0 {
             self.ple_hist.copy_within(hc_dim.., 0);
-            self.ple_hist[(hist - 1) * hc_dim..].copy_from_slice(&normed);
+            self.ple_hist[(hist - 1) * hc_dim..].copy_from_slice(&self.ple_workspace.normed[..hc_dim]);
         }
         for i in 0..hc_dim {
-            self.streams_cpu[i] += gated[i] + conv_out[i];
+            self.streams_cpu[i] += self.ple_workspace.gated[i] + self.ple_workspace.conv_out[i];
         }
         Ok(())
     }
@@ -884,8 +1084,8 @@ impl<'a> Qwen4Runner<'a> {
 
             self.resolve_layer(li)?;
             let l = &self.layers[li];
-            let (mixed, inject_a) = l.hc_attn.mix(&mut self.weights, &mut self.host_scratch, &self.streams_cpu, hc, ne, self.cfg.eps)?;
-            let m_bytes = unsafe { std::slice::from_raw_parts(mixed.as_ptr() as *const u8, ne * 4) };
+            l.hc_attn.mix(&mut self.weights, &mut self.host_scratch, &self.streams_cpu, hc, ne, self.cfg.eps, &mut self.hc_workspace)?;
+            let m_bytes = unsafe { std::slice::from_raw_parts(self.hc_workspace.mixed.as_ptr() as *const u8, ne * 4) };
             self.ctx.upload_sync(self.cur.ptr, m_bytes)?;
 
             match l.mixer {
@@ -934,8 +1134,8 @@ impl<'a> Qwen4Runner<'a> {
                     self.kernels.l2norm_heads_f32(k_ptr, self.cfg.ssm_d_state, self.cfg.ssm_k_heads, self.cfg.eps)?;
 
                     for hi in 0..self.cfg.ssm_v_heads {
-                        let ad = host_dot(&mut self.weights, alpha_cpu, hi * ne, &mixed, &mut self.host_scratch)?;
-                        let bd = host_dot(&mut self.weights, beta_cpu, hi * ne, &mixed, &mut self.host_scratch)?;
+                        let ad = host_dot(&mut self.weights, alpha_cpu, hi * ne, &self.hc_workspace.mixed[..ne], &mut self.host_scratch)?;
+                        let bd = host_dot(&mut self.weights, beta_cpu, hi * ne, &self.hc_workspace.mixed[..ne], &mut self.host_scratch)?;
                         let dt = host_value(&mut self.weights, dt_bias_cpu, hi, &mut self.host_scratch)?;
                         let a = host_value(&mut self.weights, ssm_a_cpu, hi, &mut self.host_scratch)?;
                         self.tmp_g_vec[hi] = softplus(ad + dt) * a;
@@ -1001,11 +1201,11 @@ impl<'a> Qwen4Runner<'a> {
                         }
                     }
                     // Split interleaved [q_head, gate_head] pairs per head (reusing preallocated buffers).
-                    let qf = self.ctx.download_vec_f32(&self.q_full, q_dim * 2)?;
+                    download_f32_into(self.ctx, &self.q_full, q_dim * 2, &mut self.download_scratch)?;
                     let hd = self.cfg.head_dim;
                     for hi in 0..self.cfg.n_head {
-                        self.tmp_q_split[hi * hd..(hi + 1) * hd].copy_from_slice(&qf[hi * hd * 2..hi * hd * 2 + hd]);
-                        self.tmp_g_split[hi * hd..(hi + 1) * hd].copy_from_slice(&qf[hi * hd * 2 + hd..(hi + 1) * hd * 2]);
+                        self.tmp_q_split[hi * hd..(hi + 1) * hd].copy_from_slice(&self.download_scratch[hi * hd * 2..hi * hd * 2 + hd]);
+                        self.tmp_g_split[hi * hd..(hi + 1) * hd].copy_from_slice(&self.download_scratch[hi * hd * 2 + hd..(hi + 1) * hd * 2]);
                     }
                     let qb = unsafe { std::slice::from_raw_parts(self.tmp_q_split.as_ptr() as *const u8, q_dim * 4) };
                     let gb = unsafe { std::slice::from_raw_parts(self.tmp_g_split.as_ptr() as *const u8, q_dim * 4) };
@@ -1022,12 +1222,12 @@ impl<'a> Qwen4Runner<'a> {
                 }
             }
 
-            let attn_cpu = self.ctx.download_vec_f32(&self.proj, ne)?;
-            HcBlock::combine(&mut self.streams_cpu, &attn_cpu, &inject_a, hc, ne);
+            download_f32_into(self.ctx, &self.proj, ne, &mut self.download_scratch)?;
+            HcBlock::combine(&mut self.streams_cpu, &self.download_scratch[..ne], self.hc_workspace.inject_slice(), hc, ne);
 
-            // MoE FFN with HC mix/combine
-            let (ffn_in, inject_f) = l.hc_ffn.mix(&mut self.weights, &mut self.host_scratch, &self.streams_cpu, hc, ne, self.cfg.eps)?;
-            let fb = unsafe { std::slice::from_raw_parts(ffn_in.as_ptr() as *const u8, ne * 4) };
+            // MoE FFN with HC mix/combine. Attention's workspace is dead after the combine above.
+            l.hc_ffn.mix(&mut self.weights, &mut self.host_scratch, &self.streams_cpu, hc, ne, self.cfg.eps, &mut self.hc_workspace)?;
+            let fb = unsafe { std::slice::from_raw_parts(self.hc_workspace.mixed.as_ptr() as *const u8, ne * 4) };
             self.ctx.upload_sync(self.cur.ptr, fb)?;
 
             // Project routes on the GPU; use a separate input because dp4a GEMV may quantize in place.
@@ -1047,7 +1247,7 @@ impl<'a> Qwen4Runner<'a> {
                 )
             };
             self.ctx.download_sync(rl_bytes, self.router_logits_gpu.ptr)?;
-            let selected = route_topk(&self.tmp_r_logits, None, true, self.cfg.n_used, false, true, self.cfg.expert_scale);
+            route_softmax_topk_into(&self.tmp_r_logits, self.cfg.n_used, self.cfg.expert_scale, &mut self.route_workspace)?;
 
             let exp_gu_dp4a = GpuKernels::is_dp4a_supported(l.disk.qt_gate, ne) || GpuKernels::is_dp4a_supported(l.disk.qt_up, ne);
             let exp_d_dp4a = GpuKernels::is_dp4a_supported(l.disk.qt_down, l.disk.ff);
@@ -1061,7 +1261,8 @@ impl<'a> Qwen4Runner<'a> {
 
             self.moe_acc.zero_async()?;
             let total_slot = l.disk.slot_down_off + l.disk.bytes_down;
-            for (exp_id, w) in selected {
+            for selected_idx in 0..self.route_workspace.selected.len() {
+                let (exp_id, w) = self.route_workspace.selected[selected_idx];
                 let key = (li as u32, exp_id as u32);
                 let slot_ptr = if let Some(ptr) = self.expert_vram.lookup(key) {
                     ptr
@@ -1069,7 +1270,7 @@ impl<'a> Qwen4Runner<'a> {
                     let ck = CacheKey { layer: li as u32, id: exp_id as u32 };
                     if let Some(cached) = self.expert_ram.get(ck) {
                         self.expert_vram.insert_bytes(key, cached, false, true)?
-                    } else if self.expert_ram.stats().cap_bytes >= total_slot as u64 {
+                    } else if self.expert_ram.can_insert(ck, total_slot) {
                         let mut host = vec![0u8; total_slot];
                         read_qwen4_expert(&self.readers, &l.disk, exp_id, &mut host)?;
                         let ptr = self.expert_vram.insert_bytes(key, &host, false, true)?;
@@ -1127,8 +1328,8 @@ impl<'a> Qwen4Runner<'a> {
                     self.kernels.gemv(sd.qt, sd.buf.ptr, self.exp_g.ptr, self.exp_o.ptr, ne, sff)?;
                 }
                 let sw = if let Some(ref sr) = l.shexp_router_cpu {
-                    let n = sr.elems().min(ffn_in.len());
-                    let dot = host_dot(&mut self.weights, sr, 0, &ffn_in[..n], &mut self.host_scratch)?;
+                    let n = sr.elems().min(ne);
+                    let dot = host_dot(&mut self.weights, sr, 0, &self.hc_workspace.mixed[..n], &mut self.host_scratch)?;
                     sigmoid(dot)
                 } else {
                     1.0
@@ -1136,14 +1337,14 @@ impl<'a> Qwen4Runner<'a> {
                 self.kernels.axpy_f32(self.moe_acc.ptr, self.moe_acc.ptr, self.exp_o.ptr, sw, ne)?;
             }
 
-            let ffn_cpu = self.ctx.download_vec_f32(&self.moe_acc, ne)?;
-            HcBlock::combine(&mut self.streams_cpu, &ffn_cpu, &inject_f, hc, ne);
+            download_f32_into(self.ctx, &self.moe_acc, ne, &mut self.download_scratch)?;
+            HcBlock::combine(&mut self.streams_cpu, &self.download_scratch[..ne], self.hc_workspace.inject_slice(), hc, ne);
         }
 
         if compute_logits {
-            let (head_x, _) = self.hc_head.mix(&mut self.weights, &mut self.host_scratch, &self.streams_cpu, hc, ne, self.cfg.eps)?;
+            self.hc_head.mix(&mut self.weights, &mut self.host_scratch, &self.streams_cpu, hc, ne, self.cfg.eps, &mut self.hc_workspace)?;
             self.resolve_output()?;
-            let hb = unsafe { std::slice::from_raw_parts(head_x.as_ptr() as *const u8, ne * 4) };
+            let hb = unsafe { std::slice::from_raw_parts(self.hc_workspace.mixed.as_ptr() as *const u8, ne * 4) };
             self.ctx.upload_sync(self.cur.ptr, hb)?;
             if let Some(ref onorm) = self.output_norm {
                 self.kernels.rmsnorm_f32(self.cur.ptr, self.cur.ptr, onorm.ptr, 1, ne, self.cfg.eps)?;
@@ -1178,5 +1379,50 @@ impl<'a> Qwen4Runner<'a> {
 
     pub fn nvme_bytes_read(&self) -> u64 {
         self.readers.iter().map(|r| r.stats().bytes_read).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lmx_core::math::route_topk;
+
+    #[test]
+    fn token_history_is_fixed_capacity_and_retains_only_the_ngram_window() {
+        let mut history = TokenHistory::new(3, 2);
+        let ptr = history.tokens.as_ptr();
+        assert_eq!(history.len(), 0);
+        assert_eq!(history.back(0), None);
+        for token in [10, 11, 12, 13, 14, 15] {
+            history.push(token).unwrap();
+            assert_eq!(history.tokens.as_ptr(), ptr);
+            assert_eq!(history.tokens.capacity(), 3);
+        }
+        assert_eq!(history.len(), 3);
+        assert_eq!(history.back(0), Some(15));
+        assert_eq!(history.back(1), Some(14));
+        assert_eq!(history.back(2), Some(13));
+        assert_eq!(history.back(3), None);
+
+        history.clear();
+        assert_eq!(history.len(), 0);
+        history.push(99).unwrap();
+        assert_eq!(history.back(0), Some(99));
+        assert_eq!(history.back(1), None);
+        assert_eq!(history.tokens.as_ptr(), ptr);
+        assert!(TokenHistory::new(0, 2).push(1).is_err());
+    }
+
+    #[test]
+    fn reusable_router_matches_the_existing_topk_math() {
+        let logits = [0.25, -1.0, 0.25, 3.5, 0.0, -2.0, 1.0];
+        let mut ws = RouteWorkspace::new(logits.len(), logits.len());
+        for k in 0..=logits.len() + 2 {
+            route_softmax_topk_into(&logits, k, 1.75, &mut ws).unwrap();
+            let expected = route_topk(&logits, None, true, k, false, true, 1.75);
+            assert_eq!(ws.selected, expected, "k={k}");
+        }
+        let mut too_small = RouteWorkspace::new(2, 1);
+        assert!(route_softmax_topk_into(&logits, 1, 1.0, &mut too_small).is_err());
     }
 }

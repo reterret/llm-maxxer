@@ -8,7 +8,7 @@
 //! - Final `logit_scale` + tanh `final_logit_softcapping`
 
 use crate::dense::{choose_max_batch, load_tensor_f32_to_gpu, register_tensor_to_gpu, BatchLogits, GpuWeight, MAX_VERIFY_TOKENS};
-use crate::weight_stream::{available_vram, PlacementReport, WeightStore, WeightStreamStats};
+use crate::weight_stream::{try_available_vram, PlacementReport, WeightStore, WeightStreamStats};
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{CudaContext, CudaGraph, GpuBuf, GpuKernels, PinnedBuf};
@@ -140,6 +140,14 @@ pub struct MuseGlimmerRunner<'a> {
     weights: WeightStore<'a>,
 }
 
+impl<'a> Drop for MuseGlimmerRunner<'a> {
+    fn drop(&mut self) {
+        // Fields drop after this guard. Finish queued work before any fixed buffer, graph, pack,
+        // or expert allocation can be released; WeightStore::drop alone would run too late.
+        self.ctx.sync_before_drop();
+    }
+}
+
 #[inline]
 fn is_dp4a_qt(qt: QuantType, cols: usize) -> bool {
     GpuKernels::is_dp4a_supported(qt, cols)
@@ -193,7 +201,7 @@ impl<'a> MuseGlimmerRunner<'a> {
         let any_wdown_slow = layers.iter().any(|l| !is_dp4a_qt(l.w_down.qt, l.w_down.cols));
         let ff_hid_mult = if any_wdown_slow { 1 } else { 0 };
         let per_tok = (cfg.n_embd * 3 + q_dim * 3 + kv_dim * 2 + cfg.n_ff * (2 + ff_hid_mult)) * 4;
-        let available = available_vram(ctx, vram_budget_bytes);
+        let available = try_available_vram(ctx, vram_budget_bytes)?;
         let pack_reserve = if weights.total_bytes() <= available { weights.total_bytes() } else { weights.max_pack_bytes() as u64 };
         if pack_reserve > available {
             return Err(format!("Muse active weight pack needs {pack_reserve} bytes but only {available} bytes of VRAM remain"));
@@ -315,7 +323,7 @@ impl<'a> MuseGlimmerRunner<'a> {
     }
 
     fn check_vram_after_graph(&self, graph: &str) -> Result<(), String> {
-        let (free, total) = self.ctx.mem_info();
+        let (free, total) = self.ctx.try_mem_info()?;
         let used = total.saturating_sub(free);
         if used > self.vram_budget_bytes {
             return Err(format!("{graph} capture raises actual VRAM to {used} bytes, above the {}-byte budget", self.vram_budget_bytes));

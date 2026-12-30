@@ -3,7 +3,7 @@
 //! with 3-tier Direct-NVMe SSD streaming.
 
 use crate::dense::{load_tensor_f32_to_gpu, register_tensor_to_gpu, GpuWeight};
-use crate::weight_stream::{available_vram, ram_headroom_bytes, HostWeight, PlacementReport, WeightStore, WeightStreamStats, HOST_READ_ELEMS};
+use crate::weight_stream::{try_available_vram, ram_headroom_bytes, HostWeight, PlacementReport, WeightStore, WeightStreamStats, HOST_READ_ELEMS};
 use lmx_core::math::route_topk;
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
@@ -198,6 +198,14 @@ pub struct GenericMoeRunner<'a> {
     weights: WeightStore<'a>,
 }
 
+impl<'a> Drop for GenericMoeRunner<'a> {
+    fn drop(&mut self) {
+        // Fields drop after this guard. Finish queued work before any fixed buffer, graph, pack,
+        // or expert allocation can be released; WeightStore::drop alone would run too late.
+        self.ctx.sync_before_drop();
+    }
+}
+
 impl<'a> GenericMoeRunner<'a> {
     pub fn load(
         ctx: &'a CudaContext,
@@ -316,7 +324,7 @@ impl<'a> GenericMoeRunner<'a> {
 
         let expert_demand = (total_moe_experts as u64).saturating_mul(slot_bytes.max(256) as u64);
         let trunk_streaming = weights.reserve_working_with_demand(vram_budget_bytes, expert_demand)?;
-        let mut avail = available_vram(ctx, vram_budget_bytes);
+        let mut avail = try_available_vram(ctx, vram_budget_bytes)?;
         if !trunk_streaming {
             // No active buffer was needed: keep enough VRAM reserved for every trunk pack while
             // sizing the routed-expert pool.
@@ -326,7 +334,7 @@ impl<'a> GenericMoeRunner<'a> {
         if total_moe_experts > 0 && vram_slots == 0 {
             return Err(format!("no VRAM remains for one routed-expert slot ({} bytes) after reserving the trunk working set; increase the VRAM budget", slot_bytes.max(256)));
         }
-        let mut expert_vram = VramExpertPool::new(ctx, vram_slots.max(1), slot_bytes.max(256))?;
+        let mut expert_vram = VramExpertPool::new(ctx, vram_slots, slot_bytes.max(256))?;
 
         let mut preloaded = 0usize;
         'outer: for (li, l) in layers.iter().enumerate() {
@@ -534,10 +542,7 @@ impl<'a> GenericMoeRunner<'a> {
                             let ck = CacheKey { layer: li as u32, id: eid as u32 };
                             if let Some(cached) = self.expert_ram.get(ck) {
                                 self.expert_vram.insert_bytes(key, cached, false, true)?
-                            } else if {
-                                let s = self.expert_ram.stats();
-                                s.cap_bytes.saturating_sub(s.used_bytes) >= tot as u64
-                            } {
+                            } else if self.expert_ram.can_insert(ck, tot) {
                                 let mut host = vec![0u8; tot];
                                 read_exp(&self.readers, disk, eid, &mut host)?;
                                 let p = self.expert_vram.insert_bytes(key, &host, false, true)?;

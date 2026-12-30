@@ -127,7 +127,7 @@
       </div>
 
       <div class="pill-row reveal">
-        <span class="pill lime"><span class="dot pulse"></span>120 Clean-Room sm_120 PTX Kernels</span>
+        <span class="pill lime"><span class="dot pulse"></span>134 Clean-Room sm_120 PTX Kernels</span>
         <span class="pill cyan"><span class="dot"></span>CLI + OpenAI API + Native Desktop App</span>
         <span class="pill rust"><span class="dot"></span>Public Domain &bull; The Unlicense</span>
       </div>
@@ -361,7 +361,7 @@
               <span class="feat-dot rust"></span>
               <div>
                 <strong>OpenAI API Server &amp; Diagnostics</strong>
-                <p>One-click <code>/v1/chat/completions</code> server toggle with live request counter, copyable <code>curl</code> / Python snippets, 40-kernel oracle checklist, and bandwidth bars.</p>
+                <p>One-click <code>/v1/chat/completions</code> server toggle with live request counter, copyable <code>curl</code> / Python snippets, kernel oracle checklist, and bandwidth bars.</p>
               </div>
             </div>
           </div>
@@ -394,7 +394,7 @@ cargo build --release -p lmx-gui
       <div class="sec-head reveal">
         <div class="sec-kicker">Architecture</div>
         <h2>Three memory tiers. Zero RAM bloat.</h2>
-        <p>LLM Maxxer loads <code>nvcuda.dll</code> / <code>libcuda.so.1</code> directly, JIT-compiles 121 clean-room <code>sm_120</code> PTX kernels (INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ, Flash-Decoding <code>hd128</code>, SWAR <code>dp4a</code> &amp; CUDA Graphs) in milliseconds, and bypasses the OS page cache with unbuffered Direct-NVMe reads.</p>
+        <p>LLM Maxxer loads <code>nvcuda.dll</code> / <code>libcuda.so.1</code> directly, JIT-compiles 134 clean-room <code>sm_120</code> PTX kernels (INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ, Flash-Decoding <code>hd128</code>, SWAR <code>dp4a</code> &amp; CUDA Graphs) in milliseconds, and bypasses the OS page cache with unbuffered Direct-NVMe reads.</p>
       </div>
 
       <!-- Animated dataflow diagram -->
@@ -434,7 +434,7 @@ cargo build --release -p lmx-gui
         </div>
         <div class="flow-node ptx-node">
           <span class="flow-tag violet">BLACKWELL sm_120</span>
-          <strong>120 PTX Kernels</strong>
+          <strong>134 PTX Kernels</strong>
           <span class="mono">12.4 ms cached</span>
           <small>Zero nvcc &bull; all oracles</small>
         </div>
@@ -675,7 +675,7 @@ cargo build --release -p lmx-gui
           <div class="bar-row"><span class="mono">GEMV IQ2_XXS</span><div class="bar-track"><div class="bar-fill" data-width="84.3%"></div></div><span class="mono">566.6 GB/s</span></div>
           <div class="bar-row"><span class="mono">GEMV IQ3_S</span><div class="bar-track"><div class="bar-fill" data-width="79.9%"></div></div><span class="mono">536.8 GB/s</span></div>
         </div>
-        <p class="note">Scaled against 672.0&nbsp;GB/s theoretical RTX 5070 peak. All 12/12 formats use zero-bank-conflict SWAR <code>dp4a.s32.s32</code> measured on cold <code>19968&times;6656</code> matrices (<code>LMX_BENCH_LARGE=1</code>); batched <code>B=64</code> prefill runs clean-room INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ (<code>572.8&ndash;1,122.5 &mu;s</code>, up to <strong>4.67&times;</strong> faster than <code>dp4a</code>). Pinned PCIe H2D DMA: <code>13.99 GB/s</code> (32&nbsp;MiB) &bull; PTX JIT: <code>12.4 ms</code> cached (121 kernels, zero <code>nvcc</code>) &bull; all GPU oracles passed in both TC &amp; <code>dp4a</code> modes.</p>
+        <p class="note">Scaled against 672.0&nbsp;GB/s theoretical RTX 5070 peak. All 12/12 formats use zero-bank-conflict SWAR <code>dp4a.s32.s32</code> measured on cold <code>19968&times;6656</code> matrices (<code>LMX_BENCH_LARGE=1</code>); batched <code>B=64</code> prefill runs clean-room INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ (<code>572.8&ndash;1,122.5 &mu;s</code>, up to <strong>4.67&times;</strong> faster than <code>dp4a</code>). Pinned PCIe H2D DMA: <code>13.99 GB/s</code> (32&nbsp;MiB) &bull; PTX JIT: <code>12.4 ms</code> cached (134 kernels, zero <code>nvcc</code>) &bull; all GPU oracles passed in both TC &amp; <code>dp4a</code> modes.</p>
       </div>
     </section>
 
@@ -751,10 +751,16 @@ cargo build --release -p lmx-gui
               <td>Sigmoid + score-bias routing, shared experts, leading dense blocks, 3-tier Direct-NVMe streaming (standard GQA; MLA KV compression planned)</td>
               <td><span class="status-tag status-oracle">Arch + Unit Verified*</span></td>
             </tr>
+            <tr>
+              <td><strong>Ling 3.3 Flash (BailingMoE V3), text only</strong></td>
+              <td class="mono">bailingmoe3</td>
+              <td>63 KDA + 9 absorbed-MLA layers, 512-expert MoE, sparse CSA at 2052+ tokens, keep/drop masking, and source-implemented trunk/output WeightStore tiering. Vision and MTP are unsupported.</td>
+              <td><span class="status-tag status-oracle">Experimental + Synthetic Only*</span></td>
+            </tr>
           </tbody>
         </table>
       </div>
-      <p class="note">*No local Qwen4 35B A3B or DeepSeek GGUF checkpoint was present on the test machine, so those runners are verified via clean-room spec audit (including <code>qwen4exp.cpp</code> parity fixes), GPU kernel oracles, and Rust unit tests rather than fabricated live tok/s numbers.</p>
+      <p class="note">*No local Qwen4 35B A3B or DeepSeek GGUF checkpoint was present on the test machine, so those runners are verified via clean-room spec audit (including <code>qwen4exp.cpp</code> parity fixes), GPU kernel oracles, and Rust unit tests rather than fabricated live tok/s numbers. <strong>No Ling model, GGUF, checkpoint, or weights were downloaded or tested.</strong> Ling support is source-derived with synthetic CPU/RTX checks only; real-artifact compatibility, tier placement, numerical parity, memory use, end-to-end 2052+ behavior, and performance remain unverified. See <a href="https://github.com/reterret/llm-maxxer/blob/main/docs/ling-3.3-bailingmoe3.md">the Ling limitations</a>.</p>
     </section>
 
     <!-- QUICKSTART -->
@@ -775,7 +781,7 @@ cargo build --release --workspace
 <span class="c"># 2. Launch the pure-Rust desktop app (eframe / egui)</span>
 ./target/release/llm-maxxer-desktop
 
-<span class="c"># 3. Or run CLI diagnostics &amp; verify all 55 PTX kernel oracle checks</span>
+<span class="c"># 3. Or run CLI diagnostics &amp; verify all 116 PTX kernel oracle checks</span>
 ./target/release/llm-maxxer doctor
 ./target/release/llm-maxxer test-kernels
 ./target/release/llm-maxxer bench --file path/to/model.gguf

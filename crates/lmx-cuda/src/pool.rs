@@ -36,10 +36,10 @@ struct SlotMeta {
 
 pub struct VramExpertPool<'a> {
     ctx: &'a CudaContext,
-    arena: GpuBuf<'a>,
-    staging: PinnedBuf<'a>,
+    arena: Option<GpuBuf<'a>>,
+    staging: Option<PinnedBuf<'a>>,
     /// One event is sufficient because the single pinned staging buffer serializes all DMA.
-    ready_event: CuEvent,
+    ready_event: Option<CuEvent>,
     num_slots: usize,
     slot_bytes: usize,
     slots: Vec<SlotMeta>,
@@ -51,25 +51,87 @@ pub struct VramExpertPool<'a> {
     dma_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PoolGeometry {
+    num_slots: usize,
+    slot_bytes: usize,
+    total_bytes: usize,
+}
+
+/// None is a true empty pool: the constructor returns before any CUDA allocation or event creation.
+fn pool_geometry(num_slots: usize, slot_bytes: usize) -> Result<Option<PoolGeometry>, String> {
+    if num_slots == 0 {
+        return Ok(None);
+    }
+    let align_slot = slot_bytes
+        .max(256)
+        .div_ceil(256)
+        .checked_mul(256)
+        .ok_or_else(|| "VRAM pool slot size overflow".to_string())?;
+    let total_bytes = num_slots.checked_mul(align_slot).ok_or_else(|| "VRAM pool size overflow".to_string())?;
+    Ok(Some(PoolGeometry { num_slots, slot_bytes: align_slot, total_bytes }))
+}
+
+fn ensure_nonempty(num_slots: usize) -> Result<(), String> {
+    if num_slots == 0 {
+        Err("cannot insert into a zero-slot VRAM expert pool".into())
+    } else {
+        Ok(())
+    }
+}
+
 impl<'a> VramExpertPool<'a> {
     pub fn new(ctx: &'a CudaContext, num_slots: usize, slot_bytes: usize) -> Result<Self, String> {
-        let num_slots = num_slots.max(1);
-        let align_slot = slot_bytes.max(256).div_ceil(256) * 256;
-        let total = num_slots.checked_mul(align_slot).ok_or_else(|| "VRAM pool size overflow".to_string())?;
-        let arena = ctx.alloc(total)?;
-        let mut staging = ctx.alloc_pinned(align_slot)?;
+        let Some(geometry) = pool_geometry(num_slots, slot_bytes)? else {
+            return Ok(Self {
+                ctx,
+                arena: None,
+                staging: None,
+                ready_event: None,
+                num_slots: 0,
+                slot_bytes: 0,
+                slots: Vec::new(),
+                key_to_slot: HashMap::new(),
+                clock: 0,
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+                dma_bytes: 0,
+            });
+        };
+        let arena = ctx.alloc(geometry.total_bytes)?;
+        let mut staging = ctx.alloc_pinned(geometry.slot_bytes)?;
         // Include the bounded DMA staging allocation in RSS before any RAM-cap finalization.
         staging.as_mut_slice().fill(0);
-        let mut slots = Vec::with_capacity(num_slots);
-        for _ in 0..num_slots {
+        let mut slots = Vec::with_capacity(geometry.num_slots);
+        for _ in 0..geometry.num_slots {
             slots.push(SlotMeta { key: None, stamp: 0, freq: 0, pinned_layer: false });
         }
         let ready_event = ctx.create_event(true)?;
-        Ok(Self { ctx, arena, staging, ready_event, num_slots, slot_bytes: align_slot, slots, key_to_slot: HashMap::with_capacity(num_slots), clock: 0, hits: 0, misses: 0, evictions: 0, dma_bytes: 0 })
+        Ok(Self {
+            ctx,
+            arena: Some(arena),
+            staging: Some(staging),
+            ready_event: Some(ready_event),
+            num_slots: geometry.num_slots,
+            slot_bytes: geometry.slot_bytes,
+            slots,
+            key_to_slot: HashMap::with_capacity(geometry.num_slots),
+            clock: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            dma_bytes: 0,
+        })
     }
 
-    pub fn slot_ptr(&self, slot: usize) -> CuDevicePtr {
-        self.arena.ptr + ((slot * self.slot_bytes) as u64)
+    fn slot_ptr(&self, slot: usize) -> Result<CuDevicePtr, String> {
+        let arena = self.arena.as_ref().ok_or_else(|| "VRAM expert pool has no arena (zero slots)".to_string())?;
+        if slot >= self.num_slots {
+            return Err(format!("VRAM expert slot {slot} exceeds pool length {}", self.num_slots));
+        }
+        let offset = slot.checked_mul(self.slot_bytes).ok_or_else(|| "VRAM expert slot offset overflow".to_string())?;
+        arena.ptr.checked_add(offset as u64).ok_or_else(|| "VRAM expert slot pointer overflow".to_string())
     }
 
     pub fn slot_bytes(&self) -> usize {
@@ -82,11 +144,12 @@ impl<'a> VramExpertPool<'a> {
 
     pub fn lookup(&mut self, key: (u32, u32)) -> Option<CuDevicePtr> {
         if let Some(&slot) = self.key_to_slot.get(&key) {
+            let ptr = self.slot_ptr(slot).ok()?;
             self.clock = self.clock.wrapping_add(1);
             self.slots[slot].stamp = self.clock;
             self.slots[slot].freq = self.slots[slot].freq.saturating_add(1).min(8);
             self.hits += 1;
-            return Some(self.slot_ptr(slot));
+            return Some(ptr);
         }
         self.misses += 1;
         None
@@ -120,6 +183,7 @@ impl<'a> VramExpertPool<'a> {
         pinned_layer: bool,
         async_dma: bool,
     ) -> Result<CuDevicePtr, String> {
+        ensure_nonempty(self.num_slots)?;
         if data.len() > self.slot_bytes {
             return Err(format!(
                 "expert payload {} exceeds VRAM slot size {}",
@@ -130,7 +194,7 @@ impl<'a> VramExpertPool<'a> {
         if let Some(&slot) = self.key_to_slot.get(&key) {
             self.clock = self.clock.wrapping_add(1);
             self.slots[slot].stamp = self.clock;
-            return Ok(self.slot_ptr(slot));
+            return self.slot_ptr(slot);
         }
         let victim = self.pick_victim(Some(key.0));
         if let Some(old_key) = self.slots[victim].key.take() {
@@ -139,15 +203,19 @@ impl<'a> VramExpertPool<'a> {
             // Ensure compute_stream finished reading the victim slot before DMA overwrites it.
             self.ctx.sync_compute()?;
         }
-        let dst = self.slot_ptr(victim);
+        let dst = self.slot_ptr(victim)?;
 
         if async_dma {
             // Wait if previous DMA using staging is still in flight, then copy & issue async H2D.
             self.ctx.sync_dma()?;
-            self.staging.as_mut_slice()[..data.len()].copy_from_slice(data);
-            self.ctx.upload_async(dst, self.staging.ptr, data.len(), self.ctx.dma_stream)?;
-            self.ctx.record_event(self.ready_event, self.ctx.dma_stream)?;
-            self.ctx.wait_event(self.ctx.compute_stream, self.ready_event)?;
+            {
+                let staging = self.staging.as_mut().ok_or_else(|| "VRAM expert pool has no DMA staging".to_string())?;
+                staging.as_mut_slice()[..data.len()].copy_from_slice(data);
+                self.ctx.upload_async(dst, staging.ptr, data.len(), self.ctx.dma_stream)?;
+            }
+            let event = self.ready_event.ok_or_else(|| "VRAM expert pool has no DMA event".to_string())?;
+            self.ctx.record_event(event, self.ctx.dma_stream)?;
+            self.ctx.wait_event(self.ctx.compute_stream, event)?;
         } else {
             self.ctx.upload_sync(dst, data)?;
         }
@@ -173,13 +241,14 @@ impl<'a> VramExpertPool<'a> {
     where
         F: FnOnce(&mut [u8]) -> Result<(), String>,
     {
+        ensure_nonempty(self.num_slots)?;
         if data_len > self.slot_bytes {
             return Err(format!("expert size {data_len} exceeds slot {}", self.slot_bytes));
         }
         if let Some(&slot) = self.key_to_slot.get(&key) {
             self.clock = self.clock.wrapping_add(1);
             self.slots[slot].stamp = self.clock;
-            return Ok(self.slot_ptr(slot));
+            return self.slot_ptr(slot);
         }
         let victim = self.pick_victim(Some(key.0));
         if let Some(old_key) = self.slots[victim].key.take() {
@@ -187,12 +256,16 @@ impl<'a> VramExpertPool<'a> {
             self.evictions += 1;
             self.ctx.sync_compute()?;
         }
-        let dst = self.slot_ptr(victim);
+        let dst = self.slot_ptr(victim)?;
         self.ctx.sync_dma()?;
-        fill_staging(&mut self.staging.as_mut_slice()[..data_len])?;
-        self.ctx.upload_async(dst, self.staging.ptr, data_len, self.ctx.dma_stream)?;
-        self.ctx.record_event(self.ready_event, self.ctx.dma_stream)?;
-        self.ctx.wait_event(self.ctx.compute_stream, self.ready_event)?;
+        {
+            let staging = self.staging.as_mut().ok_or_else(|| "VRAM expert pool has no DMA staging".to_string())?;
+            fill_staging(&mut staging.as_mut_slice()[..data_len])?;
+            self.ctx.upload_async(dst, staging.ptr, data_len, self.ctx.dma_stream)?;
+        }
+        let event = self.ready_event.ok_or_else(|| "VRAM expert pool has no DMA event".to_string())?;
+        self.ctx.record_event(event, self.ctx.dma_stream)?;
+        self.ctx.wait_event(self.ctx.compute_stream, event)?;
 
         self.clock = self.clock.wrapping_add(1);
         self.slots[victim].key = Some(key);
@@ -228,9 +301,48 @@ impl<'a> VramExpertPool<'a> {
 impl<'a> Drop for VramExpertPool<'a> {
     fn drop(&mut self) {
         // The arena and pinned staging may still be referenced by asynchronous work. Drop cannot
-        // return an error, so make a best-effort full synchronization before releasing them.
-        let _ = self.ctx.sync_dma();
-        let _ = self.ctx.sync_compute();
-        self.ctx.destroy_event(self.ready_event);
+        // return an error, so use the fail-closed guard before releasing them or the event.
+        self.ctx.sync_before_drop();
+        if let Some(event) = self.ready_event {
+            self.ctx.destroy_event(event);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_slots_have_no_allocation_geometry_and_reject_insertion() {
+        assert_eq!(pool_geometry(0, 4096).unwrap(), None);
+        assert!(ensure_nonempty(0).unwrap_err().contains("zero-slot"));
+
+        let geometry = pool_geometry(2, 257).unwrap().unwrap();
+        assert_eq!(geometry.slot_bytes, 512);
+        assert_eq!(geometry.total_bytes, 1024);
+        assert!(ensure_nonempty(geometry.num_slots).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn zero_slot_pool_cuda_has_empty_stats_and_safe_operations() {
+        let ctx = CudaContext::new(0).unwrap();
+        let mut pool = VramExpertPool::new(&ctx, 0, 4096).unwrap();
+        assert_eq!(pool.num_slots(), 0);
+        assert_eq!(pool.slot_bytes(), 0);
+        let stats = pool.stats();
+        assert_eq!(stats.num_slots, 0);
+        assert_eq!(stats.slot_bytes, 0);
+        assert_eq!(stats.total_bytes, 0);
+        assert_eq!(stats.occupied_slots, 0);
+        assert!(pool.lookup((0, 0)).is_none());
+        assert!(pool.insert_bytes((0, 0), &[1, 2, 3], false, false).unwrap_err().contains("zero-slot"));
+        assert!(pool
+            .insert_with((0, 0), 1, false, |_| -> Result<(), String> { panic!("zero-slot staging closure must not run") })
+            .unwrap_err()
+            .contains("zero-slot"));
+        assert_eq!(pool.stats().total_bytes, 0);
+        assert_eq!(pool.stats().occupied_slots, 0);
     }
 }

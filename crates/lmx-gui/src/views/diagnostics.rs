@@ -55,7 +55,7 @@ impl LmxApp {
                             ("Theoretical BW", format!("{:.1} GB/s", d.peak_bw_gbs)),
                             ("Driver", d.driver_version.to_string()),
                             ("Host RAM Free", format!("{} / {}", format_bytes(d.avail_ram), format_bytes(d.total_ram))),
-                            ("App RSS", format_bytes(d.rss_now)),
+                            ("App RSS", d.rss_now.map(format_bytes).unwrap_or_else(|| "unavailable".to_string())),
                         ];
                         for line in cells.chunks(3) {
                             ui.columns(3, |c| {
