@@ -32,6 +32,7 @@
 
       <nav class="nav-links" aria-label="Primary navigation">
         <a href="#desktop">Desktop App</a>
+        <a href="#updates">What&rsquo;s New</a>
         <a href="#architecture">3-Tier Engine</a>
         <a href="#simulator">Simulator</a>
         <a href="#benchmarks">Benchmarks</a>
@@ -51,6 +52,7 @@
     </div>
     <div id="mobile-nav" class="mobile-nav" hidden>
       <a href="#desktop">Desktop App</a>
+      <a href="#updates">What&rsquo;s New</a>
       <a href="#architecture">3-Tier Engine</a>
       <a href="#simulator">Tier Simulator</a>
       <a href="#benchmarks">Benchmarks</a>
@@ -80,7 +82,7 @@
           <circle cx="320" cy="320" r="290" stroke="url(#neural-g1)" stroke-width="1" stroke-dasharray="6 10"/>
           <circle cx="320" cy="320" r="218" stroke="url(#neural-g2)" stroke-width="1" stroke-dasharray="3 8"/>
           <circle cx="320" cy="320" r="144" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
-          <!-- Neural synapse chords linking the 4 orbital poles -->
+          <!-- Neural synapse chords across the orbital field -->
           <path d="M320 30 Q435 190 610 320" stroke="url(#neural-g1)" stroke-width="1"/>
           <path d="M610 320 Q435 450 320 610" stroke="url(#neural-g2)" stroke-width="1"/>
           <path d="M320 610 Q205 450 30 320" stroke="url(#neural-g1)" stroke-width="1"/>
@@ -121,6 +123,11 @@
           <div class="orbit-node node-meta">
             <div class="orbit-badge">
               <img src="assets/meta.svg" alt="" width="28" height="28" />
+            </div>
+          </div>
+          <div class="orbit-node node-ling">
+            <div class="orbit-badge">
+              <img class="ling-logo" src="assets/ling.png" alt="" width="28" height="28" />
             </div>
           </div>
         </div>
@@ -330,6 +337,33 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <!-- LATEST ENGINE CHANGES -->
+    <section id="updates" class="wrap">
+      <div class="sec-head reveal">
+        <div class="sec-kicker">Latest engine update</div>
+        <h2>What changed</h2>
+        <p>Real tiered weight streaming, source-derived Ling support, and fail-closed memory handling&mdash;with the verification limits stated explicitly.</p>
+      </div>
+      <div class="tiers reveal">
+        <article class="card cyan">
+          <span class="badge">Memory streaming</span>
+          <h3>VRAM + RAM + direct NVMe</h3>
+          <p>Large trunk and output packs now tier across stable VRAM, pinned host RAM, and direct SSD reads. Host-side weights and scratch are bounded, and failed memory probes no longer become misleading zero usage.</p>
+        </article>
+        <article class="card">
+          <span class="badge">Ling 3.3 Flash</span>
+          <h3>Experimental text-only runner</h3>
+          <p>Adds KDA, absorbed MLA, MoE, and sparse CSA at 2052+ tokens with strict converter-schema checks. <strong>No Ling model, GGUF, checkpoint, or weights were downloaded or tested.</strong></p>
+        </article>
+        <article class="card rust">
+          <span class="badge">RTX 5070 verification</span>
+          <h3>116 driver checks + 19 Ling oracles</h3>
+          <p>78 Rust tests passed with 2 ignored, 134 PTX kernels JIT-compiled, and synthetic GenericMoe output matched byte-for-byte across full-VRAM, forced-RAM, and forced-SSD modes.</p>
+        </article>
+      </div>
+      <p class="note reveal">Details and remaining limits: <a href="https://github.com/reterret/llm-maxxer/blob/main/docs/weight-streaming.md" target="_blank" rel="noopener">weight streaming</a> &middot; <a href="https://github.com/reterret/llm-maxxer/blob/main/docs/ling-3.3-bailingmoe3.md" target="_blank" rel="noopener">Ling support</a>. Real Ling placement, numerical parity, long-context performance, and Dense/Muse/Nemo/Qwen4 runtime fixture verification are not claimed.</p>
     </section>
 
     <!-- DESKTOP APP SPOTLIGHT -->
@@ -809,7 +843,7 @@ cargo build --release --workspace
         <p style="margin-top:8px">Released into the public domain under <a href="https://github.com/reterret/llm-maxxer/blob/main/LICENSE" target="_blank" rel="noopener" style="text-decoration:underline;color:var(--lime)">The Unlicense</a>.</p>
       </div>
       <div style="max-width:520px;line-height:1.55">
-        Qwen, DeepSeek, Mistral, and Meta logos are trademarks of their respective owners (Alibaba Cloud, DeepSeek, Mistral AI, Meta Platforms), displayed solely to denote open-weight model family compatibility. LLM Maxxer is an independent project.
+        Qwen, DeepSeek, Mistral, Meta, and Ling logos are trademarks of their respective owners (Alibaba Cloud, DeepSeek, Mistral AI, Meta Platforms, Inclusion AI), displayed solely to denote open-weight model family compatibility. The Ling mark comes from the <a href="https://huggingface.co/inclusionAI/Ling-3.3-flash" target="_blank" rel="noopener" style="text-decoration:underline;color:var(--cyan)">official Ling 3.3 Flash model card</a>. LLM Maxxer is an independent project.
       </div>
     </div>
   </footer>

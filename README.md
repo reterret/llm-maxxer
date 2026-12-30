@@ -117,4 +117,4 @@ cargo build --release --workspace
 
 Released into the public domain under **[The Unlicense](LICENSE)**.
 
-Qwen, DeepSeek, Mistral, and Meta logos in `docs/assets/` belong to their respective owners and are used solely to indicate compatible open-weight model families.
+Qwen, DeepSeek, Mistral, Meta, and Ling logos in `docs/assets/` belong to their respective owners and are used solely to indicate compatible open-weight model families. The Ling logo comes from InclusionAI's official Ling 3.3 Flash model card.

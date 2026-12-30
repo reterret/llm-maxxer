@@ -213,7 +213,7 @@ header.scrolled {
   z-index: 1;
 }
 
-/* Subtle Rotating Neural Circle Backdrop (4 frontier model logos) */
+/* Subtle Rotating Neural Circle Backdrop (5 frontier model logos) */
 .neural-orbit {
   position: absolute;
   top: -18px;
@@ -265,9 +265,10 @@ header.scrolled {
   margin: -28px 0 0 -28px;
 }
 .node-qwen { top: 4.6%; left: 50%; }
-.node-deepseek { top: 50%; left: 95.4%; }
-.node-mistral { top: 95.4%; left: 50%; }
-.node-meta { top: 50%; left: 4.6%; }
+.node-deepseek { top: 35.97%; left: 93.18%; }
+.node-mistral { top: 86.73%; left: 76.69%; }
+.node-meta { top: 86.73%; left: 23.31%; }
+.node-ling { top: 35.97%; left: 6.82%; }
 
 .orbit-badge {
   width: 100%;
@@ -284,12 +285,14 @@ header.scrolled {
 .node-deepseek .orbit-badge { box-shadow: 0 0 28px rgba(34, 211, 238, 0.38), 0 8px 22px rgba(0, 0, 0, 0.45); }
 .node-mistral .orbit-badge { box-shadow: 0 0 28px rgba(255, 107, 43, 0.38), 0 8px 22px rgba(0, 0, 0, 0.45); }
 .node-meta .orbit-badge { box-shadow: 0 0 28px rgba(0, 130, 251, 0.42), 0 8px 22px rgba(0, 0, 0, 0.45); }
+.node-ling .orbit-badge { box-shadow: 0 0 28px rgba(0, 82, 255, 0.48), 0 8px 22px rgba(0, 0, 0, 0.45); }
 
 .orbit-badge img {
   width: 28px;
   height: 28px;
   display: block;
 }
+.orbit-badge img.ling-logo { object-fit: contain; }
 
 @keyframes orbit-spin {
   from { transform: rotate(0deg); }
