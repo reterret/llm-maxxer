@@ -1,3 +1,4 @@
+pub mod bailingmoe3;
 pub mod dense;
 pub mod engine;
 pub mod moe_generic;
@@ -7,6 +8,7 @@ pub mod qwen4exp;
 pub mod sampler;
 pub mod weight_stream;
 
+pub use bailingmoe3::BailingMoe3Runner;
 pub use dense::BatchLogits;
 pub use engine::{Engine, GenStats, RunOptions};
 pub use sampler::{repeat_penalty_pairs, Sampler, SamplerConfig, REPEAT_PENALTY_WINDOW};

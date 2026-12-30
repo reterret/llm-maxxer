@@ -350,6 +350,60 @@ DONE:
     ret;
 }
 
+.visible .entry vec_silu_mul_clamp_f32(
+    .param .u64 p_dst,
+    .param .u64 p_gate,
+    .param .u64 p_up,
+    .param .f32 p_limit,
+    .param .u32 p_n
+) {
+    // BailingMoE V3 SwiGLU with per-layer clamp (from BailingMoeV3MLP.forward):
+    //   gate = silu(gate_proj(x));  gate = min(gate, limit)   (max-only clamp AFTER SiLU)
+    //   up   = clamp(up_proj(x), -limit, +limit)               (both-sided clamp)
+    //   out  = gate * up
+    // limit <= 0 means no clamp (converter: `limit_list[i] or None`).
+    .reg .pred %p0, %p1;
+    .reg .u32 %r<4>;
+    .reg .u64 %rd<7>;
+    .reg .f32 %f<10>;
+    ld.param.u64 %rd0, [p_dst];
+    ld.param.u64 %rd1, [p_gate];
+    ld.param.u64 %rd2, [p_up];
+    ld.param.f32 %f6, [p_limit];
+    ld.param.u32 %r0, [p_n];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra DONE;
+    mul.wide.u32 %rd3, %r1, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    add.u64 %rd5, %rd2, %rd3;
+    add.u64 %rd6, %rd0, %rd3;
+    ld.global.f32 %f0, [%rd4]; // gate raw
+    ld.global.f32 %f1, [%rd5]; // up raw
+    // silu(gate) = gate / (1 + exp(-gate))
+    mul.f32 %f2, %f0, 0fBF800000;
+    mul.f32 %f2, %f2, 0f3FB8AA3B;
+    ex2.approx.ftz.f32 %f3, %f2;
+    add.f32 %f3, %f3, 0f3F800000;
+    rcp.approx.ftz.f32 %f4, %f3;
+    mul.f32 %f5, %f0, %f4; // f5 = silu(gate)
+    // If limit > 0: gate = min(silu(gate), limit); up = clamp(up, -limit, +limit)
+    setp.gt.f32 %p1, %f6, 0f00000000;
+    @!%p1 bra NO_CLAMP;
+    min.f32 %f5, %f5, %f6;       // gate = min(silu(gate), limit)
+    mul.f32 %f7, %f6, 0fBF800000; // -limit
+    max.f32 %f1, %f1, %f7;        // up = max(up, -limit)
+    min.f32 %f1, %f1, %f6;        // up = min(up, +limit)
+NO_CLAMP:
+    mul.f32 %f5, %f5, %f1;
+    st.global.f32 [%rd6], %f5;
+DONE:
+    ret;
+}
+
 .visible .entry vec_sigmoid_mul_f32(
     .param .u64 p_dst,
     .param .u64 p_x,
@@ -2551,6 +2605,1356 @@ L2:
     st.global.f32 [%rd5], %f2;
     add.u32 %r4, %r4, 32;
     bra L2;
+DONE:
+    ret;
+}
+// ---- BailingMoE V3 (Ling 3.3) KDA kernels ----
+
+.visible .entry kda_gate_f32(
+    .param .u64 p_out,
+    .param .u64 p_raw,
+    .param .u64 p_a_log,
+    .param .f32 p_lower_bound,
+    .param .u32 p_head_dim,
+    .param .u32 p_n
+) {
+    // out[i] = sigmoid(raw[i] * a_log[i / head_dim]) * lower_bound
+    // Grid-stride loop over n = head_dim * n_head elements.
+    .reg .pred %p<3>;
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<8>;
+    .reg .f32 %f<10>;
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_raw];
+    ld.param.u64 %rd2, [p_a_log];
+    ld.param.f32 %f0, [p_lower_bound];
+    ld.param.u32 %r0, [p_head_dim];
+    ld.param.u32 %r1, [p_n];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r6, %r2, %r3, %r4; // i = blockIdx.x * blockDim.x + threadIdx.x
+    mov.u32 %r8, %nctaid.x;
+    mul.lo.u32 %r9, %r8, %r3;       // stride = gridDim.x * blockDim.x
+LOOP:
+    setp.ge.u32 %p0, %r6, %r1;
+    @%p0 bra DONE;
+    // h = i / head_dim
+    div.u32 %r7, %r6, %r0;
+    mul.wide.u32 %rd3, %r7, 4;
+    add.u64 %rd4, %rd2, %rd3;
+    ld.global.f32 %f1, [%rd4]; // a_log[h]
+    mul.wide.u32 %rd3, %r6, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f2, [%rd4]; // raw[i]
+    mul.f32 %f3, %f2, %f1;     // raw * a_log
+    // sigmoid(x) = 1 / (1 + exp(-x))
+    mul.f32 %f4, %f3, 0fBF800000;      // -x
+    mul.f32 %f4, %f4, 0f3FB8AA3B;      // -x * log2(e)
+    ex2.approx.ftz.f32 %f5, %f4;       // exp(-x)
+    add.f32 %f5, %f5, 0f3F800000;      // 1 + exp(-x)
+    rcp.approx.ftz.f32 %f6, %f5;       // sigmoid(x)
+    mul.f32 %f7, %f6, %f0;             // * lower_bound
+    add.u64 %rd5, %rd0, %rd3;
+    st.global.f32 [%rd5], %f7;
+    add.u32 %r6, %r6, %r9; // i += stride
+    bra LOOP;
+DONE:
+    ret;
+}
+
+.visible .entry kda_step_f32(
+    .param .u64 p_out,
+    .param .u64 p_state,
+    .param .u64 p_q,
+    .param .u64 p_k,
+    .param .u64 p_v,
+    .param .u64 p_g,
+    .param .u64 p_beta,
+    .param .u32 p_kdim,
+    .param .u32 p_vdim,
+    .param .u32 p_heads
+) {
+    // 1 CTA per head (grid.x = heads), block.x = vdim (assumes vdim <= 128, kdim <= 128).
+    // State layout per head: S[row_v=0..vdim, col_k=0..kdim] (row-major: row_v * kdim + col_k).
+    // g is per-key-dim log-decay [kdim] (NOT scalar per head like gdn_step_f32).
+    // Single step:
+    //   S[row, j] *= exp(g[j])           (per-column decay)
+    //   kv_mem[row] = sum_j S[row, j] * k[j]
+    //   delta[row]  = beta * (v[row] - kv_mem[row])
+    //   S[row, j]  += delta[row] * k[j]
+    //   out[row]    = sum_j S[row, j] * q[j]
+    .shared .align 4 .f32 s_k[128];
+    .shared .align 4 .f32 s_q[128];
+    .shared .align 4 .f32 s_decay[128];
+    .reg .pred %p<3>;
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<14>;
+    .reg .f32 %f<12>;
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_state];
+    ld.param.u64 %rd2, [p_q];
+    ld.param.u64 %rd3, [p_k];
+    ld.param.u64 %rd4, [p_v];
+    ld.param.u64 %rd5, [p_g];
+    ld.param.u64 %rd6, [p_beta];
+    ld.param.u32 %r0, [p_kdim];
+    ld.param.u32 %r1, [p_vdim];
+    ld.param.u32 %r2, [p_heads];
+    mov.u32 %r3, %ctaid.x; // head
+    mov.u32 %r4, %tid.x;   // row / col index
+    setp.ge.u32 %p0, %r3, %r2;
+    @%p0 bra DONE;
+    // Load k[head, tid], q[head, tid], g[head, tid] into shared; compute decay = exp(g)
+    setp.lt.u32 %p1, %r4, %r0;
+    @!%p1 bra SYNC0;
+    mad.lo.u32 %r5, %r3, %r0, %r4; // head * kdim + tid
+    mul.wide.u32 %rd7, %r5, 4;
+    add.u64 %rd8, %rd3, %rd7;
+    ld.global.f32 %f0, [%rd8]; // k[head, tid]
+    mov.u32 %r6, s_k;
+    shl.b32 %r7, %r4, 2;
+    add.u32 %r6, %r6, %r7;
+    st.shared.f32 [%r6], %f0;
+    add.u64 %rd8, %rd2, %rd7;
+    ld.global.f32 %f1, [%rd8]; // q[head, tid]
+    mov.u32 %r6, s_q;
+    add.u32 %r6, %r6, %r7;
+    st.shared.f32 [%r6], %f1;
+    add.u64 %rd8, %rd5, %rd7;
+    ld.global.f32 %f2, [%rd8]; // g[head, tid]
+    mul.f32 %f2, %f2, 0f3FB8AA3B; // * log2(e)
+    ex2.approx.ftz.f32 %f2, %f2;  // decay = exp(g)
+    mov.u32 %r6, s_decay;
+    add.u32 %r6, %r6, %r7;
+    st.shared.f32 [%r6], %f2;
+SYNC0:
+    bar.sync 0;
+    setp.ge.u32 %p0, %r4, %r1;
+    @%p0 bra DONE;
+    // Load beta[head]
+    mul.wide.u32 %rd7, %r3, 4;
+    add.u64 %rd8, %rd6, %rd7;
+    ld.global.f32 %f3, [%rd8]; // beta
+    // Row pointer in state: head * vdim * kdim + row * kdim
+    mul.lo.u32 %r5, %r3, %r1;
+    add.u32 %r5, %r5, %r4;
+    mul.lo.u32 %r5, %r5, %r0;
+    mul.wide.u32 %rd9, %r5, 4;
+    add.u64 %rd10, %rd1, %rd9;
+    // Pass 1: decay S[row, j] *= decay[j], compute kv_mem = sum(S[row, j] * k[j])
+    mov.f32 %f4, 0f00000000;
+    mov.u32 %r8, 0;
+P1:
+    setp.ge.u32 %p1, %r8, %r0;
+    @%p1 bra P1_END;
+    mul.wide.u32 %rd7, %r8, 4;
+    add.u64 %rd11, %rd10, %rd7;
+    ld.global.f32 %f5, [%rd11];
+    mov.u32 %r6, s_decay;
+    shl.b32 %r7, %r8, 2;
+    add.u32 %r6, %r6, %r7;
+    ld.shared.f32 %f6, [%r6]; // decay[j]
+    mul.f32 %f5, %f5, %f6;
+    st.global.f32 [%rd11], %f5;
+    mov.u32 %r6, s_k;
+    add.u32 %r6, %r6, %r7;
+    ld.shared.f32 %f7, [%r6]; // k[j]
+    fma.rn.f32 %f4, %f5, %f7, %f4;
+    add.u32 %r8, %r8, 1;
+    bra P1;
+P1_END:
+    // Load v[head, row]
+    mad.lo.u32 %r9, %r3, %r1, %r4;
+    mul.wide.u32 %rd7, %r9, 4;
+    add.u64 %rd8, %rd4, %rd7;
+    ld.global.f32 %f8, [%rd8];
+    sub.f32 %f9, %f8, %f4;
+    mul.f32 %f9, %f9, %f3; // delta = beta * (v - kv_mem)
+    // Pass 2: S[row, j] += delta * k[j], out += S[row, j] * q[j]
+    mov.f32 %f10, 0f00000000;
+    mov.u32 %r8, 0;
+P2:
+    setp.ge.u32 %p1, %r8, %r0;
+    @%p1 bra P2_END;
+    mul.wide.u32 %rd7, %r8, 4;
+    add.u64 %rd11, %rd10, %rd7;
+    ld.global.f32 %f5, [%rd11];
+    mov.u32 %r6, s_k;
+    shl.b32 %r7, %r8, 2;
+    add.u32 %r6, %r6, %r7;
+    ld.shared.f32 %f6, [%r6]; // k[j]
+    fma.rn.f32 %f5, %f9, %f6, %f5; // S[row,j] += delta * k[j]
+    st.global.f32 [%rd11], %f5;
+    mov.u32 %r6, s_q;
+    add.u32 %r6, %r6, %r7;
+    ld.shared.f32 %f6, [%r6]; // q[j]
+    fma.rn.f32 %f10, %f5, %f6, %f10;
+    add.u32 %r8, %r8, 1;
+    bra P2;
+P2_END:
+    mul.wide.u32 %rd7, %r9, 4;
+    add.u64 %rd8, %rd0, %rd7;
+    st.global.f32 [%rd8], %f10;
+DONE:
+    ret;
+}
+
+// ---- BailingMoE V3 (Ling 3.3) MLA absorbed-attention kernels ----
+
+.visible .entry indexer_store_f32(
+    .param .u64 p_raw_k_cache,
+    .param .u64 p_raw_gate_cache,
+    .param .u64 p_k,
+    .param .u64 p_gate,
+    .param .u32 p_pos,
+    .param .u32 p_dim,
+    .param .u32 p_max_ctx
+) {
+    // Store current token's indexer K and gate into raw caches at row `pos`.
+    // raw_k_cache: [max_ctx, dim], raw_gate_cache: [max_ctx, dim], both f32 row-major.
+    // k: [dim], gate: [dim]. Grid-stride over dim elements.
+    .reg .pred %p<2>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd0, [p_raw_k_cache];
+    ld.param.u64 %rd1, [p_raw_gate_cache];
+    ld.param.u64 %rd2, [p_k];
+    ld.param.u64 %rd3, [p_gate];
+    ld.param.u32 %r0, [p_pos];
+    ld.param.u32 %r1, [p_dim];
+    ld.param.u32 %r2, [p_max_ctx];
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mov.u32 %r5, %tid.x;
+    mad.lo.u32 %r6, %r3, %r4, %r5; // i
+    mov.u32 %r7, %nctaid.x;
+    mul.lo.u32 %r8, %r7, %r4; // stride
+STORE_LOOP:
+    setp.ge.u32 %p0, %r6, %r1;
+    @%p0 bra DONE;
+    setp.ge.u32 %p1, %r0, %r2;
+    @%p1 bra DONE;
+    // cache_row = pos * dim; dst_idx = cache_row + i
+    mul.lo.u32 %r9, %r0, %r1;
+    add.u32 %r9, %r9, %r6;
+    mul.wide.u32 %rd4, %r9, 4;
+    mul.wide.u32 %rd5, %r6, 4;
+    add.u64 %rd6, %rd2, %rd5;
+    ld.global.f32 %f0, [%rd6]; // k[i]
+    add.u64 %rd7, %rd0, %rd4;
+    st.global.f32 [%rd7], %f0;
+    add.u64 %rd8, %rd3, %rd5;
+    ld.global.f32 %f1, [%rd8]; // gate[i]
+    add.u64 %rd9, %rd1, %rd4;
+    st.global.f32 [%rd9], %f1;
+    add.u32 %r6, %r6, %r8;
+    bra STORE_LOOP;
+DONE:
+    ret;
+}
+
+.visible .entry indexer_pool_f32(
+    .param .u64 p_pooled_cache,
+    .param .u64 p_raw_k_cache,
+    .param .u64 p_raw_gate_cache,
+    .param .u64 p_ape,
+    .param .u64 p_norm_w,
+    .param .u64 p_norm_b,
+    .param .u32 p_block_idx,
+    .param .u32 p_kpool,
+    .param .u32 p_dim,
+    .param .u32 p_rotary_dim,
+    .param .u32 p_max_ctx,
+    .param .f32 p_eps,
+    .param .u32 p_rope_pos,
+    .param .f32 p_freq_base
+) {
+    // Weighted pooling + LayerNorm + leading-dim interleaved RoPE for one complete block.
+    // For block b (kpool consecutive tokens starting at b*kpool):
+    //   logits[j,d] = raw_gate[b*kpool+j, d] + ape[j, d]     (ape layout: [kpool, dim])
+    //   probs[j,d]  = softmax_over_j(logits[:,d])              (per-channel softmax over block)
+    //   pooled[d]   = sum_j probs[j,d] * raw_k[b*kpool+j, d]
+    //   normed[d]   = LayerNorm(pooled, norm_w, norm_b, eps)   (across dim)
+    //   out[d]      = RoPE_interleaved_leading(normed, rotary_dim, pos=b*kpool)
+    //   pooled_cache[b, d] = out[d]
+    // Single CTA, 128 threads. dim <= 128, kpool <= 8.
+    .shared .align 4 .f32 s_pooled[128];
+    .shared .align 4 .f32 s_mean;
+    .shared .align 4 .f32 s_var;
+    .shared .align 4 .f32 s_red[4];
+    .reg .pred %p<5>;
+    .reg .u32 %r<20>;
+    .reg .u64 %rd<16>;
+    .reg .f32 %f<20>;
+    ld.param.u64 %rd0, [p_pooled_cache];
+    ld.param.u64 %rd1, [p_raw_k_cache];
+    ld.param.u64 %rd2, [p_raw_gate_cache];
+    ld.param.u64 %rd3, [p_ape];
+    ld.param.u64 %rd4, [p_norm_w];
+    ld.param.u64 %rd5, [p_norm_b];
+    ld.param.u32 %r0, [p_block_idx];
+    ld.param.u32 %r1, [p_kpool];
+    ld.param.u32 %r2, [p_dim];
+    ld.param.u32 %r3, [p_rotary_dim];
+    ld.param.u32 %r4, [p_max_ctx];
+    ld.param.f32 %f0, [p_eps];
+    ld.param.u32 %r5, [p_rope_pos];
+    ld.param.f32 %f1, [p_freq_base];
+    mov.u32 %r6, %tid.x; // 0..128
+
+    // base_token = block_idx * kpool
+    mul.lo.u32 %r7, %r0, %r1;
+
+    // Pass 1: compute pooled[d] = sum_j softmax_j(gate[j,d]+ape[j,d]) * raw_k[j,d]
+    // For each channel d (thread-strided), compute softmax over kpool then weighted sum.
+    mov.u32 %r8, %r6; // d = tid
+POOL_D_LOOP:
+    setp.ge.u32 %p0, %r8, %r2;
+    @%p0 bra POOL_D_DONE;
+    // Find max logit over j for numerical stability
+    mov.f32 %f2, 0fFF800000; // -inf
+    mov.u32 %r9, 0; // j
+POOL_MAX_LOOP:
+    setp.ge.u32 %p1, %r9, %r1;
+    @%p1 bra POOL_MAX_DONE;
+    // gate_idx = (base_token + j) * dim + d
+    add.u32 %r10, %r7, %r9;
+    mul.lo.u32 %r10, %r10, %r2;
+    add.u32 %r10, %r10, %r8;
+    mul.wide.u32 %rd6, %r10, 4;
+    add.u64 %rd7, %rd2, %rd6;
+    ld.global.f32 %f3, [%rd7]; // gate[j,d]
+    // ape_idx = j * dim + d
+    mul.lo.u32 %r11, %r9, %r2;
+    add.u32 %r11, %r11, %r8;
+    mul.wide.u32 %rd8, %r11, 4;
+    add.u64 %rd9, %rd3, %rd8;
+    ld.global.f32 %f4, [%rd9]; // ape[j,d]
+    add.f32 %f5, %f3, %f4; // logit
+    max.f32 %f2, %f2, %f5;
+    add.u32 %r9, %r9, 1;
+    bra POOL_MAX_LOOP;
+POOL_MAX_DONE:
+    // Compute sum of exp(logit - max) and weighted sum of raw_k
+    mov.f32 %f6, 0f00000000; // sum_exp
+    mov.f32 %f7, 0f00000000; // weighted_sum
+    mov.u32 %r9, 0; // j
+POOL_SUM_LOOP:
+    setp.ge.u32 %p1, %r9, %r1;
+    @%p1 bra POOL_SUM_DONE;
+    add.u32 %r10, %r7, %r9;
+    mul.lo.u32 %r10, %r10, %r2;
+    add.u32 %r10, %r10, %r8;
+    mul.wide.u32 %rd6, %r10, 4;
+    add.u64 %rd7, %rd2, %rd6;
+    ld.global.f32 %f3, [%rd7]; // gate[j,d]
+    mul.lo.u32 %r11, %r9, %r2;
+    add.u32 %r11, %r11, %r8;
+    mul.wide.u32 %rd8, %r11, 4;
+    add.u64 %rd9, %rd3, %rd8;
+    ld.global.f32 %f4, [%rd9]; // ape[j,d]
+    add.f32 %f5, %f3, %f4; // logit
+    sub.f32 %f8, %f5, %f2; // logit - max
+    mul.f32 %f8, %f8, 0f3FB8AA3B; // * log2(e)
+    ex2.approx.ftz.f32 %f9, %f8; // exp(logit - max)
+    add.f32 %f6, %f6, %f9; // sum_exp += exp
+    // raw_k[j,d]
+    add.u64 %rd10, %rd1, %rd6;
+    ld.global.f32 %f10, [%rd10]; // raw_k[j,d]
+    fma.rn.f32 %f7, %f9, %f10, %f7; // weighted_sum += exp * raw_k
+    add.u32 %r9, %r9, 1;
+    bra POOL_SUM_LOOP;
+POOL_SUM_DONE:
+    // pooled[d] = weighted_sum / sum_exp
+    rcp.approx.ftz.f32 %f11, %f6;
+    mul.f32 %f12, %f7, %f11;
+    // Store to shared for LayerNorm
+    mov.u32 %r12, s_pooled;
+    shl.b32 %r13, %r8, 2;
+    add.u32 %r12, %r12, %r13;
+    st.shared.f32 [%r12], %f12;
+    add.u32 %r8, %r8, 128;
+    bra POOL_D_LOOP;
+POOL_D_DONE:
+    bar.sync 0;
+
+    // Pass 2: LayerNorm across dim - compute mean
+    mov.f32 %f13, 0f00000000;
+    mov.u32 %r8, %r6;
+LN_MEAN_LOOP:
+    setp.ge.u32 %p0, %r8, %r2;
+    @%p0 bra LN_MEAN_DONE;
+    mov.u32 %r12, s_pooled;
+    shl.b32 %r13, %r8, 2;
+    add.u32 %r12, %r12, %r13;
+    ld.shared.f32 %f14, [%r12];
+    add.f32 %f13, %f13, %f14;
+    add.u32 %r8, %r8, 128;
+    bra LN_MEAN_LOOP;
+LN_MEAN_DONE:
+    // Warp reduce sum
+    shfl.sync.bfly.b32 %f15, %f13, 16, 31, 0xffffffff; add.f32 %f13, %f13, %f15;
+    shfl.sync.bfly.b32 %f15, %f13, 8, 31, 0xffffffff; add.f32 %f13, %f13, %f15;
+    shfl.sync.bfly.b32 %f15, %f13, 4, 31, 0xffffffff; add.f32 %f13, %f13, %f15;
+    shfl.sync.bfly.b32 %f15, %f13, 2, 31, 0xffffffff; add.f32 %f13, %f13, %f15;
+    shfl.sync.bfly.b32 %f15, %f13, 1, 31, 0xffffffff; add.f32 %f13, %f13, %f15;
+    and.b32 %r14, %r6, 31;
+    shr.u32 %r15, %r6, 5;
+    setp.eq.u32 %p2, %r14, 0;
+    @!%p2 bra LN_MEAN_SYNC;
+    mov.u32 %r12, s_red;
+    shl.b32 %r13, %r15, 2;
+    add.u32 %r12, %r12, %r13;
+    st.shared.f32 [%r12], %f13;
+LN_MEAN_SYNC:
+    bar.sync 0;
+    setp.eq.u32 %p2, %r6, 0;
+    @!%p2 bra LN_MEAN_BCAST;
+    mov.u32 %r12, s_red;
+    ld.shared.f32 %f13, [%r12];
+    ld.shared.f32 %f15, [%r12+4]; add.f32 %f13, %f13, %f15;
+    ld.shared.f32 %f15, [%r12+8]; add.f32 %f13, %f13, %f15;
+    ld.shared.f32 %f15, [%r12+12]; add.f32 %f13, %f13, %f15;
+    cvt.rn.f32.u32 %f16, %r2;
+    div.rn.f32 %f13, %f13, %f16; // mean = sum / dim
+    mov.u32 %r12, s_mean;
+    st.shared.f32 [%r12], %f13;
+LN_MEAN_BCAST:
+    bar.sync 0;
+    mov.u32 %r12, s_mean;
+    ld.shared.f32 %f13, [%r12]; // mean
+
+    // Pass 3: compute variance
+    mov.f32 %f14, 0f00000000;
+    mov.u32 %r8, %r6;
+LN_VAR_LOOP:
+    setp.ge.u32 %p0, %r8, %r2;
+    @%p0 bra LN_VAR_DONE;
+    mov.u32 %r12, s_pooled;
+    shl.b32 %r13, %r8, 2;
+    add.u32 %r12, %r12, %r13;
+    ld.shared.f32 %f15, [%r12];
+    sub.f32 %f16, %f15, %f13; // x - mean
+    fma.rn.f32 %f14, %f16, %f16, %f14;
+    add.u32 %r8, %r8, 128;
+    bra LN_VAR_LOOP;
+LN_VAR_DONE:
+    shfl.sync.bfly.b32 %f15, %f14, 16, 31, 0xffffffff; add.f32 %f14, %f14, %f15;
+    shfl.sync.bfly.b32 %f15, %f14, 8, 31, 0xffffffff; add.f32 %f14, %f14, %f15;
+    shfl.sync.bfly.b32 %f15, %f14, 4, 31, 0xffffffff; add.f32 %f14, %f14, %f15;
+    shfl.sync.bfly.b32 %f15, %f14, 2, 31, 0xffffffff; add.f32 %f14, %f14, %f15;
+    shfl.sync.bfly.b32 %f15, %f14, 1, 31, 0xffffffff; add.f32 %f14, %f14, %f15;
+    setp.eq.u32 %p3, %r14, 0;
+    @!%p3 bra LN_VAR_SYNC;
+    mov.u32 %r12, s_red;
+    shl.b32 %r13, %r15, 2;
+    add.u32 %r12, %r12, %r13;
+    st.shared.f32 [%r12], %f14;
+LN_VAR_SYNC:
+    bar.sync 0;
+    setp.eq.u32 %p3, %r6, 0;
+    @!%p3 bra LN_VAR_BCAST;
+    mov.u32 %r12, s_red;
+    ld.shared.f32 %f14, [%r12];
+    ld.shared.f32 %f15, [%r12+4]; add.f32 %f14, %f14, %f15;
+    ld.shared.f32 %f15, [%r12+8]; add.f32 %f14, %f14, %f15;
+    ld.shared.f32 %f15, [%r12+12]; add.f32 %f14, %f14, %f15;
+    cvt.rn.f32.u32 %f16, %r2;
+    div.rn.f32 %f14, %f14, %f16; // var = sum_sq / dim
+    add.f32 %f14, %f14, %f0; // var + eps
+    rsqrt.approx.f32 %f17, %f14; // inv_std
+    mov.u32 %r12, s_var;
+    st.shared.f32 [%r12], %f17;
+LN_VAR_BCAST:
+    bar.sync 0;
+    mov.u32 %r12, s_var;
+    ld.shared.f32 %f17, [%r12]; // inv_std
+
+    // Pass 4: LayerNorm affine + leading-dim interleaved RoPE + store
+    // First apply LayerNorm: normed[d] = (pooled[d] - mean) * inv_std * w[d] + b[d]
+    mov.u32 %r8, %r6;
+LN_AFFINE_LOOP:
+    setp.ge.u32 %p0, %r8, %r2;
+    @%p0 bra LN_AFFINE_DONE;
+    mov.u32 %r12, s_pooled;
+    shl.b32 %r13, %r8, 2;
+    add.u32 %r12, %r12, %r13;
+    ld.shared.f32 %f15, [%r12];
+    sub.f32 %f16, %f15, %f13; // x - mean
+    mul.f32 %f16, %f16, %f17; // * inv_std
+    mul.wide.u32 %rd6, %r8, 4;
+    add.u64 %rd7, %rd4, %rd6;
+    ld.global.f32 %f18, [%rd7]; // norm_w[d]
+    add.u64 %rd8, %rd5, %rd6;
+    ld.global.f32 %f19, [%rd8]; // norm_b[d]
+    fma.rn.f32 %f16, %f16, %f18, %f19; // * w + b
+    st.shared.f32 [%r12], %f16; // store back to shared
+    add.u32 %r8, %r8, 128;
+    bra LN_AFFINE_LOOP;
+LN_AFFINE_DONE:
+    bar.sync 0;
+
+    // Pass 5: interleaved RoPE on leading rotary_dim channels
+    // pair i = (2i, 2i+1) for i in 0..rotary_dim/2
+    shr.u32 %r16, %r3, 1; // half = rotary_dim / 2
+    mov.u32 %r8, %r6;
+ROPE_LOOP:
+    setp.ge.u32 %p0, %r8, %r16;
+    @%p0 bra ROPE_DONE;
+    // freq = freq_base ^ (-2*i / rotary_dim)
+    cvt.rn.f32.u32 %f2, %r8;
+    mul.f32 %f2, %f2, 0fC0000000;
+    cvt.rn.f32.u32 %f3, %r3;
+    div.rn.f32 %f2, %f2, %f3;
+    lg2.approx.ftz.f32 %f4, %f1;
+    mul.f32 %f2, %f2, %f4;
+    ex2.approx.ftz.f32 %f5, %f2;
+    cvt.rn.f32.u32 %f6, %r5;
+    mul.f32 %f7, %f6, %f5; // angle = pos * freq
+    sin.approx.ftz.f32 %f8, %f7; // sin
+    cos.approx.ftz.f32 %f9, %f7; // cos
+    // indices: i0 = 2*i, i1 = 2*i + 1
+    shl.b32 %r17, %r8, 1;
+    add.u32 %r18, %r17, 1;
+    // load x0, x1 from shared
+    mov.u32 %r12, s_pooled;
+    shl.b32 %r13, %r17, 2;
+    add.u32 %r12, %r12, %r13;
+    ld.shared.f32 %f10, [%r12]; // x0
+    mov.u32 %r12, s_pooled;
+    shl.b32 %r13, %r18, 2;
+    add.u32 %r12, %r12, %r13;
+    ld.shared.f32 %f11, [%r12]; // x1
+    // y0 = x0*cos - x1*sin; y1 = x0*sin + x1*cos
+    mul.f32 %f12, %f11, %f8;
+    mul.f32 %f13, %f10, %f9;
+    sub.f32 %f14, %f13, %f12; // y0
+    mul.f32 %f15, %f10, %f8;
+    fma.rn.f32 %f16, %f11, %f9, %f15; // y1
+    // store back
+    mov.u32 %r12, s_pooled;
+    shl.b32 %r13, %r17, 2;
+    add.u32 %r12, %r12, %r13;
+    st.shared.f32 [%r12], %f14;
+    mov.u32 %r12, s_pooled;
+    shl.b32 %r13, %r18, 2;
+    add.u32 %r12, %r12, %r13;
+    st.shared.f32 [%r12], %f16;
+    add.u32 %r8, %r8, 128;
+    bra ROPE_LOOP;
+ROPE_DONE:
+    bar.sync 0;
+
+    // Pass 6: write pooled_cache[block_idx, d] = s_pooled[d]
+    mov.u32 %r8, %r6;
+WRITE_LOOP:
+    setp.ge.u32 %p0, %r8, %r2;
+    @%p0 bra DONE;
+    mov.u32 %r12, s_pooled;
+    shl.b32 %r13, %r8, 2;
+    add.u32 %r12, %r12, %r13;
+    ld.shared.f32 %f2, [%r12];
+    // dst_idx = block_idx * dim + d
+    mul.lo.u32 %r9, %r0, %r2;
+    add.u32 %r9, %r9, %r8;
+    mul.wide.u32 %rd6, %r9, 4;
+    add.u64 %rd7, %rd0, %rd6;
+    st.global.f32 [%rd7], %f2;
+    add.u32 %r8, %r8, 128;
+    bra WRITE_LOOP;
+DONE:
+    ret;
+}
+
+.visible .entry mla_rope_trailing_f32(
+    .param .u64 p_x,
+    .param .u32 p_hdim,
+    .param .u32 p_nheads,
+    .param .u32 p_pos,
+    .param .u32 p_nrot,
+    .param .f32 p_freq_base,
+    .param .u32 p_neox
+) {
+    // Like rope_f32 but applies RoPE to the TRAILING p_nrot dims of each head
+    // (MLA: qk_nope dims first, then qk_rope dims). grid.x = n_heads, block.x = 64.
+    .reg .pred %p<5>;
+    .reg .u32 %r<14>;
+    .reg .u64 %rd<5>;
+    .reg .f32 %f<14>;
+    ld.param.u64 %rd0, [p_x];
+    ld.param.u32 %r0, [p_hdim];
+    ld.param.u32 %r1, [p_nheads];
+    ld.param.u32 %r2, [p_pos];
+    ld.param.u32 %r3, [p_nrot];
+    ld.param.f32 %f0, [p_freq_base];
+    ld.param.u32 %r4, [p_neox];
+    mov.u32 %r5, %ctaid.x;
+    setp.ge.u32 %p0, %r5, %r1;
+    @%p0 bra DONE;
+    shr.u32 %r6, %r3, 1;       // half = nrot / 2
+    sub.u32 %r12, %r0, %r3;    // rope_offset = hdim - nrot
+    mov.u32 %r7, %tid.x;
+LOOP:
+    setp.ge.u32 %p1, %r7, %r6;
+    @%p1 bra DONE;
+    // freq = freq_base ^ (-2*i / nrot)
+    cvt.rn.f32.u32 %f1, %r7;
+    mul.f32 %f1, %f1, 0fC0000000;
+    cvt.rn.f32.u32 %f2, %r3;
+    div.rn.f32 %f1, %f1, %f2;
+    lg2.approx.ftz.f32 %f3, %f0;
+    mul.f32 %f1, %f1, %f3;
+    ex2.approx.ftz.f32 %f4, %f1;
+    cvt.rn.f32.u32 %f5, %r2;
+    mul.f32 %f6, %f5, %f4;
+    sin.approx.ftz.f32 %f7, %f6;
+    cos.approx.ftz.f32 %f8, %f6;
+    setp.ne.u32 %p2, %r4, 0;
+    // pair indices within the rope sub-range, then add rope_offset
+    shl.b32 %r8, %r7, 1;       // 2*i (interleaved first)
+    add.u32 %r9, %r7, %r6;     // i + half (neox first)
+    selp.u32 %r8, %r7, %r8, %p2;   // neox ? i : 2*i
+    shl.b32 %r9, %r7, 1;
+    add.u32 %r9, %r9, 1;       // 2*i + 1 (interleaved second)
+    add.u32 %r10, %r7, %r6;    // i + half (neox second)
+    selp.u32 %r9, %r10, %r9, %p2;  // neox ? i+half : 2*i+1
+    add.u32 %r8, %r8, %r12;    // + rope_offset
+    add.u32 %r9, %r9, %r12;    // + rope_offset
+    mul.lo.u32 %r10, %r5, %r0; // head * hdim
+    add.u32 %r11, %r10, %r8;
+    mul.wide.u32 %rd1, %r11, 4;
+    add.u64 %rd2, %rd0, %rd1;
+    add.u32 %r11, %r10, %r9;
+    mul.wide.u32 %rd3, %r11, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f9, [%rd2];
+    ld.global.f32 %f10, [%rd4];
+    mul.f32 %f11, %f10, %f7;
+    mul.f32 %f12, %f9, %f8;
+    sub.f32 %f12, %f12, %f11;
+    st.global.f32 [%rd2], %f12;
+    mul.f32 %f13, %f9, %f7;
+    fma.rn.f32 %f13, %f10, %f8, %f13;
+    st.global.f32 [%rd4], %f13;
+    mov.u32 %r11, %ntid.x;
+    add.u32 %r7, %r7, %r11;
+    bra LOOP;
+DONE:
+    ret;
+}
+
+.visible .entry mla_extract_nope_f32(
+    .param .u64 p_out,
+    .param .u64 p_q_full,
+    .param .u32 p_n_head,
+    .param .u32 p_qk_nope,
+    .param .u32 p_qk_total
+) {
+    // Extract NoPE channels from interleaved Q layout.
+    // q_full: [n_head, qk_total] where each head = [nope(qk_nope), rope(qk_total - qk_nope)].
+    // out: [n_head, qk_nope] contiguous. Grid-stride over n_head * qk_nope.
+    .reg .pred %p<2>;
+    .reg .u32 %r<13>;
+    .reg .u64 %rd<6>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_q_full];
+    ld.param.u32 %r0, [p_n_head];
+    ld.param.u32 %r1, [p_qk_nope];
+    ld.param.u32 %r2, [p_qk_total];
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mov.u32 %r5, %tid.x;
+    mad.lo.u32 %r6, %r3, %r4, %r5; // flat idx in [0, n_head * qk_nope)
+    mov.u32 %r7, %nctaid.x;
+    mul.lo.u32 %r8, %r7, %r4; // stride
+    mul.lo.u32 %r9, %r0, %r1; // total = n_head * qk_nope
+EX_LOOP:
+    setp.ge.u32 %p0, %r6, %r9;
+    @%p0 bra DONE;
+    // h = idx / qk_nope, d = idx % qk_nope
+    div.u32 %r10, %r6, %r1;   // h (reuse r10; need more regs)
+    // PTX doesn't have rem directly; compute d = idx - h * qk_nope
+    mul.lo.u32 %r11, %r10, %r1;
+    sub.u32 %r11, %r6, %r11;  // d
+    // src = q_full + (h * qk_total + d) * 4
+    mad.lo.u32 %r12, %r10, %r2, %r11;
+    mul.wide.u32 %rd2, %r12, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    ld.global.f32 %f0, [%rd3];
+    mul.wide.u32 %rd4, %r6, 4;
+    add.u64 %rd5, %rd0, %rd4;
+    st.global.f32 [%rd5], %f0;
+    add.u32 %r6, %r6, %r8;
+    bra EX_LOOP;
+DONE:
+    ret;
+}
+
+.visible .entry mla_build_q_eff_f32(
+    .param .u64 p_q_eff,
+    .param .u64 p_q_abs,
+    .param .u64 p_q_full,
+    .param .u32 p_n_head,
+    .param .u32 p_kv_lora,
+    .param .u32 p_qk_nope,
+    .param .u32 p_qk_total
+) {
+    // Build Q_eff: [n_head, qk_total_out] where qk_total_out = kv_lora + (qk_total - qk_nope).
+    // q_eff[h, 0..kv_lora] = q_abs[h, 0..kv_lora]
+    // q_eff[h, kv_lora..] = q_full[h, qk_nope..qk_total]  (the rope channels)
+    // Grid-stride over n_head * (kv_lora + qk_rope).
+    .reg .pred %p<2>;
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<8>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd0, [p_q_eff];
+    ld.param.u64 %rd1, [p_q_abs];
+    ld.param.u64 %rd2, [p_q_full];
+    ld.param.u32 %r0, [p_n_head];
+    ld.param.u32 %r1, [p_kv_lora];
+    ld.param.u32 %r2, [p_qk_nope];
+    ld.param.u32 %r3, [p_qk_total];
+    sub.u32 %r4, %r3, %r2;       // qk_rope = qk_total - qk_nope
+    add.u32 %r5, %r1, %r4;       // qk_total_out = kv_lora + qk_rope
+    mul.lo.u32 %r6, %r0, %r5;    // total elements
+    mov.u32 %r7, %ctaid.x;
+    mov.u32 %r8, %ntid.x;
+    mov.u32 %r9, %tid.x;
+    mad.lo.u32 %r10, %r7, %r8, %r9; // flat idx
+    mov.u32 %r11, %nctaid.x;
+    mul.lo.u32 %r12, %r11, %r8;  // stride
+BUILD_LOOP:
+    setp.ge.u32 %p0, %r10, %r6;
+    @%p0 bra DONE;
+    div.u32 %r13, %r10, %r5;     // h = idx / qk_total_out
+    mul.lo.u32 %r14, %r13, %r5;
+    sub.u32 %r14, %r10, %r14;    // d = idx % qk_total_out
+    setp.lt.u32 %p1, %r14, %r1;  // d < kv_lora?
+    @%p1 bra FROM_ABS;
+    // From q_full rope channels: src = q_full + (h * qk_total + qk_nope + (d - kv_lora)) * 4
+    sub.u32 %r14, %r14, %r1;     // d' = d - kv_lora (rope channel idx)
+    add.u32 %r14, %r14, %r2;     // + qk_nope
+    mad.lo.u32 %r15, %r13, %r3, %r14;
+    mul.wide.u32 %rd3, %r15, 4;
+    add.u64 %rd4, %rd2, %rd3;
+    ld.global.f32 %f0, [%rd4];
+    bra WRITE_OUT;
+FROM_ABS:
+    // From q_abs: src = q_abs + (h * kv_lora + d) * 4
+    mad.lo.u32 %r15, %r13, %r1, %r14;
+    mul.wide.u32 %rd3, %r15, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f0, [%rd4];
+WRITE_OUT:
+    mul.wide.u32 %rd5, %r10, 4;
+    add.u64 %rd6, %rd0, %rd5;
+    st.global.f32 [%rd6], %f0;
+    add.u32 %r10, %r10, %r12;
+    bra BUILD_LOOP;
+DONE:
+    ret;
+}
+
+.visible .entry mla_store_cache_f32(
+    .param .u64 p_cache,
+    .param .u64 p_kv_all,
+    .param .u64 p_kv_norm,
+    .param .u32 p_pos,
+    .param .u32 p_kv_lora,
+    .param .u32 p_qk_rope,
+    .param .u32 p_max_ctx,
+    .param .f32 p_eps,
+    .param .u32 p_rope_pos,
+    .param .f32 p_freq_base
+) {
+    // Fused: RMSNorm(latent) + NeoX split-half RoPE(k_rope) + store into cache row.
+    // kv_all: [kv_lora + qk_rope] = [latent_raw(kv_lora), k_rope_raw(qk_rope)].
+    // cache: [max_ctx, kv_lora + qk_rope]; row pos = [rmsnorm(latent), rope(k_rope)].
+    // Single CTA, 128 threads. kv_lora <= 512, qk_rope <= 128.
+    .shared .align 4 .f32 s_latent[512];
+    .shared .align 4 .f32 s_red[4];
+    .shared .align 4 .f32 s_scale;
+    .reg .pred %p<4>;
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<14>;
+    ld.param.u64 %rd0, [p_cache];
+    ld.param.u64 %rd1, [p_kv_all];
+    ld.param.u64 %rd2, [p_kv_norm];
+    ld.param.u32 %r0, [p_pos];
+    ld.param.u32 %r1, [p_kv_lora];
+    ld.param.u32 %r2, [p_qk_rope];
+    ld.param.u32 %r3, [p_max_ctx];
+    ld.param.f32 %f0, [p_eps];
+    ld.param.u32 %r4, [p_rope_pos];
+    ld.param.f32 %f1, [p_freq_base];
+    mov.u32 %r5, %tid.x; // 0..128
+    add.u32 %r6, %r1, %r2; // qk_total
+    // cache row base = cache + pos * qk_total * 4
+    mul.lo.u32 %r7, %r0, %r6;
+    mul.wide.u32 %rd3, %r7, 4;
+    add.u64 %rd4, %rd0, %rd3; // cache row ptr
+
+    // Pass 1: load latent_raw into shared, compute sum of squares
+    mov.f32 %f2, 0f00000000;
+    mov.u32 %r8, %r5;
+L1:
+    setp.ge.u32 %p0, %r8, %r1;
+    @%p0 bra L1_DONE;
+    mul.wide.u32 %rd5, %r8, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f3, [%rd6]; // latent_raw[i]
+    mov.u32 %r9, s_latent;
+    shl.b32 %r10, %r8, 2;
+    add.u32 %r9, %r9, %r10;
+    st.shared.f32 [%r9], %f3;
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+    add.u32 %r8, %r8, 128;
+    bra L1;
+L1_DONE:
+    // Warp reduce sum_sq
+    shfl.sync.bfly.b32 %f4, %f2, 16, 31, 0xffffffff; add.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 8, 31, 0xffffffff; add.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 4, 31, 0xffffffff; add.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 2, 31, 0xffffffff; add.f32 %f2, %f2, %f4;
+    shfl.sync.bfly.b32 %f4, %f2, 1, 31, 0xffffffff; add.f32 %f2, %f2, %f4;
+    and.b32 %r11, %r5, 31;
+    shr.u32 %r12, %r5, 5;
+    setp.eq.u32 %p1, %r11, 0;
+    @!%p1 bra SYNC_RED;
+    mov.u32 %r9, s_red;
+    shl.b32 %r10, %r12, 2;
+    add.u32 %r9, %r9, %r10;
+    st.shared.f32 [%r9], %f2;
+SYNC_RED:
+    bar.sync 0;
+    setp.eq.u32 %p1, %r5, 0;
+    @!%p1 bra SYNC_SCALE;
+    mov.u32 %r9, s_red;
+    ld.shared.f32 %f2, [%r9];
+    ld.shared.f32 %f4, [%r9+4]; add.f32 %f2, %f2, %f4;
+    ld.shared.f32 %f4, [%r9+8]; add.f32 %f2, %f2, %f4;
+    ld.shared.f32 %f4, [%r9+12]; add.f32 %f2, %f2, %f4;
+    cvt.rn.f32.u32 %f5, %r1;
+    div.rn.f32 %f2, %f2, %f5;
+    add.f32 %f2, %f2, %f0;
+    rsqrt.approx.f32 %f6, %f2;
+    mov.u32 %r9, s_scale;
+    st.shared.f32 [%r9], %f6;
+SYNC_SCALE:
+    bar.sync 0;
+    mov.u32 %r9, s_scale;
+    ld.shared.f32 %f6, [%r9]; // rms scale
+
+    // Pass 2: write rmsnorm(latent) * kv_norm to cache row [0..kv_lora]
+    mov.u32 %r8, %r5;
+L2:
+    setp.ge.u32 %p0, %r8, %r1;
+    @%p0 bra L2_DONE;
+    mov.u32 %r9, s_latent;
+    shl.b32 %r10, %r8, 2;
+    add.u32 %r9, %r9, %r10;
+    ld.shared.f32 %f3, [%r9];
+    mul.wide.u32 %rd5, %r8, 4;
+    add.u64 %rd6, %rd2, %rd5;
+    ld.global.f32 %f7, [%rd6]; // kv_norm[i]
+    mul.f32 %f3, %f3, %f6;
+    mul.f32 %f3, %f3, %f7;
+    add.u64 %rd7, %rd4, %rd5;
+    st.global.f32 [%rd7], %f3;
+    add.u32 %r8, %r8, 128;
+    bra L2;
+L2_DONE:
+    bar.sync 0;
+
+    // Pass 3: RoPE on k_rope (NeoX split-half pairs) and write to cache row [kv_lora..qk_total]
+    // k_rope_raw is at kv_all[kv_lora..kv_lora+qk_rope]
+    // NeoX: pair i = (i, i+half), i in 0..qk_rope/2.
+    // The GGUF converter permuted kv_a_proj_with_mqa trailing rope channels to NeoX ordering.
+    shr.u32 %r13, %r2, 1; // half = qk_rope / 2
+    mov.u32 %r8, %r5;
+L3:
+    setp.ge.u32 %p0, %r8, %r13;
+    @%p0 bra DONE;
+    // freq = freq_base ^ (-2*i / qk_rope)
+    cvt.rn.f32.u32 %f8, %r8;
+    mul.f32 %f8, %f8, 0fC0000000;
+    cvt.rn.f32.u32 %f9, %r2;
+    div.rn.f32 %f8, %f8, %f9;
+    lg2.approx.ftz.f32 %f10, %f1;
+    mul.f32 %f8, %f8, %f10;
+    ex2.approx.ftz.f32 %f11, %f8;
+    cvt.rn.f32.u32 %f12, %r4;
+    mul.f32 %f13, %f12, %f11;
+    sin.approx.ftz.f32 %f7, %f13; // sin
+    cos.approx.ftz.f32 %f8, %f13; // cos (reuse f8)
+    // NeoX indices: i0 = kv_lora + i, i1 = kv_lora + i + half
+    add.u32 %r14, %r8, %r1;   // i0 = kv_lora + i
+    add.u32 %r15, %r14, %r13; // i1 = i0 + half
+    mul.wide.u32 %rd5, %r14, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f9, [%rd6]; // x0
+    mul.wide.u32 %rd5, %r15, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f10, [%rd6]; // x1
+    // y0 = x0 * cos - x1 * sin
+    mul.f32 %f11, %f10, %f7;
+    mul.f32 %f12, %f9, %f8;
+    sub.f32 %f12, %f12, %f11;
+    // y1 = x0 * sin + x1 * cos
+    mul.f32 %f13, %f9, %f7;
+    fma.rn.f32 %f13, %f10, %f8, %f13;
+    // write to cache row
+    mul.wide.u32 %rd5, %r14, 4;
+    add.u64 %rd7, %rd4, %rd5;
+    st.global.f32 [%rd7], %f12;
+    mul.wide.u32 %rd5, %r15, 4;
+    add.u64 %rd7, %rd4, %rd5;
+    st.global.f32 [%rd7], %f13;
+    add.u32 %r8, %r8, 128;
+    bra L3;
+DONE:
+    ret;
+}
+
+.visible .entry mla_head_gate_f32(
+    .param .u64 p_out,
+    .param .u64 p_x,
+    .param .u64 p_gate,
+    .param .u32 p_v_dim,
+    .param .u32 p_n
+) {
+    // out[h * v_dim + d] = x[h * v_dim + d] * sigmoid(gate[h])
+    // n = n_head * v_dim total elements. Grid-stride loop.
+    .reg .pred %p<2>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<8>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_x];
+    ld.param.u64 %rd2, [p_gate];
+    ld.param.u32 %r0, [p_v_dim];
+    ld.param.u32 %r1, [p_n];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4; // i
+    mov.u32 %r6, %nctaid.x;
+    mul.lo.u32 %r7, %r6, %r3; // stride
+GATE_LOOP:
+    setp.ge.u32 %p0, %r5, %r1;
+    @%p0 bra DONE;
+    div.u32 %r8, %r5, %r0; // h = i / v_dim
+    mul.wide.u32 %rd3, %r8, 4;
+    add.u64 %rd4, %rd2, %rd3;
+    ld.global.f32 %f0, [%rd4]; // gate[h]
+    // sigmoid(gate[h])
+    mul.f32 %f1, %f0, 0fBF800000;
+    mul.f32 %f1, %f1, 0f3FB8AA3B;
+    ex2.approx.ftz.f32 %f2, %f1;
+    add.f32 %f2, %f2, 0f3F800000;
+    rcp.approx.ftz.f32 %f3, %f2; // sigmoid
+    mul.wide.u32 %rd5, %r5, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f4, [%rd6]; // x[i]
+    mul.f32 %f5, %f4, %f3;
+    add.u64 %rd7, %rd0, %rd5;
+    st.global.f32 [%rd7], %f5;
+    add.u32 %r5, %r5, %r7;
+    bra GATE_LOOP;
+DONE:
+    ret;
+}
+
+.visible .entry mla_q_absorb_f32(
+    .param .u64 p_out,
+    .param .u64 p_q_nope,
+    .param .u64 p_wk_b,
+    .param .u32 p_n_head,
+    .param .u32 p_qk_nope,
+    .param .u32 p_kv_lora
+) {
+    // Absorb Q nope into latent space: out[h, r] = sum_d wk_b[h, r, d] * q_nope[h, d]
+    // wk_b memory layout: [n_head, kv_lora, qk_nope] (GGUF dims [qk_nope, kv_lora, n_head]).
+    // q_nope layout: [n_head, qk_nope]. out layout: [n_head, kv_lora].
+    // 1 CTA per head, 128 threads. Each warp handles output rows strided by 4.
+    .shared .align 4 .f32 s_q[128];
+    .reg .pred %p<3>;
+    .reg .u32 %r<14>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_q_nope];
+    ld.param.u64 %rd2, [p_wk_b];
+    ld.param.u32 %r0, [p_n_head];
+    ld.param.u32 %r1, [p_qk_nope];
+    ld.param.u32 %r2, [p_kv_lora];
+    mov.u32 %r3, %ctaid.x; // head
+    mov.u32 %r4, %tid.x;   // 0..128
+    setp.ge.u32 %p0, %r3, %r0;
+    @%p0 bra DONE;
+    // Load q_nope[head, :] into shared (qk_nope <= 128)
+    mov.u32 %r5, %r4;
+QLOAD:
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra QLOAD_DONE;
+    mad.lo.u32 %r6, %r3, %r1, %r5;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f0, [%rd4];
+    mov.u32 %r7, s_q;
+    shl.b32 %r8, %r5, 2;
+    add.u32 %r7, %r7, %r8;
+    st.shared.f32 [%r7], %f0;
+    add.u32 %r5, %r5, 128;
+    bra QLOAD;
+QLOAD_DONE:
+    bar.sync 0;
+    // Each thread computes one or more output rows r = tid, tid+128, ...
+    // out[h, r] = sum_d wk_b[h, r, d] * q_nope[h, d]
+    // wk_b[h] base = wk_b + h * kv_lora * qk_nope * 4
+    mul.lo.u32 %r9, %r2, %r1; // kv_lora * qk_nope
+    mad.lo.u32 %r10, %r3, %r9, 0; // h * kv_lora * qk_nope
+    mul.wide.u32 %rd5, %r10, 4;
+    add.u64 %rd6, %rd2, %rd5; // wk_b[h] base
+    mov.u32 %r11, %r4; // r = tid
+OUT_LOOP:
+    setp.ge.u32 %p1, %r11, %r2;
+    @%p1 bra OUT_DONE;
+    // wk_b[h, r, :] base = wk_b[h] + r * qk_nope * 4
+    mul.lo.u32 %r12, %r11, %r1;
+    mul.wide.u32 %rd7, %r12, 4;
+    add.u64 %rd8, %rd6, %rd7;
+    mov.f32 %f1, 0f00000000; // accumulator
+    mov.u32 %r13, 0; // d
+DOT_LOOP:
+    setp.ge.u32 %p2, %r13, %r1;
+    @%p2 bra DOT_DONE;
+    mul.wide.u32 %rd3, %r13, 4;
+    add.u64 %rd4, %rd8, %rd3;
+    ld.global.f32 %f2, [%rd4]; // wk_b[h, r, d]
+    mov.u32 %r7, s_q;
+    shl.b32 %r8, %r13, 2;
+    add.u32 %r7, %r7, %r8;
+    ld.shared.f32 %f3, [%r7]; // q_nope[h, d]
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u32 %r13, %r13, 1;
+    bra DOT_LOOP;
+DOT_DONE:
+    // out[h, r] = out + h * kv_lora + r
+    mad.lo.u32 %r6, %r3, %r2, %r11;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    st.global.f32 [%rd4], %f1;
+    add.u32 %r11, %r11, 128;
+    bra OUT_LOOP;
+OUT_DONE:
+DONE:
+    ret;
+}
+
+.visible .entry mla_v_up_f32(
+    .param .u64 p_out,
+    .param .u64 p_ctx,
+    .param .u64 p_wv_b,
+    .param .u32 p_n_head,
+    .param .u32 p_v_dim,
+    .param .u32 p_kv_lora
+) {
+    // V up-projection: out[h, d] = sum_r wv_b[h, d, r] * ctx[h, r]
+    // wv_b memory layout: [n_head, v_dim, kv_lora] (GGUF dims [kv_lora, v_dim, n_head]).
+    // ctx layout: [n_head, kv_lora]. out layout: [n_head, v_dim].
+    // 1 CTA per head, 128 threads.
+    .shared .align 4 .f32 s_ctx[512];
+    .reg .pred %p<3>;
+    .reg .u32 %r<14>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_ctx];
+    ld.param.u64 %rd2, [p_wv_b];
+    ld.param.u32 %r0, [p_n_head];
+    ld.param.u32 %r1, [p_v_dim];
+    ld.param.u32 %r2, [p_kv_lora];
+    mov.u32 %r3, %ctaid.x; // head
+    mov.u32 %r4, %tid.x;   // 0..128
+    setp.ge.u32 %p0, %r3, %r0;
+    @%p0 bra DONE;
+    // Load ctx[head, :] into shared (kv_lora <= 512)
+    mov.u32 %r5, %r4;
+CLOAD:
+    setp.ge.u32 %p1, %r5, %r2;
+    @%p1 bra CLOAD_DONE;
+    mad.lo.u32 %r6, %r3, %r2, %r5;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f0, [%rd4];
+    mov.u32 %r7, s_ctx;
+    shl.b32 %r8, %r5, 2;
+    add.u32 %r7, %r7, %r8;
+    st.shared.f32 [%r7], %f0;
+    add.u32 %r5, %r5, 128;
+    bra CLOAD;
+CLOAD_DONE:
+    bar.sync 0;
+    // wv_b[h] base = wv_b + h * v_dim * kv_lora * 4
+    mul.lo.u32 %r9, %r1, %r2; // v_dim * kv_lora
+    mul.lo.u32 %r10, %r3, %r9;
+    mul.wide.u32 %rd5, %r10, 4;
+    add.u64 %rd6, %rd2, %rd5; // wv_b[h] base
+    mov.u32 %r11, %r4; // d = tid
+VOUT_LOOP:
+    setp.ge.u32 %p1, %r11, %r1;
+    @%p1 bra VOUT_DONE;
+    // wv_b[h, d, :] base = wv_b[h] + d * kv_lora * 4
+    mul.lo.u32 %r12, %r11, %r2;
+    mul.wide.u32 %rd7, %r12, 4;
+    add.u64 %rd8, %rd6, %rd7;
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r13, 0; // r
+VDOT_LOOP:
+    setp.ge.u32 %p2, %r13, %r2;
+    @%p2 bra VDOT_DONE;
+    mul.wide.u32 %rd3, %r13, 4;
+    add.u64 %rd4, %rd8, %rd3;
+    ld.global.f32 %f2, [%rd4]; // wv_b[h, d, r]
+    mov.u32 %r7, s_ctx;
+    shl.b32 %r8, %r13, 2;
+    add.u32 %r7, %r7, %r8;
+    ld.shared.f32 %f3, [%r7]; // ctx[h, r]
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u32 %r13, %r13, 1;
+    bra VDOT_LOOP;
+VDOT_DONE:
+    mad.lo.u32 %r6, %r3, %r1, %r11;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    st.global.f32 [%rd4], %f1;
+    add.u32 %r11, %r11, 128;
+    bra VOUT_LOOP;
+VOUT_DONE:
+DONE:
+    ret;
+}
+
+.visible .entry mla_attn_decode_f32(
+    .param .u64 p_out,
+    .param .u64 p_q_eff,
+    .param .u64 p_cache,
+    .param .u64 p_mask,
+    .param .u32 p_n_head,
+    .param .u32 p_qk_total,
+    .param .u32 p_kv_lora,
+    .param .u32 p_seq_len,
+    .param .u32 p_max_ctx,
+    .param .f32 p_scale
+) {
+    // MLA absorbed attention decode over the compressed KV cache.
+    // Cache layout: [max_ctx, qk_total] where qk_total = kv_lora + qk_rope.
+    //   Row t: [latent(0..kv_lora), k_rope(kv_lora..qk_total)] -- shared across all heads.
+    // Q_eff layout: [n_head, qk_total] = [q_absorbed(0..kv_lora), q_rope(kv_lora..qk_total)].
+    // Output layout: [n_head, kv_lora] -- attention weighted sum of latent rows.
+    // 1 CTA of 128 threads per head. Online softmax, single pass.
+    // p_mask: optional [seq_len] f32 keep/drop mask (0.0=keep, nonzero=drop).
+    //   Pass 0 (null) for dense attention with no mask. Dropped positions bypass
+    //   both the online-softmax update and accumulator, so extreme masked logits
+    //   cannot participate and an all-dropped row returns zero.
+    .shared .align 4 .f32 s_q[576];
+    .shared .align 4 .f32 s_acc[512];
+    .shared .align 4 .f32 s_red[4];
+    .shared .align 4 .f32 s_m;
+    .shared .align 4 .f32 s_l;
+    .shared .align 4 .f32 s_alpha;
+    .shared .align 4 .f32 s_w;
+    .shared .align 4 .f32 s_drop;
+    .reg .pred %p<6>;
+    .reg .u32 %r<18>;
+    .reg .u64 %rd<14>;
+    .reg .f32 %f<16>;
+
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_q_eff];
+    ld.param.u64 %rd2, [p_cache];
+    ld.param.u64 %rd12, [p_mask];
+    ld.param.u32 %r0, [p_n_head];
+    ld.param.u32 %r1, [p_qk_total];
+    ld.param.u32 %r2, [p_kv_lora];
+    ld.param.u32 %r3, [p_seq_len];
+    ld.param.u32 %r4, [p_max_ctx];
+    ld.param.f32 %f0, [p_scale];
+
+    mov.u32 %r5, %ctaid.x;   // head
+    mov.u32 %r6, %tid.x;     // 0..128
+    and.b32 %r7, %r6, 31;    // lane
+    shr.u32 %r8, %r6, 5;     // warp 0..3
+    setp.ge.u32 %p0, %r5, %r0;
+    @%p0 bra DONE;
+
+    // Load Q_eff[head, :] into shared s_q (qk_total <= 576), zero s_acc (kv_lora <= 512)
+    mad.lo.u32 %r9, %r5, %r1, 0; // head * qk_total
+    mov.u32 %r10, %r6;
+INIT_Q:
+    setp.ge.u32 %p1, %r10, %r1;
+    @%p1 bra INIT_Q_DONE;
+    add.u32 %r11, %r9, %r10;
+    mul.wide.u32 %rd3, %r11, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    mov.u32 %r12, s_q;
+    shl.b32 %r13, %r10, 2;
+    add.u32 %r12, %r12, %r13;
+    st.shared.f32 [%r12], %f1;
+    add.u32 %r10, %r10, 128;
+    bra INIT_Q;
+INIT_Q_DONE:
+    mov.u32 %r10, %r6;
+INIT_ACC:
+    setp.ge.u32 %p1, %r10, %r2;
+    @%p1 bra INIT_ACC_DONE;
+    mov.u32 %r12, s_acc;
+    shl.b32 %r13, %r10, 2;
+    add.u32 %r12, %r12, %r13;
+    st.shared.f32 [%r12], 0f00000000;
+    add.u32 %r10, %r10, 128;
+    bra INIT_ACC;
+INIT_ACC_DONE:
+    setp.eq.u32 %p1, %r6, 0;
+    @!%p1 bra SYNC_INIT;
+    mov.u32 %r12, s_m; st.shared.f32 [%r12], 0fFF800000;
+    mov.u32 %r12, s_l; st.shared.f32 [%r12], 0f00000000;
+SYNC_INIT:
+    bar.sync 0;
+
+    mov.u32 %r14, 0; // pos
+POS_LOOP:
+    setp.ge.u32 %p1, %r14, %r3;
+    @%p1 bra FINISH;
+    // cache row ptr = cache + pos * qk_total * 4
+    mul.lo.u32 %r15, %r14, %r1;
+    mul.wide.u32 %rd5, %r15, 4;
+    add.u64 %rd6, %rd2, %rd5;
+    // dot = sum_d s_q[d] * cache[pos, d] over qk_total
+    mov.f32 %f2, 0f00000000;
+    mov.u32 %r10, %r6;
+DOT_LOOP:
+    setp.ge.u32 %p2, %r10, %r1;
+    @%p2 bra DOT_RED;
+    mul.wide.u32 %rd3, %r10, 4;
+    add.u64 %rd4, %rd6, %rd3;
+    ld.global.f32 %f3, [%rd4];
+    mov.u32 %r12, s_q;
+    shl.b32 %r13, %r10, 2;
+    add.u32 %r12, %r12, %r13;
+    ld.shared.f32 %f4, [%r12];
+    fma.rn.f32 %f2, %f3, %f4, %f2;
+    add.u32 %r10, %r10, 128;
+    bra DOT_LOOP;
+DOT_RED:
+    shfl.sync.bfly.b32 %f5, %f2, 16, 31, 0xffffffff; add.f32 %f2, %f2, %f5;
+    shfl.sync.bfly.b32 %f5, %f2, 8, 31, 0xffffffff; add.f32 %f2, %f2, %f5;
+    shfl.sync.bfly.b32 %f5, %f2, 4, 31, 0xffffffff; add.f32 %f2, %f2, %f5;
+    shfl.sync.bfly.b32 %f5, %f2, 2, 31, 0xffffffff; add.f32 %f2, %f2, %f5;
+    shfl.sync.bfly.b32 %f5, %f2, 1, 31, 0xffffffff; add.f32 %f2, %f2, %f5;
+    setp.eq.u32 %p2, %r7, 0;
+    @!%p2 bra SYNC_DOT;
+    mov.u32 %r12, s_red;
+    shl.b32 %r13, %r8, 2;
+    add.u32 %r12, %r12, %r13;
+    st.shared.f32 [%r12], %f2;
+SYNC_DOT:
+    bar.sync 0;
+    setp.eq.u32 %p2, %r6, 0;
+    @!%p2 bra SYNC_SOFT;
+    mov.u32 %r12, s_red;
+    ld.shared.f32 %f2, [%r12];
+    ld.shared.f32 %f5, [%r12+4]; add.f32 %f2, %f2, %f5;
+    ld.shared.f32 %f5, [%r12+8]; add.f32 %f2, %f2, %f5;
+    ld.shared.f32 %f5, [%r12+12]; add.f32 %f2, %f2, %f5;
+    mul.f32 %f2, %f2, %f0; // score = dot * scale
+    // Thread 0 applies the keep/drop mask. A dropped position leaves m/l/acc
+    // unchanged; a visible position performs the usual online-softmax update.
+    mov.u32 %r12, s_m; ld.shared.f32 %f6, [%r12];
+    mov.u32 %r13, s_l; ld.shared.f32 %f7, [%r13];
+    mov.u32 %r12, s_drop; st.shared.f32 [%r12], 0f00000000;
+    setp.eq.u64 %p5, %rd12, 0;
+    @%p5 bra CSA_VISIBLE;
+    mul.wide.u32 %rd13, %r14, 4;
+    add.u64 %rd13, %rd12, %rd13;
+    ld.global.f32 %f14, [%rd13];
+    setp.ne.f32 %p3, %f14, 0f00000000;
+    @%p3 bra CSA_DROP;
+CSA_VISIBLE:
+    max.f32 %f8, %f6, %f2; // new_m
+    sub.f32 %f9, %f6, %f8;
+    mul.f32 %f9, %f9, 0f3FB8AA3B;
+    ex2.approx.ftz.f32 %f9, %f9; // alpha = exp(old_m - new_m)
+    sub.f32 %f10, %f2, %f8;
+    mul.f32 %f10, %f10, 0f3FB8AA3B;
+    ex2.approx.ftz.f32 %f10, %f10; // w = exp(score - new_m)
+    fma.rn.f32 %f7, %f7, %f9, %f10; // new_l = old_l * alpha + w
+    bra CSA_SOFT_STORE;
+CSA_DROP:
+    mov.u32 %r12, s_drop; st.shared.f32 [%r12], 0f3F800000;
+    mov.f32 %f8, %f6; // preserve old_m
+    mov.f32 %f9, 0f3F800000; // alpha = 1
+    mov.f32 %f10, 0f00000000; // w = 0
+CSA_SOFT_STORE:
+    mov.u32 %r12, s_m; st.shared.f32 [%r12], %f8;
+    mov.u32 %r13, s_l; st.shared.f32 [%r13], %f7;
+    mov.u32 %r12, s_alpha; st.shared.f32 [%r12], %f9;
+    mov.u32 %r12, s_w; st.shared.f32 [%r12], %f10;
+SYNC_SOFT:
+    bar.sync 0;
+    mov.u32 %r12, s_drop; ld.shared.f32 %f14, [%r12];
+    setp.ne.f32 %p3, %f14, 0f00000000;
+    @%p3 bra ACC_DONE; // dropped positions bypass the accumulator entirely
+    mov.u32 %r12, s_alpha; ld.shared.f32 %f9, [%r12];
+    mov.u32 %r12, s_w; ld.shared.f32 %f10, [%r12];
+    // acc[d] = acc[d] * alpha + w * cache[pos, d] for d in 0..kv_lora
+    mov.u32 %r10, %r6;
+ACC_LOOP:
+    setp.ge.u32 %p2, %r10, %r2;
+    @%p2 bra ACC_DONE;
+    mul.wide.u32 %rd3, %r10, 4;
+    add.u64 %rd4, %rd6, %rd3;
+    ld.global.f32 %f3, [%rd4]; // cache[pos, d] (latent part)
+    mov.u32 %r12, s_acc;
+    shl.b32 %r13, %r10, 2;
+    add.u32 %r12, %r12, %r13;
+    ld.shared.f32 %f4, [%r12];
+    mul.f32 %f4, %f4, %f9;
+    fma.rn.f32 %f4, %f10, %f3, %f4;
+    st.shared.f32 [%r12], %f4;
+    add.u32 %r10, %r10, 128;
+    bra ACC_LOOP;
+ACC_DONE:
+    bar.sync 0;
+    add.u32 %r14, %r14, 1;
+    bra POS_LOOP;
+
+FINISH:
+    mov.u32 %r12, s_l; ld.shared.f32 %f7, [%r12];
+    rcp.approx.ftz.f32 %f11, %f7;
+    setp.gt.f32 %p3, %f7, 0f00000000;
+    selp.f32 %f11, %f11, 0f00000000, %p3; // no visible positions -> zero output
+    mov.u32 %r10, %r6;
+OUT_LOOP:
+    setp.ge.u32 %p1, %r10, %r2;
+    @%p1 bra DONE;
+    mov.u32 %r12, s_acc;
+    shl.b32 %r13, %r10, 2;
+    add.u32 %r12, %r12, %r13;
+    ld.shared.f32 %f4, [%r12];
+    mul.f32 %f4, %f4, %f11;
+    mad.lo.u32 %r11, %r5, %r2, %r10; // head * kv_lora + d
+    mul.wide.u32 %rd3, %r11, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    st.global.f32 [%rd4], %f4;
+    add.u32 %r10, %r10, 128;
+    bra OUT_LOOP;
 DONE:
     ret;
 }
@@ -5462,6 +6866,7 @@ pub struct GpuKernels<'a> {
     k_mul_f32: KernelFn,
     k_scale_f32: KernelFn,
     k_silu_mul_f32: KernelFn,
+    k_silu_mul_clamp_f32: KernelFn,
     k_sigmoid_mul_f32: KernelFn,
     k_relu_sqr_f32: KernelFn,
     k_relu_sqr_clamp_f32: KernelFn,
@@ -5495,6 +6900,18 @@ pub struct GpuKernels<'a> {
     k_gdn_step_f32: KernelFn,
     k_gdn_gated_rms_silu_f32: KernelFn,
     k_gdn_gated_rms_sigmoid_f32: KernelFn,
+    k_kda_gate_f32: KernelFn,
+    k_kda_step_f32: KernelFn,
+    k_indexer_store_f32: KernelFn,
+    k_indexer_pool_f32: KernelFn,
+    k_mla_rope_trailing_f32: KernelFn,
+    k_mla_extract_nope_f32: KernelFn,
+    k_mla_build_q_eff_f32: KernelFn,
+    k_mla_store_cache_f32: KernelFn,
+    k_mla_head_gate_f32: KernelFn,
+    k_mla_q_absorb_f32: KernelFn,
+    k_mla_v_up_f32: KernelFn,
+    k_mla_attn_decode_f32: KernelFn,
     k_gemv_f32: KernelFn,
     k_gemv_f16: KernelFn,
     k_gemv_bf16: KernelFn,
@@ -5614,6 +7031,7 @@ impl<'a> GpuKernels<'a> {
             k_mul_f32: module.func("vec_mul_f32")?,
             k_scale_f32: module.func("vec_scale_f32")?,
             k_silu_mul_f32: module.func("vec_silu_mul_f32")?,
+            k_silu_mul_clamp_f32: module.func("vec_silu_mul_clamp_f32")?,
             k_sigmoid_mul_f32: module.func("vec_sigmoid_mul_f32")?,
             k_relu_sqr_f32: module.func("vec_relu_sqr_f32")?,
             k_relu_sqr_clamp_f32: module.func("vec_relu_sqr_clamp_f32")?,
@@ -5647,6 +7065,18 @@ impl<'a> GpuKernels<'a> {
             k_gdn_step_f32: module.func("gdn_step_f32")?,
             k_gdn_gated_rms_silu_f32: module.func("gdn_gated_rms_silu_f32")?,
             k_gdn_gated_rms_sigmoid_f32: module.func("gdn_gated_rms_sigmoid_f32")?,
+            k_kda_gate_f32: module.func("kda_gate_f32")?,
+            k_kda_step_f32: module.func("kda_step_f32")?,
+            k_indexer_store_f32: module.func("indexer_store_f32")?,
+            k_indexer_pool_f32: module.func("indexer_pool_f32")?,
+            k_mla_rope_trailing_f32: module.func("mla_rope_trailing_f32")?,
+            k_mla_extract_nope_f32: module.func("mla_extract_nope_f32")?,
+            k_mla_build_q_eff_f32: module.func("mla_build_q_eff_f32")?,
+            k_mla_store_cache_f32: module.func("mla_store_cache_f32")?,
+            k_mla_head_gate_f32: module.func("mla_head_gate_f32")?,
+            k_mla_q_absorb_f32: module.func("mla_q_absorb_f32")?,
+            k_mla_v_up_f32: module.func("mla_v_up_f32")?,
+            k_mla_attn_decode_f32: module.func("mla_attn_decode_f32")?,
             k_gemv_f32: module.func("gemv_f32")?,
             k_gemv_f16: module.func("gemv_f16")?,
             k_gemv_bf16: module.func("gemv_bf16")?,
@@ -5859,6 +7289,34 @@ impl<'a> GpuKernels<'a> {
             &nu as *const _ as *mut c_void,
         ];
         self.ctx.launch(self.k_silu_mul_f32, (nu.div_ceil(256), 1, 1), (256, 1, 1), 0, self.ctx.compute_stream, &mut args)
+    }
+
+    /// BailingMoE V3 SwiGLU with per-layer clamp:
+    /// `out = min(silu(gate), limit) * clamp(up, -limit, +limit)`. limit <= 0 means no clamp.
+    pub fn silu_mul_clamp_f32(
+        &self,
+        dst: CuDevicePtr,
+        gate: CuDevicePtr,
+        up: CuDevicePtr,
+        limit: f32,
+        n: usize,
+    ) -> Result<(), String> {
+        let nu = n as u32;
+        let mut args: [*mut c_void; 5] = [
+            &dst as *const _ as *mut c_void,
+            &gate as *const _ as *mut c_void,
+            &up as *const _ as *mut c_void,
+            &limit as *const _ as *mut c_void,
+            &nu as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(
+            self.k_silu_mul_clamp_f32,
+            (nu.div_ceil(256), 1, 1),
+            (256, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
     }
 
     pub fn sigmoid_mul_f32(&self, dst: CuDevicePtr, x: CuDevicePtr, gate: CuDevicePtr, n: usize) -> Result<(), String> {
@@ -6547,6 +8005,442 @@ impl<'a> GpuKernels<'a> {
             &eps as *const _ as *mut c_void,
         ];
         self.ctx.launch(self.k_gdn_gated_rms_sigmoid_f32, (n_heads as u32, 1, 1), (32, 1, 1), 0, self.ctx.compute_stream, &mut args)
+    }
+
+    /// BailingMoE V3 KDA safe-gate: out[i] = sigmoid(raw[i] * a_log[i/head_dim]) * lower_bound.
+    pub fn kda_gate_f32(
+        &self,
+        out: CuDevicePtr,
+        raw: CuDevicePtr,
+        a_log: CuDevicePtr,
+        lower_bound: f32,
+        head_dim: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let hdu = head_dim as u32;
+        let nu = n as u32;
+        let mut args: [*mut c_void; 6] = [
+            &out as *const _ as *mut c_void,
+            &raw as *const _ as *mut c_void,
+            &a_log as *const _ as *mut c_void,
+            &lower_bound as *const _ as *mut c_void,
+            &hdu as *const _ as *mut c_void,
+            &nu as *const _ as *mut c_void,
+        ];
+        let blocks = n.div_ceil(256).min(65535) as u32;
+        self.ctx.launch(
+            self.k_kda_gate_f32,
+            (blocks.max(1), 1, 1),
+            (256, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
+    }
+
+    /// BailingMoE V3 KDA recurrent delta-rule step with per-key-dim vector gate.
+    /// `g` has `heads * kdim` elements (per-key-dim log-decay), unlike `gdn_step_f32`'s scalar-per-head gate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kda_step_f32(
+        &self,
+        out: CuDevicePtr,
+        state: CuDevicePtr,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        g: CuDevicePtr,
+        beta: CuDevicePtr,
+        kdim: usize,
+        vdim: usize,
+        heads: usize,
+    ) -> Result<(), String> {
+        if kdim == 0 || vdim == 0 || kdim > 128 || vdim > 128 || heads == 0 {
+            return Err(format!(
+                "kda_step_f32 supports 1..=128 key/value dimensions and nonzero heads; got kdim={kdim}, vdim={vdim}, heads={heads}"
+            ));
+        }
+        let ku = kdim as u32;
+        let vu = vdim as u32;
+        let hu = heads as u32;
+        let mut args: [*mut c_void; 10] = [
+            &out as *const _ as *mut c_void,
+            &state as *const _ as *mut c_void,
+            &q as *const _ as *mut c_void,
+            &k as *const _ as *mut c_void,
+            &v as *const _ as *mut c_void,
+            &g as *const _ as *mut c_void,
+            &beta as *const _ as *mut c_void,
+            &ku as *const _ as *mut c_void,
+            &vu as *const _ as *mut c_void,
+            &hu as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(
+            self.k_kda_step_f32,
+            (hu, 1, 1),
+            (kdim.max(vdim).max(32) as u32, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
+    }
+
+    /// MLA trailing-dim RoPE: applies RoPE to the last `n_rot` dims of each head.
+    /// CSA indexer: store current token's raw K and gate into per-layer caches at row `pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_store_f32(
+        &self,
+        raw_k_cache: CuDevicePtr,
+        raw_gate_cache: CuDevicePtr,
+        k: CuDevicePtr,
+        gate: CuDevicePtr,
+        pos: usize,
+        dim: usize,
+        max_ctx: usize,
+    ) -> Result<(), String> {
+        let pu = pos as u32;
+        let du = dim as u32;
+        let mc = max_ctx as u32;
+        let mut args: [*mut c_void; 7] = [
+            &raw_k_cache as *const _ as *mut c_void,
+            &raw_gate_cache as *const _ as *mut c_void,
+            &k as *const _ as *mut c_void,
+            &gate as *const _ as *mut c_void,
+            &pu as *const _ as *mut c_void,
+            &du as *const _ as *mut c_void,
+            &mc as *const _ as *mut c_void,
+        ];
+        let blocks = dim.div_ceil(256).min(65535) as u32;
+        self.ctx.launch(self.k_indexer_store_f32, (blocks.max(1), 1, 1), (256, 1, 1), 0, self.ctx.compute_stream, &mut args)
+    }
+
+    /// CSA indexer: weighted pooling + LayerNorm + leading-dim interleaved RoPE for one
+    /// complete kpool-token block. Writes pooled_cache[block_idx].
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_pool_f32(
+        &self,
+        pooled_cache: CuDevicePtr,
+        raw_k_cache: CuDevicePtr,
+        raw_gate_cache: CuDevicePtr,
+        ape: CuDevicePtr,
+        norm_w: CuDevicePtr,
+        norm_b: CuDevicePtr,
+        block_idx: usize,
+        kpool: usize,
+        dim: usize,
+        rotary_dim: usize,
+        max_ctx: usize,
+        eps: f32,
+        rope_pos: usize,
+        freq_base: f32,
+    ) -> Result<(), String> {
+        let bi = block_idx as u32;
+        let kp = kpool as u32;
+        let du = dim as u32;
+        let rd = rotary_dim as u32;
+        let mc = max_ctx as u32;
+        let rp = rope_pos as u32;
+        let mut args: [*mut c_void; 14] = [
+            &pooled_cache as *const _ as *mut c_void,
+            &raw_k_cache as *const _ as *mut c_void,
+            &raw_gate_cache as *const _ as *mut c_void,
+            &ape as *const _ as *mut c_void,
+            &norm_w as *const _ as *mut c_void,
+            &norm_b as *const _ as *mut c_void,
+            &bi as *const _ as *mut c_void,
+            &kp as *const _ as *mut c_void,
+            &du as *const _ as *mut c_void,
+            &rd as *const _ as *mut c_void,
+            &mc as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+            &rp as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(self.k_indexer_pool_f32, (1, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+    }
+
+    /// Used for MLA Q rope (trailing qk_rope_head_dim channels after qk_nope channels).
+    pub fn mla_rope_trailing_f32(
+        &self,
+        x: CuDevicePtr,
+        hdim: usize,
+        n_heads: usize,
+        pos: usize,
+        n_rot: usize,
+        freq_base: f32,
+        neox: bool,
+    ) -> Result<(), String> {
+        let hd = hdim as u32;
+        let nh = n_heads as u32;
+        let pu = pos as u32;
+        let nr = n_rot as u32;
+        let nx = if neox { 1u32 } else { 0u32 };
+        let mut args: [*mut c_void; 7] = [
+            &x as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &pu as *const _ as *mut c_void,
+            &nr as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &nx as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(
+            self.k_mla_rope_trailing_f32,
+            (nh, 1, 1),
+            (64, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
+    }
+
+    /// Extract NoPE channels from interleaved Q layout [n_head, qk_total] into [n_head, qk_nope].
+    pub fn mla_extract_nope_f32(
+        &self,
+        out: CuDevicePtr,
+        q_full: CuDevicePtr,
+        n_head: usize,
+        qk_nope: usize,
+        qk_total: usize,
+    ) -> Result<(), String> {
+        let nh = n_head as u32;
+        let qn = qk_nope as u32;
+        let qt = qk_total as u32;
+        let mut args: [*mut c_void; 5] = [
+            &out as *const _ as *mut c_void,
+            &q_full as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &qn as *const _ as *mut c_void,
+            &qt as *const _ as *mut c_void,
+        ];
+        let n = n_head * qk_nope;
+        let blocks = n.div_ceil(256).min(65535) as u32;
+        self.ctx.launch(
+            self.k_mla_extract_nope_f32,
+            (blocks.max(1), 1, 1),
+            (256, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
+    }
+
+    /// Build Q_eff [n_head, kv_lora + qk_rope] from q_abs [n_head, kv_lora] and
+    /// q_full rope channels [n_head, qk_total] (trailing qk_rope dims after qk_nope).
+    pub fn mla_build_q_eff_f32(
+        &self,
+        q_eff: CuDevicePtr,
+        q_abs: CuDevicePtr,
+        q_full: CuDevicePtr,
+        n_head: usize,
+        kv_lora: usize,
+        qk_nope: usize,
+        qk_total: usize,
+    ) -> Result<(), String> {
+        let nh = n_head as u32;
+        let kl = kv_lora as u32;
+        let qn = qk_nope as u32;
+        let qt = qk_total as u32;
+        let mut args: [*mut c_void; 7] = [
+            &q_eff as *const _ as *mut c_void,
+            &q_abs as *const _ as *mut c_void,
+            &q_full as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &kl as *const _ as *mut c_void,
+            &qn as *const _ as *mut c_void,
+            &qt as *const _ as *mut c_void,
+        ];
+        let qk_rope = qk_total - qk_nope;
+        let n = n_head * (kv_lora + qk_rope);
+        let blocks = n.div_ceil(256).min(65535) as u32;
+        self.ctx.launch(
+            self.k_mla_build_q_eff_f32,
+            (blocks.max(1), 1, 1),
+            (256, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
+    }
+
+    /// Fused MLA cache store: RMSNorm(latent) * kv_norm + NeoX split-half RoPE(k_rope) -> cache row.
+    /// kv_all: [kv_lora + qk_rope]; cache: [max_ctx, kv_lora + qk_rope].
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_store_cache_f32(
+        &self,
+        cache: CuDevicePtr,
+        kv_all: CuDevicePtr,
+        kv_norm: CuDevicePtr,
+        pos: usize,
+        kv_lora: usize,
+        qk_rope: usize,
+        max_ctx: usize,
+        eps: f32,
+        rope_pos: usize,
+        freq_base: f32,
+    ) -> Result<(), String> {
+        let pu = pos as u32;
+        let kl = kv_lora as u32;
+        let qr = qk_rope as u32;
+        let mc = max_ctx as u32;
+        let rp = rope_pos as u32;
+        let mut args: [*mut c_void; 10] = [
+            &cache as *const _ as *mut c_void,
+            &kv_all as *const _ as *mut c_void,
+            &kv_norm as *const _ as *mut c_void,
+            &pu as *const _ as *mut c_void,
+            &kl as *const _ as *mut c_void,
+            &qr as *const _ as *mut c_void,
+            &mc as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+            &rp as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(
+            self.k_mla_store_cache_f32,
+            (1, 1, 1),
+            (128, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
+    }
+
+    /// MLA head-wise output gate: out[i] = x[i] * sigmoid(gate[i / v_dim]).
+    pub fn mla_head_gate_f32(
+        &self,
+        out: CuDevicePtr,
+        x: CuDevicePtr,
+        gate: CuDevicePtr,
+        v_dim: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let vd = v_dim as u32;
+        let nu = n as u32;
+        let mut args: [*mut c_void; 5] = [
+            &out as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &gate as *const _ as *mut c_void,
+            &vd as *const _ as *mut c_void,
+            &nu as *const _ as *mut c_void,
+        ];
+        let blocks = n.div_ceil(256).min(65535) as u32;
+        self.ctx.launch(
+            self.k_mla_head_gate_f32,
+            (blocks.max(1), 1, 1),
+            (256, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
+    }
+
+    /// MLA Q-nope absorption: out[h, r] = sum_d wk_b[h, r, d] * q_nope[h, d].
+    /// wk_b layout: [n_head, kv_lora, qk_nope]; q_nope: [n_head, qk_nope]; out: [n_head, kv_lora].
+    pub fn mla_q_absorb_f32(
+        &self,
+        out: CuDevicePtr,
+        q_nope: CuDevicePtr,
+        wk_b: CuDevicePtr,
+        n_head: usize,
+        qk_nope: usize,
+        kv_lora: usize,
+    ) -> Result<(), String> {
+        let nh = n_head as u32;
+        let qn = qk_nope as u32;
+        let kl = kv_lora as u32;
+        let mut args: [*mut c_void; 6] = [
+            &out as *const _ as *mut c_void,
+            &q_nope as *const _ as *mut c_void,
+            &wk_b as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &qn as *const _ as *mut c_void,
+            &kl as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(
+            self.k_mla_q_absorb_f32,
+            (nh, 1, 1),
+            (128, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
+    }
+
+    /// MLA V up-projection: out[h, d] = sum_r wv_b[h, d, r] * ctx[h, r].
+    /// wv_b layout: [n_head, v_dim, kv_lora]; ctx: [n_head, kv_lora]; out: [n_head, v_dim].
+    pub fn mla_v_up_f32(
+        &self,
+        out: CuDevicePtr,
+        ctx: CuDevicePtr,
+        wv_b: CuDevicePtr,
+        n_head: usize,
+        v_dim: usize,
+        kv_lora: usize,
+    ) -> Result<(), String> {
+        let nh = n_head as u32;
+        let vd = v_dim as u32;
+        let kl = kv_lora as u32;
+        let mut args: [*mut c_void; 6] = [
+            &out as *const _ as *mut c_void,
+            &ctx as *const _ as *mut c_void,
+            &wv_b as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &vd as *const _ as *mut c_void,
+            &kl as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(
+            self.k_mla_v_up_f32,
+            (nh, 1, 1),
+            (128, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
+    }
+
+    /// MLA absorbed attention decode over the compressed KV cache.
+    /// Cache: [max_ctx, qk_total] (shared across heads), row = [latent(kv_lora), k_rope].
+    /// Q_eff: [n_head, qk_total] = [q_absorbed(kv_lora), q_rope]. Out: [n_head, kv_lora].
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_attn_decode_f32(
+        &self,
+        out: CuDevicePtr,
+        q_eff: CuDevicePtr,
+        cache: CuDevicePtr,
+        mask: Option<CuDevicePtr>,
+        n_head: usize,
+        qk_total: usize,
+        kv_lora: usize,
+        seq_len: usize,
+        max_ctx: usize,
+        scale: f32,
+    ) -> Result<(), String> {
+        let nh = n_head as u32;
+        let qt = qk_total as u32;
+        let kl = kv_lora as u32;
+        let sl = seq_len as u32;
+        let mc = max_ctx as u32;
+        let mask_ptr: CuDevicePtr = mask.unwrap_or(0);
+        let mut args: [*mut c_void; 10] = [
+            &out as *const _ as *mut c_void,
+            &q_eff as *const _ as *mut c_void,
+            &cache as *const _ as *mut c_void,
+            &mask_ptr as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &qt as *const _ as *mut c_void,
+            &kl as *const _ as *mut c_void,
+            &sl as *const _ as *mut c_void,
+            &mc as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+        ];
+        self.ctx.launch(
+            self.k_mla_attn_decode_f32,
+            (nh, 1, 1),
+            (128, 1, 1),
+            0,
+            self.ctx.compute_stream,
+            &mut args,
+        )
     }
 
     pub fn argmax_f32(&self, out_idx: CuDevicePtr, logits: CuDevicePtr, n: usize) -> Result<(), String> {

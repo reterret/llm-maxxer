@@ -86,6 +86,17 @@ impl GgufValue {
         }
     }
 
+    pub fn as_f32_vec(&self) -> Option<Vec<f32>> {
+        match self {
+            Self::ArrayF32(v) => Some(v.clone()),
+            Self::ArrayU32(v) => Some(v.iter().map(|&x| x as f32).collect()),
+            Self::ArrayI32(v) => Some(v.iter().map(|&x| x as f32).collect()),
+            Self::F32(v) => Some(vec![*v]),
+            Self::F64(v) => Some(vec![*v as f32]),
+            _ => None,
+        }
+    }
+
     pub fn as_u64_vec(&self) -> Option<Vec<u64>> {
         match self {
             Self::ArrayU64(v) => Some(v.clone()),
@@ -443,6 +454,12 @@ impl GgufFile {
 
     pub fn get_arch_bool(&self, suffix: &str) -> Option<bool> {
         self.get_bool(&format!("{}.{}", self.arch(), suffix))
+    }
+
+    pub fn get_arch_f32_vec(&self, suffix: &str) -> Option<Vec<f32>> {
+        self.kv
+            .get(&format!("{}.{}", self.arch(), suffix))
+            .and_then(|v| v.as_f32_vec())
     }
 
     pub fn get_arch_i32_vec(&self, suffix: &str) -> Option<Vec<i32>> {

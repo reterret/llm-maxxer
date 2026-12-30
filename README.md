@@ -8,7 +8,7 @@
 
 A pure-Rust local dense and MoE LLM inference engine tuned for **NVIDIA RTX 5070 (Blackwell `sm_120`, 12 GiB VRAM)** with **unbuffered Direct-NVMe SSD streaming** and a **strictly bounded host RAM ceiling**.
 
-- **Zero `nvcc` / Zero CUDA Toolkit** — dynamically loads `nvcuda.dll` / `libcuda.so.1` and JIT-compiles **121 clean-room Blackwell `sm_120` PTX kernels** directly in the NVIDIA driver (~12.4 ms cached): INT8 Tensor Core `mma.sync.m16n8k32` MMQ (all 12 quant formats, per-quant tuned `N_CTA`), barrier-free register-only Flash-Decoding (`head_dim = 128`, `f16`/`q8_0`/`q4_0`), SWAR zero-bank-conflict `dp4a` GEMVs, batched prefill norms/RoPE/KV, and CUDA Graphs.
+- **Zero `nvcc` / Zero CUDA Toolkit** — dynamically loads `nvcuda.dll` / `libcuda.so.1` and JIT-compiles **134 clean-room Blackwell `sm_120` PTX kernels** directly in the NVIDIA driver (~12.4 ms cached): INT8 Tensor Core `mma.sync.m16n8k32` MMQ (all 12 quant formats, per-quant tuned `N_CTA`), barrier-free register-only Flash-Decoding (`head_dim = 128`, `f16`/`q8_0`/`q4_0`), SWAR zero-bank-conflict `dp4a` GEMVs, batched prefill norms/RoPE/KV, and CUDA Graphs.
 - **Adaptive Speculative Decoding & KV Quantization** — built-in zero-VRAM Prompt Lookup Decoding (PLD) with adaptive batched GPU verification (disable with `--no-spec`), plus `f16` / `q8_0` / `q4_0` KV cache quantization (`--kv`). PLD targets greedy decoding; batch and single-token floating-point reduction order can change output tokens.
 - **KV Prefix Reuse** — follow-up chat turns only prefill the tokens that changed. In a 4-turn chat on Nanbeige 4.3 3B (`f16` KV), follow-up prefill drops from `300–950 ms` to `40–44 ms`; try it with `cargo run --release -p lmx-models --example multi_turn -- model.gguf`.
 - **Zero Python / Zero C++ / Zero `llama.cpp` subprocess** — lean CLI (~1.2 MB release binary, 3 dependencies) **plus** a native pure-Rust desktop app (`crates/lmx-gui`, `eframe`/`egui` — zero Electron, zero WebView2).
@@ -58,6 +58,7 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 | **Dense & Looped** | `nanbeige`, `llama`, `qwen2`, `qwen3`, `mistral`, `gemma`, `gemma2` | SwiGLU dense runner, GQA, NeoX/interleaved RoPE, multi-loop weight reuse (`num_loops`) | **Live RTX 5070 verified** (`Nanbeige 4.3 3B`) |
 | **Qwen4 35B A3B (Official & Uncensored)** | `qwen4exp`, `qwen35moe` | Low-rank HC (no separate `output_norm`), Gated DeltaNet with sigmoid output gate & `1/sqrt(d)` scaling, QSA attention, Direct-NVMe Engram PLE XOR n-gram rolling hash (EOS-safe window), SwiGLU MoE + sigmoid shared expert | **Architecture, spec & kernel verified** (no local GGUF checkpoint present on test machine) |
 | **DeepSeek / Qwen / Mixtral MoE** | `deepseek2`, `qwen3moe`, `qwen2moe`, `mixtral`, `lfm2moe` | Sigmoid + score-bias routing, shared experts, leading dense blocks, 3-tier Direct-NVMe streaming (standard GQA; MLA KV compression planned) | **Architecture & unit verified** (no local GGUF checkpoint present on test machine) |
+| **Ling 3.3 Flash (BailingMoE V3)** | `bailingmoe3` | **TEXT-ONLY.** 72L hybrid: 63 KDA (recurrent delta-rule, per-key-dim safe gate, separate Q/K/V short convs) + 9 MLA (absorbed latent-space attention, trailing-dim NeoX RoPE for the VL converter layout, head-wise sigmoid gate). MoE: 512 experts, top-8, sigmoid group-limited routing with expert bias, 1 shared expert, routing scale 2.5. First 4 layers dense FFN. 3-tier Direct-NVMe expert streaming. Sparse CSA top-k block selection activates at ≥2052 tokens. | **EXPERIMENTAL — source-derived + synthetic CPU/CUDA oracles only. NO Ling model/GGUF/weights downloaded or tested; no GGUF load, real-model generation, or end-to-end long-context run verified.** Strict primary VL schema; KDA + MoE + dense FFN + absorbed MLA + keep/drop sparse CSA implemented. Vision/image/video and MTP are unsupported. Trunk tiering is not implemented in this branch; real memory/performance are unverified. See [docs/ling-3.3-bailingmoe3.md](docs/ling-3.3-bailingmoe3.md). |
 
 ---
 
@@ -65,7 +66,7 @@ Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 
 
 - `crates/lmx-core` — 15 quant formats (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS` w/ exact GGML IQ grid & sign LUTs), CPU reference math, RSS probes, `MemoryTierPlan`.
 - `crates/lmx-io` — GGUF v2/v3 parser w/ multi-shard discovery, unbuffered `DirectFileReader`, `BoundedRamPool`, SentencePiece & byte-BPE tokenizer + chat templates.
-- `crates/lmx-cuda` — Dynamic CUDA Driver API wrapper (`nvcuda.dll`/`libcuda.so.1`), dual streams, **121 clean-room Blackwell `sm_120` PTX kernels** (fallback `sm_80`) including INT8 Tensor Core `mma.sync.m16n8k32` MMQ (`ptx_mma.rs`), batched prefill + barrier-free Flash-Decoding `hd128` (`ptx_batch.rs`), `VramExpertPool`, GPU benchmarks.
+- `crates/lmx-cuda` — Dynamic CUDA Driver API wrapper (`nvcuda.dll`/`libcuda.so.1`), dual streams, **134 clean-room Blackwell `sm_120` PTX kernels** (fallback `sm_80`) including INT8 Tensor Core `mma.sync.m16n8k32` MMQ (`ptx_mma.rs`), batched prefill + barrier-free Flash-Decoding `hd128` (`ptx_batch.rs`), `VramExpertPool`, GPU benchmarks.
 - `crates/lmx-models` — Native runners (`dense`, `nemochonk`, `qwen4exp`, `moe_generic`), sampler, unified `Engine`.
 - `crates/lmx-cli` — `doctor`, `bench`, `test-kernels`, `inspect`, `run`, `chat`, `serve` (OpenAI-compatible HTTP API with SSE streaming).
 - `crates/lmx-gui` — **`llm-maxxer-desktop`** pure-Rust native GUI (`eframe`/`egui`, glow backend, zero Electron/WebView2): Chat Studio (with collapsible `<think>` / `[THINK]` reasoning + tok/s sparkline), Models & 3-Tier Inspector, OpenAI API Server toggle, and Diagnostics/Bench studio. Replies render as Markdown, and only visible messages are drawn, so long chats stay smooth.
@@ -84,7 +85,7 @@ cargo build --release --workspace
 ./target/release/llm-maxxer-desktop
 # (or: cargo run --release -p lmx-gui)
 
-# Inspect GPU & run all clean-room PTX kernel oracles (121 kernels)
+# Inspect GPU & run all clean-room PTX kernel oracles (134 kernels)
 ./target/release/llm-maxxer doctor
 ./target/release/llm-maxxer test-kernels
 ./target/release/llm-maxxer bench --file path/to/model.gguf
