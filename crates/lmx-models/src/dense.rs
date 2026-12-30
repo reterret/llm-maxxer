@@ -1,6 +1,7 @@
 //! Native Dense Transformer runner on RTX 5070 (PTX JIT):
 //! Supports `llama`, `qwen2`, `qwen3`, `mistral`, `nanbeige` (including `num_loops` weight sharing!).
 
+use crate::weight_stream::{available_vram, PackKey, PlacementReport, WeightBuf, WeightStore, WeightStreamStats};
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{CudaContext, CudaGraph, GpuBuf, GpuKernels, PinnedBuf, MAX_BATCH_Q8};
@@ -35,21 +36,30 @@ pub(crate) fn choose_max_batch(free_vram: u64, per_tok_bytes: usize, hi_thresh_m
 pub(crate) const MAX_VERIFY_TOKENS: usize = 8;
 
 pub struct GpuWeight<'a> {
-    pub buf: GpuBuf<'a>,
+    pub buf: WeightBuf<'a>,
     pub qt: QuantType,
     pub rows: usize,
     pub cols: usize,
 }
 
+impl<'a> GpuWeight<'a> {
+    fn from_info(buf: WeightBuf<'a>, info: &TensorInfo) -> Result<Self, String> {
+        let qt = info.require_quant()?;
+        let cols = *info.dims.first().ok_or_else(|| format!("tensor '{}' has no dimensions", info.name))?;
+        let rows: usize = info.dims[1..].iter().copied().fold(1usize, |a, b| a * b);
+        Ok(Self { buf, qt, rows, cols })
+    }
+}
+
+/// Register a raw-quant matrix without allocating it. Placement is finalized centrally after
+/// the runner's fixed KV/state/scratch allocations exist.
+pub fn register_tensor_to_gpu<'a>(store: &mut WeightStore<'a>, pack: PackKey, info: &TensorInfo) -> Result<GpuWeight<'a>, String> {
+    let buf = store.register_raw(pack, info)?;
+    GpuWeight::from_info(buf, info)
+}
+
 /// Chunked upload from DirectFileReader -> GPU VRAM (keeps host RAM spike <= 4 MiB!).
-pub fn load_tensor_to_gpu<'a>(
-    ctx: &'a CudaContext,
-    readers: &[Arc<DirectFileReader>],
-    info: &TensorInfo,
-) -> Result<GpuWeight<'a>, String> {
-    let qt = info.require_quant()?;
-    let cols = info.dims[0];
-    let rows: usize = info.dims[1..].iter().copied().fold(1usize, |a, b| a * b);
+pub fn load_tensor_to_gpu<'a>(ctx: &'a CudaContext, readers: &[Arc<DirectFileReader>], info: &TensorInfo) -> Result<GpuWeight<'a>, String> {
     let total = info.byte_len as usize;
     let buf = ctx.alloc(total)?;
     let r = &readers[info.shard_idx];
@@ -62,30 +72,39 @@ pub fn load_tensor_to_gpu<'a>(
         ctx.upload_sync(buf.ptr + off as u64, &tmp[..take])?;
         off += take;
     }
-    Ok(GpuWeight { buf, qt, rows, cols })
+    GpuWeight::from_info(WeightBuf::owned(buf), info)
 }
 
-pub fn load_tensor_as_f32_vec(
-    readers: &[Arc<DirectFileReader>],
-    info: &TensorInfo,
-) -> Result<Vec<f32>, String> {
+pub fn load_tensor_as_f32_vec(readers: &[Arc<DirectFileReader>], info: &TensorInfo) -> Result<Vec<f32>, String> {
     let qt = info.require_quant()?;
     let n = info.n_elems() as usize;
-    let raw = readers[info.shard_idx].read_vec_at(info.file_offset, info.byte_len as usize)?;
     let mut out = vec![0.0f32; n];
-    let cols = info.dims[0];
+    let cols = *info.dims.first().ok_or_else(|| format!("tensor '{}' has no dimensions", info.name))?;
+    if cols == 0 || n % cols != 0 {
+        return Err(format!("tensor '{}' has an invalid row layout", info.name));
+    }
     let rb = qt.row_bytes(cols);
+    let mut raw = vec![0u8; rb];
+    let reader = &readers[info.shard_idx];
     for (r_idx, chunk) in out.chunks_exact_mut(cols).enumerate() {
-        dequantize_row(qt, &raw[r_idx * rb..(r_idx + 1) * rb], chunk);
+        reader.read_exact_at(info.file_offset + (r_idx * rb) as u64, &mut raw)?;
+        dequantize_row(qt, &raw, chunk);
     }
     Ok(out)
 }
 
-pub fn load_tensor_f32_to_gpu<'a>(
-    ctx: &'a CudaContext,
-    readers: &[Arc<DirectFileReader>],
-    info: &TensorInfo,
-) -> Result<GpuBuf<'a>, String> {
+pub const MAX_FIXED_F32_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn checked_fixed_f32_bytes(info: &TensorInfo) -> Result<u64, String> {
+    let bytes = info.n_elems().checked_mul(4).ok_or_else(|| format!("tensor '{}' f32 size overflow", info.name))?;
+    if bytes > MAX_FIXED_F32_BYTES {
+        return Err(format!("fixed-resident f32 tensor '{}' requires {bytes} bytes, above the {} byte small-norm limit; migrate it to a weight pack instead of allocating a whole host Vec", info.name, MAX_FIXED_F32_BYTES));
+    }
+    Ok(bytes)
+}
+
+pub fn load_tensor_f32_to_gpu<'a>(ctx: &'a CudaContext, readers: &[Arc<DirectFileReader>], info: &TensorInfo) -> Result<GpuBuf<'a>, String> {
+    checked_fixed_f32_bytes(info)?;
     let v = load_tensor_as_f32_vec(readers, info)?;
     ctx.upload_vec_f32(&v)
 }
@@ -195,42 +214,42 @@ pub struct DenseRunner<'a> {
     pub max_verify: usize,
     kv_quant: KvQuant,
     use_graphs: bool,
+    vram_budget_bytes: u64,
     graph_prefill: Option<CudaGraph<'a>>,
     graph_decode: Option<CudaGraph<'a>>,
     row_tmp: Vec<f32>,
     raw_row: Vec<u8>,
+    weights: WeightStore<'a>,
 }
 
 impl<'a> DenseRunner<'a> {
-    pub fn load(
-        ctx: &'a CudaContext,
-        kernels: &'a GpuKernels<'a>,
-        gguf: &GgufFile,
-        readers: Vec<Arc<DirectFileReader>>,
-        max_ctx: usize,
-        kv_quant: KvQuant,
-    ) -> Result<Self, String> {
+    pub fn load(ctx: &'a CudaContext, kernels: &'a GpuKernels<'a>, gguf: &GgufFile, readers: Vec<Arc<DirectFileReader>>, max_ctx: usize, kv_quant: KvQuant, vram_budget_bytes: u64, ram_cap_bytes: u64) -> Result<Self, String> {
         let cfg = DenseConfig::from_gguf(gguf, max_ctx)?;
         let kv_quant = kv_quant.effective_for(cfg.head_dim);
         let emb_info = gguf.require_tensor("token_embd.weight")?.clone();
         let emb_qt = emb_info.require_quant()?;
         let emb_rb = emb_qt.row_bytes(cfg.n_embd);
 
+        let mut weights = WeightStore::new(ctx, readers.clone())?;
+        // Small norms/control tensors remain fixed resident and are included in actual free-VRAM
+        // and RSS measurements at finalization. Every large matrix is pack-managed.
         let output_norm = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor("output_norm.weight")?)?;
         let out_info = gguf.tensor("output.weight").unwrap_or(&emb_info);
-        let output = load_tensor_to_gpu(ctx, &readers, out_info)?;
+        let output_pack = weights.create_pack("output")?;
+        let mut output = register_tensor_to_gpu(&mut weights, output_pack, out_info)?;
 
         let mut layers = Vec::with_capacity(cfg.n_phys);
         for i in 0..cfg.n_phys {
             let p = |s: &str| format!("blk.{i}.{s}");
             let qn = gguf.tensor(&p("attn_q_norm.weight"));
             let kn = gguf.tensor(&p("attn_k_norm.weight"));
+            let pack = weights.create_pack(format!("dense layer {i}"))?;
             layers.push(DenseLayer {
                 attn_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_norm.weight"))?)?,
-                wq: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_q.weight"))?)?,
-                wk: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_k.weight"))?)?,
-                wv: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_v.weight"))?)?,
-                wo: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_output.weight"))?)?,
+                wq: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_q.weight"))?)?,
+                wk: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_k.weight"))?)?,
+                wv: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_v.weight"))?)?,
+                wo: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_output.weight"))?)?,
                 q_norm: match qn {
                     Some(t) => Some(load_tensor_f32_to_gpu(ctx, &readers, t)?),
                     None => None,
@@ -240,9 +259,9 @@ impl<'a> DenseRunner<'a> {
                     None => None,
                 },
                 ffn_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_norm.weight"))?)?,
-                w_gate: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_gate.weight"))?)?,
-                w_up: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_up.weight"))?)?,
-                w_down: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_down.weight"))?)?,
+                w_gate: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_gate.weight"))?)?,
+                w_up: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_up.weight"))?)?,
+                w_down: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_down.weight"))?)?,
             });
         }
 
@@ -257,39 +276,78 @@ impl<'a> DenseRunner<'a> {
 
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.n_kv * cfg.head_dim;
-        let (free_v, _) = ctx.mem_info();
         let per_tok = (cfg.n_embd * 3 + q_dim * 2 + kv_dim * 2 + cfg.n_ff * 2) * 4;
-        let max_batch = choose_max_batch(free_v, per_tok, 192);
-        let logits_batch = if free_v > (MAX_VERIFY_TOKENS * cfg.vocab * 4) as u64 + 128 * 1024 * 1024 {
-            Some(ctx.alloc(MAX_VERIFY_TOKENS * cfg.vocab * 4)?)
-        } else {
-            None
-        };
+        let available = available_vram(ctx, vram_budget_bytes);
+        let pack_reserve = if weights.total_bytes() <= available { weights.total_bytes() } else { weights.max_pack_bytes() as u64 };
+        if pack_reserve > available {
+            return Err(format!("dense active weight pack needs {pack_reserve} bytes but only {available} bytes of VRAM remain"));
+        }
+        let scratch_budget = available.saturating_sub(pack_reserve);
+        let fixed_scratch = (cfg.vocab * 4 + MAX_VERIFY_TOKENS * 4 + 8) as u64;
+        let mut max_batch = choose_max_batch(scratch_budget, per_tok, 192);
+        while max_batch > 1 && (per_tok * max_batch) as u64 + fixed_scratch > scratch_budget {
+            max_batch /= 2;
+        }
+        if (per_tok * max_batch) as u64 + fixed_scratch > scratch_budget {
+            return Err(format!("dense KV/scratch/workingset exceeds the {vram_budget_bytes}-byte VRAM budget"));
+        }
+        let batch_logits_bytes = (MAX_VERIFY_TOKENS * cfg.vocab * 4) as u64;
+        let logits_batch = if scratch_budget > (per_tok * max_batch) as u64 + fixed_scratch + batch_logits_bytes + 128 * 1024 * 1024 { Some(ctx.alloc(MAX_VERIFY_TOKENS * cfg.vocab * 4)?) } else { None };
         let max_verify = if logits_batch.is_some() { MAX_VERIFY_TOKENS.min(max_batch) } else { 1 };
+
+        // Allocate every fixed scratch/host buffer before placement so actual free VRAM and RSS
+        // include them. Full-VRAM mode keeps the existing graph and batched paths.
+        let x = ctx.alloc(max_batch * cfg.n_embd * 4)?;
+        let xb = ctx.alloc(max_batch * cfg.n_embd * 4)?;
+        let q = ctx.alloc(max_batch * q_dim * 4)?;
+        let k = ctx.alloc(max_batch * kv_dim * 4)?;
+        let v = ctx.alloc(max_batch * kv_dim * 4)?;
+        let attn_out = ctx.alloc(max_batch * q_dim * 4)?;
+        let proj = ctx.alloc(max_batch * cfg.n_embd * 4)?;
+        let gate = ctx.alloc(max_batch * cfg.n_ff * 4)?;
+        let up = ctx.alloc(max_batch * cfg.n_ff * 4)?;
+        let logits = ctx.alloc(cfg.vocab * 4)?;
+        let argmax_out = ctx.alloc(4)?;
+        let argmax_batch_out = ctx.alloc(MAX_VERIFY_TOKENS * 4)?;
+        let d_pos = ctx.alloc(4)?;
+        let mut embd_pinned = ctx.alloc_pinned(max_batch * cfg.n_embd * 4 + 16)?;
+        embd_pinned.as_mut_slice().fill(0);
+        let row_tmp = vec![0.0f32; max_batch * cfg.n_embd];
+        let raw_row = vec![0u8; emb_rb];
+
+        weights.finalize(vram_budget_bytes, ram_cap_bytes)?;
+        weights.bind_resident(&mut output.buf);
+        for l in &mut layers {
+            for w in [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.w_gate, &mut l.w_up, &mut l.w_down] {
+                weights.bind_resident(&mut w.buf);
+            }
+        }
+        let use_graphs = ctx.supports_graphs() && std::env::var("LMX_NO_GRAPH").is_err() && !weights.is_streaming();
         Ok(Self {
-            x: ctx.alloc(max_batch * cfg.n_embd * 4)?,
-            xb: ctx.alloc(max_batch * cfg.n_embd * 4)?,
-            q: ctx.alloc(max_batch * q_dim * 4)?,
-            k: ctx.alloc(max_batch * kv_dim * 4)?,
-            v: ctx.alloc(max_batch * kv_dim * 4)?,
-            attn_out: ctx.alloc(max_batch * q_dim * 4)?,
-            proj: ctx.alloc(max_batch * cfg.n_embd * 4)?,
-            gate: ctx.alloc(max_batch * cfg.n_ff * 4)?,
-            up: ctx.alloc(max_batch * cfg.n_ff * 4)?,
-            logits: ctx.alloc(cfg.vocab * 4)?,
+            x,
+            xb,
+            q,
+            k,
+            v,
+            attn_out,
+            proj,
+            gate,
+            up,
+            logits,
             logits_batch,
-            argmax_out: ctx.alloc(4)?,
-            argmax_batch_out: ctx.alloc(MAX_VERIFY_TOKENS * 4)?,
-            d_pos: ctx.alloc(4)?,
-            embd_pinned: ctx.alloc_pinned(max_batch * cfg.n_embd * 4 + 16)?,
+            argmax_out,
+            argmax_batch_out,
+            d_pos,
+            embd_pinned,
             max_batch,
             max_verify,
             kv_quant,
-            use_graphs: ctx.supports_graphs() && std::env::var("LMX_NO_GRAPH").is_err(),
+            use_graphs,
+            vram_budget_bytes,
             graph_prefill: None,
             graph_decode: None,
-            row_tmp: vec![0.0f32; max_batch * cfg.n_embd],
-            raw_row: vec![0u8; emb_rb],
+            row_tmp,
+            raw_row,
             cfg,
             ctx,
             kernels,
@@ -300,6 +358,7 @@ impl<'a> DenseRunner<'a> {
             layers,
             k_caches,
             v_caches,
+            weights,
         })
     }
 
@@ -308,7 +367,45 @@ impl<'a> DenseRunner<'a> {
         Ok(())
     }
 
-    fn emit_forward(&self, compute_logits: bool) -> Result<(), String> {
+    fn resolve_layer(&mut self, index: usize) -> Result<(), String> {
+        let key = self.layers[index].wq.buf.pack_key().ok_or_else(|| "dense layer weight is not pack-managed".to_string())?;
+        let base = self.weights.resolve_pack(key)?;
+        let l = &mut self.layers[index];
+        for w in [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.w_gate, &mut l.w_up, &mut l.w_down] {
+            w.buf.bind(base);
+        }
+        Ok(())
+    }
+
+    fn resolve_output(&mut self) -> Result<(), String> {
+        let key = self.output.buf.pack_key().ok_or_else(|| "dense output weight is not pack-managed".to_string())?;
+        let base = self.weights.resolve_pack(key)?;
+        self.output.buf.bind(base);
+        Ok(())
+    }
+
+    pub fn weight_placement(&self) -> PlacementReport {
+        self.weights.placement()
+    }
+
+    pub fn weight_stats(&self) -> WeightStreamStats {
+        self.weights.stats()
+    }
+
+    pub fn reset_weight_stats(&mut self) {
+        self.weights.reset_stats();
+    }
+
+    fn check_vram_after_graph(&self, graph: &str) -> Result<(), String> {
+        let (free, total) = self.ctx.mem_info();
+        let used = total.saturating_sub(free);
+        if used > self.vram_budget_bytes {
+            return Err(format!("{graph} capture raises actual VRAM to {used} bytes, above the {}-byte budget", self.vram_budget_bytes));
+        }
+        Ok(())
+    }
+
+    fn emit_forward(&mut self, compute_logits: bool) -> Result<(), String> {
         let q_dim = self.cfg.n_head * self.cfg.head_dim;
         let kq_scale = 1.0 / (self.cfg.head_dim as f32).sqrt();
         let n_log = self.cfg.n_logical();
@@ -316,10 +413,9 @@ impl<'a> DenseRunner<'a> {
         let mut pre_quant_ready = false;
 
         for il in 0..n_log {
+            self.resolve_layer(il % self.cfg.n_phys)?;
             let l = &self.layers[il % self.cfg.n_phys];
-            let qkv_dp4a = GpuKernels::is_dp4a_supported(l.wq.qt, l.wq.cols)
-                && GpuKernels::is_dp4a_supported(l.wk.qt, l.wk.cols)
-                && GpuKernels::is_dp4a_supported(l.wv.qt, l.wv.cols);
+            let qkv_dp4a = GpuKernels::is_dp4a_supported(l.wq.qt, l.wq.cols) && GpuKernels::is_dp4a_supported(l.wk.qt, l.wk.cols) && GpuKernels::is_dp4a_supported(l.wv.qt, l.wv.cols);
             if qkv_dp4a {
                 if !pre_quant_ready {
                     self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, l.attn_norm.ptr, ne, self.cfg.eps)?;
@@ -423,6 +519,7 @@ impl<'a> DenseRunner<'a> {
         }
 
         if compute_logits {
+            self.resolve_output()?;
             if GpuKernels::is_dp4a_supported(self.output.qt, self.output.cols) {
                 if !pre_quant_ready {
                     self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, self.output_norm.ptr, ne, self.cfg.eps)?;
@@ -465,13 +562,17 @@ impl<'a> DenseRunner<'a> {
         if self.use_graphs {
             if compute_logits {
                 if self.graph_decode.is_none() {
-                    let g = self.ctx.capture_graph(|| self.emit_forward(true))?;
+                    let ctx = self.ctx;
+                    let g = ctx.capture_graph(|| self.emit_forward(true))?;
+                    self.check_vram_after_graph("Dense decode graph")?;
                     self.graph_decode = Some(g);
                 }
                 self.ctx.launch_graph(self.graph_decode.as_ref().unwrap())?;
             } else {
                 if self.graph_prefill.is_none() {
-                    let g = self.ctx.capture_graph(|| self.emit_forward(false))?;
+                    let ctx = self.ctx;
+                    let g = ctx.capture_graph(|| self.emit_forward(false))?;
+                    self.check_vram_after_graph("Dense prefill graph")?;
                     self.graph_prefill = Some(g);
                 }
                 self.ctx.launch_graph(self.graph_prefill.as_ref().unwrap())?;
@@ -528,10 +629,9 @@ impl<'a> DenseRunner<'a> {
         let n_log = self.cfg.n_logical();
 
         for il in 0..n_log {
+            self.resolve_layer(il % self.cfg.n_phys)?;
             let l = &self.layers[il % self.cfg.n_phys];
-            let qkv_dp4a = GpuKernels::is_dp4a_supported(l.wq.qt, l.wq.cols)
-                && GpuKernels::is_dp4a_supported(l.wk.qt, l.wk.cols)
-                && GpuKernels::is_dp4a_supported(l.wv.qt, l.wv.cols);
+            let qkv_dp4a = GpuKernels::is_dp4a_supported(l.wq.qt, l.wq.cols) && GpuKernels::is_dp4a_supported(l.wk.qt, l.wk.cols) && GpuKernels::is_dp4a_supported(l.wv.qt, l.wv.cols);
             if qkv_dp4a && ne <= 8192 {
                 self.kernels.rmsnorm_quant_q8_32_batch_f32(self.x.ptr, l.attn_norm.ptr, ne, self.cfg.eps, batch)?;
                 self.kernels.gemm_prequant(l.wq.qt, l.wq.buf.ptr, self.xb.ptr, self.q.ptr, l.wq.rows, l.wq.cols, batch)?;
@@ -624,6 +724,9 @@ impl<'a> DenseRunner<'a> {
             }
         }
 
+        if logits_mode != BatchLogits::None {
+            self.resolve_output()?;
+        }
         match logits_mode {
             BatchLogits::None => {}
             BatchLogits::Last => {
@@ -671,5 +774,22 @@ impl<'a> DenseRunner<'a> {
 
     pub fn download_logits(&self) -> Result<Vec<f32>, String> {
         self.ctx.download_vec_f32(&self.logits, self.cfg.vocab)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32_tensor(elems: usize) -> TensorInfo {
+        TensorInfo { name: "norm".into(), dims: vec![elems], raw_type: QuantType::F32 as u32, quant: Some(QuantType::F32), shard_idx: 0, file_offset: 0, byte_len: (elems * 4) as u64 }
+    }
+
+    #[test]
+    fn fixed_f32_limit_is_exact_and_fail_closed() {
+        let exact = MAX_FIXED_F32_BYTES as usize / 4;
+        assert_eq!(checked_fixed_f32_bytes(&f32_tensor(exact)).unwrap(), MAX_FIXED_F32_BYTES);
+        let err = checked_fixed_f32_bytes(&f32_tensor(exact + 1)).unwrap_err();
+        assert!(err.contains("small-norm limit"));
     }
 }

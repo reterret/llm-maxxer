@@ -209,13 +209,17 @@ fn cmd_inspect(path: &str, vram_mb: u64, ram_cap_mb: u64) -> Result<(), String> 
     for (nm, cnt, b) in g.quant_histogram() {
         println!("  {:10} {:>4} tensors   {}", nm, cnt, format_bytes(b));
     }
-    println!("\n3-Tier Placement Plan (VRAM {} MiB | Hard RAM Cap {} MiB):", vram_mb, ram_cap_mb);
-    println!("  Trunk (GPU)   : {}", format_bytes(plan.trunk_bytes));
+    println!("\n3-Tier Placement Plan (idealized byte-tier estimate; VRAM {} MiB | Hard RAM Cap {} MiB):", vram_mb, ram_cap_mb);
+    println!("  Runtime headroom, RSS availability, and indivisible-pack constraints are checked at load.");
+    println!("  Trunk total   : {} (estimated tiers; runtime packs are measured at load)", format_bytes(plan.trunk_bytes));
+    println!("  -> Trunk VRAM : {}", format_bytes(plan.trunk_vram_bytes));
+    println!("  -> Trunk RAM  : {}", format_bytes(plan.trunk_ram_bytes));
+    println!("  -> Trunk NVMe : {}", format_bytes(plan.trunk_ssd_bytes));
     println!("  Experts total : {} ({} experts @ {})", format_bytes(plan.expert_total_bytes), plan.total_experts, format_bytes(plan.expert_slot_bytes));
-    println!("  -> Tier 1 VRAM: {} experts ({})", plan.vram_expert_slots, format_bytes(plan.vram_expert_bytes));
-    println!("  -> Tier 2 RAM : {} experts ({})", plan.ram_expert_slots, format_bytes(plan.ram_expert_bytes));
-    println!("  -> Tier 3 NVMe: {} experts ({})", plan.nvme_only_experts, format_bytes(plan.nvme_only_bytes));
-    println!("  Mode          : {}", if plan.full_vram() { "FULL VRAM (0 SSD hits/tok)" } else { "HYBRID VRAM + DIRECT-NVME STREAM" });
+    println!("  -> Expert VRAM: {} experts ({})", plan.vram_expert_slots, format_bytes(plan.vram_expert_bytes));
+    println!("  -> Expert RAM : {} experts ({})", plan.ram_expert_slots, format_bytes(plan.ram_expert_bytes));
+    println!("  -> Expert NVMe: {} experts ({})", plan.nvme_only_experts, format_bytes(plan.nvme_only_bytes));
+    println!("  Mode          : {}", if plan.full_vram() { "FULL VRAM (idealized estimate)" } else { "TIERED VRAM + PINNED RAM + DIRECT-NVME STREAM (idealized estimate)" });
     println!("Inspector RSS : {}", format_bytes(current_rss_bytes()));
     Ok(())
 }
@@ -1126,47 +1130,25 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
 }
 
 fn print_stats(st: &GenStats) {
-    eprintln!(
-        "\n--- LLM Maxxer Telemetry ({} / {}) ---",
-        st.gpu_name, st.sm
-    );
-    eprintln!(
-        "  Prefill : {} tok ({} from cache) in {:.1} ms ({:.1} tok/s)",
-        st.prompt_tokens, st.reused_tokens, st.prefill_ms, st.prefill_tok_s
-    );
-    eprintln!(
-        "  Decode  : {} tok in {:.1} ms ({:.2} tok/s)",
-        st.generated_tokens, st.decode_ms, st.decode_tok_s
-    );
-    eprintln!(
-        "  VRAM    : {:.0} / {:.0} MiB",
-        st.vram_used_mb, st.vram_total_mb
-    );
-    eprintln!(
-        "  Host RAM: {:.1} MiB RSS | {:.1} MiB Peak (cap {:.0} MiB)",
-        st.rss_mb, st.peak_rss_mb, st.ram_cap_mb
-    );
+    eprintln!("\n--- LLM Maxxer Telemetry ({} / {}) ---", st.gpu_name, st.sm);
+    eprintln!("  Prefill : {} tok ({} from cache) in {:.1} ms ({:.1} tok/s)", st.prompt_tokens, st.reused_tokens, st.prefill_ms, st.prefill_tok_s);
+    eprintln!("  Decode  : {} tok in {:.1} ms ({:.2} tok/s)", st.generated_tokens, st.decode_ms, st.decode_tok_s);
+    eprintln!("  VRAM    : {:.0} / {:.0} MiB", st.vram_used_mb, st.vram_total_mb);
+    eprintln!("  Host RAM: {:.1} MiB RSS | {:.1} MiB Peak (cap {:.0} MiB)", st.rss_mb, st.peak_rss_mb, st.ram_cap_mb);
     if st.expert_vram_hits + st.expert_vram_misses > 0 {
         let tot = (st.expert_vram_hits + st.expert_vram_misses) as f64;
-        eprintln!(
-            "  Experts : {:.1}% VRAM hit ({} hit / {} miss, {} RAM hit)",
-            (st.expert_vram_hits as f64) * 100.0 / tot,
-            st.expert_vram_hits,
-            st.expert_vram_misses,
-            st.expert_ram_hits
-        );
+        eprintln!("  Experts : {:.1}% VRAM hit ({} hit / {} miss, {} RAM hit)", (st.expert_vram_hits as f64) * 100.0 / tot, st.expert_vram_hits, st.expert_vram_misses, st.expert_ram_hits);
     }
-    eprintln!(
-        "  NVMe IO : {:.2} MiB read (unbuffered={})",
-        st.nvme_streamed_mb, st.unbuffered_io
-    );
+    if st.weight_hits + st.weight_misses > 0 {
+        eprintln!("  Weights : {} hit / {} miss | RAM loads {} | SSD loads {} ({:.2} MiB)", st.weight_hits, st.weight_misses, st.weight_ram_loads, st.weight_ssd_loads, st.weight_ssd_read_mb);
+        eprintln!("  Trunk   : VRAM {:.1} MiB | pinned RAM {:.1} MiB | SSD {:.1} MiB", st.weight_vram_mb, st.weight_pinned_ram_mb, st.weight_ssd_tier_mb);
+    }
+    if st.weight_working_vram_mb > 0.0 {
+        eprintln!("  Weight active working VRAM: {:.1} MiB", st.weight_working_vram_mb);
+    }
+    eprintln!("  NVMe IO : {:.2} MiB read (unbuffered={})", st.nvme_streamed_mb, st.unbuffered_io);
     if st.spec_drafted > 0 {
-        eprintln!(
-            "  SpecPLD : {}/{} drafts accepted ({:.0}%)",
-            st.spec_accepted,
-            st.spec_drafted,
-            (st.spec_accepted as f64) * 100.0 / (st.spec_drafted as f64)
-        );
+        eprintln!("  SpecPLD : {}/{} drafts accepted ({:.0}%)", st.spec_accepted, st.spec_drafted, (st.spec_accepted as f64) * 100.0 / (st.spec_drafted as f64));
     }
 }
 

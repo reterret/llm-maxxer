@@ -6,7 +6,8 @@ use crate::muse_glimmer::MuseGlimmerRunner;
 use crate::nemochonk::NemoRunner;
 use crate::qwen4exp::Qwen4Runner;
 use crate::sampler::{repeat_penalty_pairs, Sampler, SamplerConfig, REPEAT_PENALTY_WINDOW};
-use lmx_core::planner::{current_rss_bytes, peak_rss_bytes};
+use crate::weight_stream::ram_headroom_bytes;
+use lmx_core::planner::{current_rss_bytes, peak_rss_bytes, try_current_rss_bytes};
 use lmx_core::KvQuant;
 use lmx_cuda::{CudaContext, GpuBuf, GpuKernels};
 use lmx_io::{DirectFileReader, GgufFile, Tokenizer};
@@ -60,6 +61,15 @@ pub struct GenStats {
     pub expert_vram_hits: u64,
     pub expert_vram_misses: u64,
     pub expert_ram_hits: u64,
+    pub weight_hits: u64,
+    pub weight_misses: u64,
+    pub weight_ram_loads: u64,
+    pub weight_ssd_loads: u64,
+    pub weight_ssd_read_mb: f64,
+    pub weight_vram_mb: f64,
+    pub weight_pinned_ram_mb: f64,
+    pub weight_ssd_tier_mb: f64,
+    pub weight_working_vram_mb: f64,
     pub nvme_streamed_mb: f64,
     pub unbuffered_io: bool,
     pub spec_drafted: u64,
@@ -110,49 +120,11 @@ impl<'a> Engine<'a> {
         let arch = gguf.arch().to_string();
 
         let runner = match arch.as_str() {
-            "muse-glimmer" => Runner::MuseGlimmer(MuseGlimmerRunner::load(
-                ctx,
-                kernels,
-                &gguf,
-                readers.clone(),
-                opts.max_ctx,
-                opts.kv_quant,
-            )?),
-            "nemochonk" => Runner::Nemo(NemoRunner::load(
-                ctx,
-                kernels,
-                &gguf,
-                readers.clone(),
-                opts.max_ctx,
-                opts.kv_quant,
-                vram_budget,
-                ram_cap,
-            )?),
-            "qwen4exp" | "qwen35moe" => Runner::Qwen4(Qwen4Runner::load(
-                ctx,
-                kernels,
-                &gguf,
-                readers.clone(),
-                opts.max_ctx,
-                opts.kv_quant,
-                vram_budget,
-                ram_cap,
-            )?),
-            "deepseek2" | "qwen3moe" | "qwen2moe" | "mixtral" | "lfm2moe" => {
-                Runner::GenericMoe(GenericMoeRunner::load(
-                    ctx,
-                    kernels,
-                    &gguf,
-                    readers.clone(),
-                    opts.max_ctx,
-                    opts.kv_quant,
-                    vram_budget,
-                    ram_cap,
-                )?)
-            }
-            "llama" | "qwen2" | "qwen3" | "mistral" | "nanbeige" | "gemma" | "gemma2" => {
-                Runner::Dense(DenseRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant)?)
-            }
+            "muse-glimmer" => Runner::MuseGlimmer(MuseGlimmerRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
+            "nemochonk" => Runner::Nemo(NemoRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
+            "qwen4exp" | "qwen35moe" => Runner::Qwen4(Qwen4Runner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
+            "deepseek2" | "qwen3moe" | "qwen2moe" | "mixtral" | "lfm2moe" => Runner::GenericMoe(GenericMoeRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
+            "llama" | "qwen2" | "qwen3" | "mistral" | "nanbeige" | "gemma" | "gemma2" => Runner::Dense(DenseRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
             other => {
                 // Fallback: try Dense if it lacks expert tensors, else GenericMoe.
                 if gguf.get_arch_usize("expert_count").unwrap_or(0) > 0 {
@@ -172,18 +144,16 @@ impl<'a> Engine<'a> {
             }
         };
 
-        Ok(Self {
-            gguf,
-            tokenizer,
-            ctx,
-            kernels,
-            runner,
-            opts,
-            unbuffered,
-            readers,
-            repeat_pairs: ctx.alloc(REPEAT_PENALTY_WINDOW * 8)?,
-            kv_tokens: Vec::new(),
-        })
+        let repeat_pairs = ctx.alloc(REPEAT_PENALTY_WINDOW * 8)?;
+        let (free_vram, total_vram) = ctx.mem_info();
+        let used_vram = total_vram.saturating_sub(free_vram);
+        let rss = try_current_rss_bytes()?;
+        let ram_headroom = ram_headroom_bytes(ram_cap);
+        if used_vram > vram_budget || rss.saturating_add(ram_headroom) > ram_cap {
+            return Err(format!("model resident state exceeds the requested budgets (VRAM {used_vram}/{vram_budget} bytes, RSS {rss} + reserved {ram_headroom}/{ram_cap} bytes); refusing to load without runtime headroom"));
+        }
+
+        Ok(Self { gguf, tokenizer, ctx, kernels, runner, opts, unbuffered, readers, repeat_pairs, kv_tokens: Vec::new() })
     }
 
     pub fn summary(&self) -> String {
@@ -191,42 +161,13 @@ impl<'a> Engine<'a> {
         let used_mb = (tot_v.saturating_sub(free_v)) as f64 / (1024.0 * 1024.0);
         let rss_mb = current_rss_bytes() as f64 / (1024.0 * 1024.0);
         let mode = match &self.runner {
-            Runner::Dense(d) => format!(
-                "Dense ({} phys x {} loops = {} logical layers, full VRAM)",
-                d.cfg.n_phys,
-                d.cfg.n_loops,
-                d.cfg.n_logical()
-            ),
-            Runner::MuseGlimmer(m) => format!(
-                "Muse Glimmer ({}L, full VRAM, NVMe embd, SWA={}, Direct-NVMe={})",
-                m.cfg.n_layer, m.cfg.swa_window, self.unbuffered
-            ),
-            Runner::Nemo(n) => format!(
-                "Mistral 5 Nano Hybrid (40L, {}/{} experts in VRAM, Direct-NVMe={})",
-                n.vram_preload_experts, n.total_moe_experts, self.unbuffered
-            ),
-            Runner::Qwen4(q) => format!(
-                "Qwen4 Exp Hybrid ({}L, {}/{} experts in VRAM, Direct-NVMe PLE={})",
-                q.cfg.n_layer,
-                q.vram_preload_experts,
-                q.total_moe_experts,
-                self.unbuffered
-            ),
-            Runner::GenericMoe(m) => format!(
-                "{} MoE ({}L, {}/{} experts in VRAM, Direct-NVMe={})",
-                m.cfg.arch, m.cfg.n_layer, m.vram_preload_experts, m.total_moe_experts, self.unbuffered
-            ),
+            Runner::Dense(d) => format!("Dense ({} phys x {} loops = {} logical layers; {})", d.cfg.n_phys, d.cfg.n_loops, d.cfg.n_logical(), d.weight_placement().summary()),
+            Runner::MuseGlimmer(m) => format!("Muse Glimmer ({}L, SWA={}, Direct-NVMe={}; {})", m.cfg.n_layer, m.cfg.swa_window, self.unbuffered, m.weight_placement().summary()),
+            Runner::Nemo(n) => format!("Mistral 5 Nano Hybrid ({}L, {}/{} experts in VRAM, Direct-NVMe={}; {})", n.cfg.n_layer, n.vram_preload_experts, n.total_moe_experts, self.unbuffered, n.weight_placement().summary()),
+            Runner::Qwen4(q) => format!("Qwen4 Exp Hybrid ({}L, {}/{} experts in VRAM, Direct-NVMe PLE={}; {})", q.cfg.n_layer, q.vram_preload_experts, q.total_moe_experts, self.unbuffered, q.weight_placement().summary()),
+            Runner::GenericMoe(m) => format!("{} MoE ({}L, {}/{} routed experts in VRAM, Direct-NVMe={}; {})", m.cfg.arch, m.cfg.n_layer, m.vram_preload_experts, m.total_moe_experts, self.unbuffered, m.weight_placement().summary()),
         };
-        format!(
-            "{} | {} | KV={} | VRAM {:.0}/{:.0} MiB | Host RSS {:.1} MiB (cap {} MiB)",
-            self.gguf.model_name(),
-            mode,
-            self.opts.kv_quant.label(),
-            used_mb,
-            tot_v as f64 / (1024.0 * 1024.0),
-            rss_mb,
-            self.opts.ram_cap_mb
-        )
+        format!("{} | {} | KV={} | VRAM {:.0}/{:.0} MiB | Host RSS {:.1} MiB (cap {} MiB)", self.gguf.model_name(), mode, self.opts.kv_quant.label(), used_mb, tot_v as f64 / (1024.0 * 1024.0), rss_mb, self.opts.ram_cap_mb)
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
@@ -270,6 +211,13 @@ impl<'a> Engine<'a> {
         }
         for r in &self.readers {
             r.reset_stats();
+        }
+        match &mut self.runner {
+            Runner::Dense(d) => d.reset_weight_stats(),
+            Runner::MuseGlimmer(m) => m.reset_weight_stats(),
+            Runner::GenericMoe(m) => m.reset_weight_stats(),
+            Runner::Nemo(n) => n.reset_weight_stats(),
+            Runner::Qwen4(q) => q.reset_weight_stats(),
         }
         let mut sampler = Sampler::new(sampler_cfg.clone());
         let greedy = sampler_cfg.temperature <= 1e-6;
@@ -465,6 +413,28 @@ impl<'a> Engine<'a> {
             }
         };
         let nvme_bytes: u64 = self.readers.iter().map(|r| r.stats().bytes_read).sum();
+        let (weight, weight_vram, weight_ram, weight_ssd, weight_working) = match &self.runner {
+            Runner::Dense(d) => {
+                let p = d.weight_placement();
+                (d.weight_stats(), p.vram_bytes, p.pinned_ram_bytes, p.ssd_bytes, p.working_bytes)
+            }
+            Runner::MuseGlimmer(m) => {
+                let p = m.weight_placement();
+                (m.weight_stats(), p.vram_bytes, p.pinned_ram_bytes, p.ssd_bytes, p.working_bytes)
+            }
+            Runner::GenericMoe(m) => {
+                let p = m.weight_placement();
+                (m.weight_stats(), p.vram_bytes, p.pinned_ram_bytes, p.ssd_bytes, p.working_bytes)
+            }
+            Runner::Nemo(n) => {
+                let p = n.weight_placement();
+                (n.weight_stats(), p.vram_bytes, p.pinned_ram_bytes, p.ssd_bytes, p.working_bytes)
+            }
+            Runner::Qwen4(q) => {
+                let p = q.weight_placement();
+                (q.weight_stats(), p.vram_bytes, p.pinned_ram_bytes, p.ssd_bytes, p.working_bytes)
+            }
+        };
 
         let stats = GenStats {
             arch: self.gguf.arch().to_string(),
@@ -494,6 +464,15 @@ impl<'a> Engine<'a> {
             expert_vram_hits: v_hits,
             expert_vram_misses: v_misses,
             expert_ram_hits: r_hits,
+            weight_hits: weight.hits,
+            weight_misses: weight.misses,
+            weight_ram_loads: weight.ram_loads,
+            weight_ssd_loads: weight.ssd_loads,
+            weight_ssd_read_mb: weight.ssd_read_bytes as f64 / (1024.0 * 1024.0),
+            weight_vram_mb: weight_vram as f64 / (1024.0 * 1024.0),
+            weight_pinned_ram_mb: weight_ram as f64 / (1024.0 * 1024.0),
+            weight_ssd_tier_mb: weight_ssd as f64 / (1024.0 * 1024.0),
+            weight_working_vram_mb: weight_working as f64 / (1024.0 * 1024.0),
             nvme_streamed_mb: (nvme_bytes as f64) / (1024.0 * 1024.0),
             unbuffered_io: self.unbuffered,
             spec_drafted,

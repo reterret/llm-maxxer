@@ -7,7 +7,8 @@
 //! - Sigmoid attention output gate (`sigmoid(wqkv_gate @ attn_inp) * attn_out`) before `wo`
 //! - Final `logit_scale` + tanh `final_logit_softcapping`
 
-use crate::dense::{choose_max_batch, load_tensor_f32_to_gpu, load_tensor_to_gpu, BatchLogits, GpuWeight, MAX_VERIFY_TOKENS};
+use crate::dense::{choose_max_batch, load_tensor_f32_to_gpu, register_tensor_to_gpu, BatchLogits, GpuWeight, MAX_VERIFY_TOKENS};
+use crate::weight_stream::{available_vram, PlacementReport, WeightStore, WeightStreamStats};
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
 use lmx_cuda::{CudaContext, CudaGraph, GpuBuf, GpuKernels, PinnedBuf};
@@ -93,6 +94,10 @@ struct MuseLayer<'a> {
     v_cache: GpuBuf<'a>,
 }
 
+fn muse_weights<'a, 'b>(l: &'b mut MuseLayer<'a>) -> [&'b mut GpuWeight<'a>; 8] {
+    [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.w_attn_gate, &mut l.wo, &mut l.w_gate, &mut l.w_up, &mut l.w_down]
+}
+
 pub struct MuseGlimmerRunner<'a> {
     ctx: &'a CudaContext,
     kernels: &'a GpuKernels<'a>,
@@ -128,9 +133,11 @@ pub struct MuseGlimmerRunner<'a> {
     pub max_batch: usize,
     pub max_verify: usize,
     use_graphs: bool,
+    vram_budget_bytes: u64,
     kv_quant: KvQuant,
     graph_prefill: Option<CudaGraph<'a>>,
     graph_decode: Option<CudaGraph<'a>>,
+    weights: WeightStore<'a>,
 }
 
 #[inline]
@@ -139,14 +146,7 @@ fn is_dp4a_qt(qt: QuantType, cols: usize) -> bool {
 }
 
 impl<'a> MuseGlimmerRunner<'a> {
-    pub fn load(
-        ctx: &'a CudaContext,
-        kernels: &'a GpuKernels<'a>,
-        gguf: &GgufFile,
-        readers: Vec<Arc<DirectFileReader>>,
-        max_ctx: usize,
-        kv_quant: KvQuant,
-    ) -> Result<Self, String> {
+    pub fn load(ctx: &'a CudaContext, kernels: &'a GpuKernels<'a>, gguf: &GgufFile, readers: Vec<Arc<DirectFileReader>>, max_ctx: usize, kv_quant: KvQuant, vram_budget_bytes: u64, ram_cap_bytes: u64) -> Result<Self, String> {
         let cfg = MuseGlimmerConfig::from_gguf(gguf, max_ctx)?;
         let kv_quant = kv_quant.effective_for(cfg.head_dim);
 
@@ -156,30 +156,33 @@ impl<'a> MuseGlimmerRunner<'a> {
         let embd_reader = readers[embd_t.shard_idx].clone();
         let embd_offset = embd_t.file_offset;
 
+        let mut weights = WeightStore::new(ctx, readers.clone())?;
         let ones = vec![1.0f32; cfg.n_embd];
         let ones_embd = ctx.upload_vec_f32(&ones)?;
         let output_norm = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor("output_norm.weight")?)?;
-        let output = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor("output.weight")?)?;
+        let pack = weights.create_pack("output")?;
+        let mut output = register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor("output.weight")?)?;
 
         let kv_bytes = kv_quant.cache_bytes(cfg.max_ctx, cfg.n_kv, cfg.head_dim);
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
+            let pack = weights.create_pack(format!("muse layer {i}"))?;
             layers.push(MuseLayer {
                 attn_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_norm.weight"))?)?,
                 attn_post_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("post_attention_norm.weight"))?)?,
-                wq: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_q.weight"))?)?,
-                wk: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_k.weight"))?)?,
-                wv: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_v.weight"))?)?,
-                w_attn_gate: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_gate.weight"))?)?,
-                wo: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_output.weight"))?)?,
+                wq: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_q.weight"))?)?,
+                wk: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_k.weight"))?)?,
+                wv: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_v.weight"))?)?,
+                w_attn_gate: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_gate.weight"))?)?,
+                wo: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_output.weight"))?)?,
                 q_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_q_norm.weight"))?)?,
                 k_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_k_norm.weight"))?)?,
                 ffn_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_norm.weight"))?)?,
                 ffn_post_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("post_ffw_norm.weight"))?)?,
-                w_gate: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_gate.weight"))?)?,
-                w_up: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_up.weight"))?)?,
-                w_down: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_down.weight"))?)?,
+                w_gate: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_gate.weight"))?)?,
+                w_up: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_up.weight"))?)?,
+                w_down: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_down.weight"))?)?,
                 k_cache: ctx.alloc(kv_bytes)?,
                 v_cache: ctx.alloc(kv_bytes)?,
             });
@@ -187,18 +190,56 @@ impl<'a> MuseGlimmerRunner<'a> {
 
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.n_kv * cfg.head_dim;
-        let (free_v, _) = ctx.mem_info();
         let any_wdown_slow = layers.iter().any(|l| !is_dp4a_qt(l.w_down.qt, l.w_down.cols));
         let ff_hid_mult = if any_wdown_slow { 1 } else { 0 };
         let per_tok = (cfg.n_embd * 3 + q_dim * 3 + kv_dim * 2 + cfg.n_ff * (2 + ff_hid_mult)) * 4;
-        let max_batch = choose_max_batch(free_v, per_tok, 256);
-        let logits_batch = if free_v > (MAX_VERIFY_TOKENS * cfg.vocab * 4) as u64 + 128 * 1024 * 1024 {
-            Some(ctx.alloc(MAX_VERIFY_TOKENS * cfg.vocab * 4)?)
-        } else {
-            None
-        };
+        let available = available_vram(ctx, vram_budget_bytes);
+        let pack_reserve = if weights.total_bytes() <= available { weights.total_bytes() } else { weights.max_pack_bytes() as u64 };
+        if pack_reserve > available {
+            return Err(format!("Muse active weight pack needs {pack_reserve} bytes but only {available} bytes of VRAM remain"));
+        }
+        let scratch_budget = available.saturating_sub(pack_reserve);
+        let fixed_scratch = (cfg.vocab * 4 + MAX_VERIFY_TOKENS * 4 + 8 + if any_wdown_slow { 0 } else { cfg.n_ff * 4 }) as u64;
+        let mut max_batch = choose_max_batch(scratch_budget, per_tok, 256);
+        while max_batch > 1 && (per_tok * max_batch) as u64 + fixed_scratch > scratch_budget {
+            max_batch /= 2;
+        }
+        if (per_tok * max_batch) as u64 + fixed_scratch > scratch_budget {
+            return Err(format!("Muse KV/scratch/working set exceeds the {vram_budget_bytes}-byte VRAM budget"));
+        }
+        let batch_logits_bytes = (MAX_VERIFY_TOKENS * cfg.vocab * 4) as u64;
+        let logits_batch = if scratch_budget > (per_tok * max_batch) as u64 + fixed_scratch + batch_logits_bytes + 128 * 1024 * 1024 { Some(ctx.alloc(MAX_VERIFY_TOKENS * cfg.vocab * 4)?) } else { None };
         let max_verify = if logits_batch.is_some() { MAX_VERIFY_TOKENS.min(max_batch) } else { 1 };
         let ff_hid_elems = if any_wdown_slow { max_batch * cfg.n_ff } else { cfg.n_ff };
+
+        let x = ctx.alloc(max_batch * cfg.n_embd * 4)?;
+        let xb = ctx.alloc(max_batch * cfg.n_embd * 4)?;
+        let q = ctx.alloc(max_batch * q_dim * 4)?;
+        let k = ctx.alloc(max_batch * kv_dim * 4)?;
+        let v = ctx.alloc(max_batch * kv_dim * 4)?;
+        let attn_gate = ctx.alloc(max_batch * q_dim * 4)?;
+        let attn_out = ctx.alloc(max_batch * q_dim * 4)?;
+        let proj = ctx.alloc(max_batch * cfg.n_embd * 4)?;
+        let ff_gate = ctx.alloc(max_batch * cfg.n_ff * 4)?;
+        let ff_up = ctx.alloc(max_batch * cfg.n_ff * 4)?;
+        let ff_hid = ctx.alloc(ff_hid_elems * 4)?;
+        let logits = ctx.alloc(cfg.vocab * 4)?;
+        let argmax_out = ctx.alloc(4)?;
+        let argmax_batch_out = ctx.alloc(MAX_VERIFY_TOKENS * 4)?;
+        let d_pos = ctx.alloc(4)?;
+        let mut embd_pinned = ctx.alloc_pinned(max_batch * cfg.n_embd * 4 + 16)?;
+        embd_pinned.as_mut_slice().fill(0);
+        let embd_raw_buf = vec![0u8; embd_row_bytes];
+        let embd_f32_buf = vec![0.0f32; max_batch * cfg.n_embd];
+
+        weights.finalize(vram_budget_bytes, ram_cap_bytes)?;
+        weights.bind_resident(&mut output.buf);
+        for l in &mut layers {
+            for w in muse_weights(l) {
+                weights.bind_resident(&mut w.buf);
+            }
+        }
+        let use_graphs = ctx.supports_graphs() && std::env::var("LMX_NO_GRAPH").is_err() && !weights.is_streaming();
         Ok(Self {
             ctx,
             kernels,
@@ -206,36 +247,38 @@ impl<'a> MuseGlimmerRunner<'a> {
             embd_offset,
             embd_qt,
             embd_row_bytes,
-            embd_raw_buf: vec![0u8; embd_row_bytes],
-            embd_f32_buf: vec![0.0f32; max_batch * cfg.n_embd],
+            embd_raw_buf,
+            embd_f32_buf,
             ones_embd,
             output_norm,
             output,
             layers,
-            x: ctx.alloc(max_batch * cfg.n_embd * 4)?,
-            xb: ctx.alloc(max_batch * cfg.n_embd * 4)?,
-            q: ctx.alloc(max_batch * q_dim * 4)?,
-            k: ctx.alloc(max_batch * kv_dim * 4)?,
-            v: ctx.alloc(max_batch * kv_dim * 4)?,
-            attn_gate: ctx.alloc(max_batch * q_dim * 4)?,
-            attn_out: ctx.alloc(max_batch * q_dim * 4)?,
-            proj: ctx.alloc(max_batch * cfg.n_embd * 4)?,
-            ff_gate: ctx.alloc(max_batch * cfg.n_ff * 4)?,
-            ff_up: ctx.alloc(max_batch * cfg.n_ff * 4)?,
-            ff_hid: ctx.alloc(ff_hid_elems * 4)?,
-            logits: ctx.alloc(cfg.vocab * 4)?,
+            x,
+            xb,
+            q,
+            k,
+            v,
+            attn_gate,
+            attn_out,
+            proj,
+            ff_gate,
+            ff_up,
+            ff_hid,
+            logits,
             logits_batch,
-            argmax_out: ctx.alloc(4)?,
-            argmax_batch_out: ctx.alloc(MAX_VERIFY_TOKENS * 4)?,
-            d_pos: ctx.alloc(4)?,
-            embd_pinned: ctx.alloc_pinned(max_batch * cfg.n_embd * 4 + 16)?,
+            argmax_out,
+            argmax_batch_out,
+            d_pos,
+            embd_pinned,
             max_batch,
             max_verify,
-            use_graphs: ctx.supports_graphs() && std::env::var("LMX_NO_GRAPH").is_err(),
+            use_graphs,
+            vram_budget_bytes,
             kv_quant,
             graph_prefill: None,
             graph_decode: None,
             cfg,
+            weights,
         })
     }
 
@@ -243,7 +286,44 @@ impl<'a> MuseGlimmerRunner<'a> {
         Ok(())
     }
 
-    fn emit_forward(&self, need_logits: bool) -> Result<(), String> {
+    fn resolve_layer(&mut self, index: usize) -> Result<(), String> {
+        let key = self.layers[index].wq.buf.pack_key().ok_or_else(|| "Muse layer weight is not pack-managed".to_string())?;
+        let base = self.weights.resolve_pack(key)?;
+        for w in muse_weights(&mut self.layers[index]) {
+            w.buf.bind(base);
+        }
+        Ok(())
+    }
+
+    fn resolve_output(&mut self) -> Result<(), String> {
+        let key = self.output.buf.pack_key().ok_or_else(|| "Muse output weight is not pack-managed".to_string())?;
+        let base = self.weights.resolve_pack(key)?;
+        self.output.buf.bind(base);
+        Ok(())
+    }
+
+    pub fn weight_placement(&self) -> PlacementReport {
+        self.weights.placement()
+    }
+
+    pub fn weight_stats(&self) -> WeightStreamStats {
+        self.weights.stats()
+    }
+
+    pub fn reset_weight_stats(&mut self) {
+        self.weights.reset_stats();
+    }
+
+    fn check_vram_after_graph(&self, graph: &str) -> Result<(), String> {
+        let (free, total) = self.ctx.mem_info();
+        let used = total.saturating_sub(free);
+        if used > self.vram_budget_bytes {
+            return Err(format!("{graph} capture raises actual VRAM to {used} bytes, above the {}-byte budget", self.vram_budget_bytes));
+        }
+        Ok(())
+    }
+
+    fn emit_forward(&mut self, need_logits: bool) -> Result<(), String> {
         // Unweighted RMSNorm right after token embedding lookup (muse-glimmer.cpp:69)
         self.kernels.rmsnorm_f32(self.x.ptr, self.xb.ptr, self.ones_embd.ptr, 1, self.cfg.n_embd, self.cfg.rms_eps)?;
 
@@ -251,7 +331,9 @@ impl<'a> MuseGlimmerRunner<'a> {
         let attn_scale = 1.0 / (self.cfg.head_dim as f32).sqrt();
         let mut pre_quant_ready = false;
 
-        for (il, l) in self.layers.iter().enumerate() {
+        for il in 0..self.layers.len() {
+            self.resolve_layer(il)?;
+            let l = &self.layers[il];
             let use_swa = self.cfg.swa_pattern.get(il).copied().unwrap_or(false);
 
             // Fused pre-attention RMSNorm + Q8_32 quantization (skipped if already fused by prev layer!)
@@ -434,6 +516,7 @@ impl<'a> MuseGlimmerRunner<'a> {
         }
 
         if need_logits {
+            self.resolve_output()?;
             if is_dp4a_qt(self.output.qt, self.output.cols) {
                 if !pre_quant_ready {
                     self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, self.output_norm.ptr, self.cfg.n_embd, self.cfg.rms_eps)?;
@@ -477,13 +560,17 @@ impl<'a> MuseGlimmerRunner<'a> {
         if self.use_graphs {
             if need_logits {
                 if self.graph_decode.is_none() {
-                    let g = self.ctx.capture_graph(|| self.emit_forward(true))?;
+                    let ctx = self.ctx;
+                    let g = ctx.capture_graph(|| self.emit_forward(true))?;
+                    self.check_vram_after_graph("Muse decode graph")?;
                     self.graph_decode = Some(g);
                 }
                 self.ctx.launch_graph(self.graph_decode.as_ref().unwrap())?;
             } else {
                 if self.graph_prefill.is_none() {
-                    let g = self.ctx.capture_graph(|| self.emit_forward(false))?;
+                    let ctx = self.ctx;
+                    let g = ctx.capture_graph(|| self.emit_forward(false))?;
+                    self.check_vram_after_graph("Muse prefill graph")?;
                     self.graph_prefill = Some(g);
                 }
                 self.ctx.launch_graph(self.graph_prefill.as_ref().unwrap())?;
@@ -539,12 +626,11 @@ impl<'a> MuseGlimmerRunner<'a> {
         let attn_scale = 1.0 / (self.cfg.head_dim as f32).sqrt();
         let mut pre_quant_ready = false;
 
-        for (il, l) in self.layers.iter().enumerate() {
+        for il in 0..self.layers.len() {
+            self.resolve_layer(il)?;
+            let l = &self.layers[il];
             let use_swa = self.cfg.swa_pattern.get(il).copied().unwrap_or(false);
-            let qkvg_dp4a = is_dp4a_qt(l.wq.qt, l.wq.cols)
-                && is_dp4a_qt(l.wk.qt, l.wk.cols)
-                && is_dp4a_qt(l.wv.qt, l.wv.cols)
-                && is_dp4a_qt(l.w_attn_gate.qt, l.w_attn_gate.cols);
+            let qkvg_dp4a = is_dp4a_qt(l.wq.qt, l.wq.cols) && is_dp4a_qt(l.wk.qt, l.wk.cols) && is_dp4a_qt(l.wv.qt, l.wv.cols) && is_dp4a_qt(l.w_attn_gate.qt, l.w_attn_gate.cols);
             if qkvg_dp4a && ne <= 8192 {
                 if !pre_quant_ready {
                     self.kernels.rmsnorm_quant_q8_32_batch_f32(self.x.ptr, l.attn_norm.ptr, ne, self.cfg.rms_eps, batch)?;
@@ -726,6 +812,9 @@ impl<'a> MuseGlimmerRunner<'a> {
             }
         }
 
+        if logits_mode != BatchLogits::None {
+            self.resolve_output()?;
+        }
         match logits_mode {
             BatchLogits::None => {}
             BatchLogits::Last => {

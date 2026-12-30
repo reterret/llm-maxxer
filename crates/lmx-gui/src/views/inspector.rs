@@ -75,8 +75,16 @@ impl LmxApp {
                 row(ui, "Peak RSS", &format!("{:.1} MiB", st.peak_rss_mb), CYAN);
                 if experts > 0 {
                     row(ui, "Expert Hit", &format!("{:.1}%", st.expert_vram_hits as f64 * 100.0 / experts as f64), LIME);
-                    row(ui, "NVMe Read", &format!("{:.2} MiB", st.nvme_streamed_mb), RUST);
                 }
+                let weights = st.weight_hits + st.weight_misses;
+                if weights > 0 {
+                    row(ui, "Weight Hit", &format!("{:.1}%", st.weight_hits as f64 * 100.0 / weights as f64), LIME);
+                    row(ui, "Trunk Tiers", &format!("V {:.0} / R {:.0} / S {:.0} MiB", st.weight_vram_mb, st.weight_pinned_ram_mb, st.weight_ssd_tier_mb), CYAN);
+                }
+                if st.weight_working_vram_mb > 0.0 {
+                    row(ui, "Weight Working VRAM", &format!("{:.1} MiB", st.weight_working_vram_mb), CYAN);
+                }
+                row(ui, "NVMe Read", &format!("{:.2} MiB", st.nvme_streamed_mb), RUST);
             } else if let Some(i) = &self.loaded {
                 row(ui, "VRAM", &vram(i.vram_used_mb, i.vram_total_mb), TEXT);
                 row(ui, "VRAM Free", &format!("{:.0} MiB", i.vram_free_mb), vram_color(i.vram_free_mb, i.is_hybrid));

@@ -96,36 +96,19 @@ impl LmxApp {
     }
 
     fn ui_model_details(&mut self, ui: &mut egui::Ui) {
-        let Some(rep) = self.inspect.clone() else { return };
+        let Some(rep) = self.inspect.clone() else {
+            return;
+        };
         let kv = rep.kv_bytes_for_ctx(self.max_ctx, self.kv_quant);
         let need = rep.est_gpu_bytes(self.max_ctx, self.kv_quant);
-        let plan = MemoryTierPlan::compute(
-            rep.gpu_trunk_bytes(),
-            rep.expert_total_bytes,
-            rep.expert_slot_bytes,
-            rep.total_experts,
-            TierConfig {
-                vram_budget_bytes: self.vram_budget_mb * MIB,
-                ram_cap_bytes: self.ram_cap_mb * MIB,
-                kv_reserve_bytes: kv,
-                workspace_reserve_bytes: 220 * MIB,
-            },
-        );
-        let too_big = rep.expert_count == 0 && need > self.vram_budget_mb * MIB;
-
-        let (state, fg, bg) = if too_big {
-            ("OVER BUDGET", RUST, RUST_SOFT)
-        } else if plan.full_vram() {
-            ("FULL VRAM", LIME, LIME_SOFT)
-        } else {
-            ("HYBRID SSD STREAM", CYAN, CYAN_SOFT)
-        };
+        let plan = MemoryTierPlan::compute(rep.gpu_trunk_bytes(), rep.expert_total_bytes, rep.expert_slot_bytes, rep.total_experts, TierConfig { vram_budget_bytes: self.vram_budget_mb * MIB, ram_cap_bytes: self.ram_cap_mb * MIB, kv_reserve_bytes: kv, workspace_reserve_bytes: 220 * MIB });
+        let (state, fg, bg) = if plan.full_vram() { ("FULL VRAM (IDEALIZED EST.)", LIME, LIME_SOFT) } else { ("TIERED WEIGHT STREAM (EST.)", CYAN, CYAN_SOFT) };
         surface_card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let idle = !self.loading && !self.generating;
-                    if ui.add_enabled_ui(idle, |ui| primary_button(ui, "Load Into VRAM", 128.0)).inner.clicked() {
+                    if ui.add_enabled_ui(idle, |ui| primary_button(ui, "Load Model", 128.0)).inner.clicked() {
                         self.load_model(rep.path.clone());
                         self.tab = Tab::Chat;
                     }
@@ -159,18 +142,17 @@ impl LmxApp {
                 });
                 ui.add_space(6.0);
             }
-            if too_big {
-                let fits = format_ctx(rep.recommended_ctx_for(self.kv_quant));
-                let msg = format!("Needs more than the {} MiB VRAM budget. Try Q4_0 KV or {fits} ctx.", self.vram_budget_mb);
-                ui.label(RichText::new(msg).font(body_font(12.5)).color(RUST));
-            }
+            ui.label(RichText::new("Idealized byte-tier estimate; runtime RSS, headroom, and pack constraints are enforced at load.").font(body_font(12.0)).color(TEXT_DIM));
             ui.add_space(6.0);
-            let nvme = plan.nvme_only_bytes + rep.embd_nvme_bytes;
-            draw_tier_bar(ui, 30.0, plan.trunk_bytes, plan.vram_expert_bytes, plan.ram_expert_bytes, nvme);
+            let nvme = plan.nvme_only_bytes + plan.trunk_ssd_bytes + rep.embd_nvme_bytes;
+            draw_tier_bar(ui, 30.0, plan.trunk_vram_bytes, plan.vram_expert_bytes, plan.ram_expert_bytes + plan.trunk_ram_bytes, nvme);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
-                legend(ui, VIOLET, &format!("Trunk {}", format_bytes(plan.trunk_bytes)));
+                legend(ui, VIOLET, &format!("Trunk VRAM {}", format_bytes(plan.trunk_vram_bytes)));
+                if plan.trunk_ram_bytes > 0 {
+                    legend(ui, CYAN, &format!("Trunk pinned RAM {}", format_bytes(plan.trunk_ram_bytes)));
+                }
                 if rep.expert_count > 0 {
                     legend(ui, LIME, &format!("VRAM {} experts ({})", plan.vram_expert_slots, format_bytes(plan.vram_expert_bytes)));
                     legend(ui, CYAN, &format!("RAM {} experts ({})", plan.ram_expert_slots, format_bytes(plan.ram_expert_bytes)));

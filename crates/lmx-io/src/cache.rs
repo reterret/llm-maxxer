@@ -119,15 +119,14 @@ impl BoundedRamPool {
         false
     }
 
+    pub fn reset_stats(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+        self.evictions = 0;
+    }
+
     pub fn stats(&self) -> CacheStats {
-        CacheStats {
-            cap_bytes: self.cap_bytes,
-            used_bytes: self.used_bytes,
-            entries: self.map.len(),
-            hits: self.hits,
-            misses: self.misses,
-            evictions: self.evictions,
-        }
+        CacheStats { cap_bytes: self.cap_bytes, used_bytes: self.used_bytes, entries: self.map.len(), hits: self.hits, misses: self.misses, evictions: self.evictions }
     }
 
     pub fn clear(&mut self) {

@@ -6,7 +6,8 @@
 //! - Latent-space MoE (`d=768`, 148 or 256 experts, top-10, RELU_SQR, sigmoid+score-bias, shared expert)
 //! - 3-tier VRAM (`VramExpertPool`) + Bounded Host RAM (`BoundedRamPool`) + Unbuffered Direct-NVMe SSD streaming!
 
-use crate::dense::{load_tensor_as_f32_vec, load_tensor_f32_to_gpu, load_tensor_to_gpu, GpuWeight};
+use crate::dense::{register_tensor_to_gpu, GpuWeight};
+use crate::weight_stream::{available_vram, ram_headroom_bytes, HostWeight, PlacementReport, WeightBuf, WeightStore, WeightStreamStats, HOST_READ_ELEMS};
 use lmx_core::math::route_topk;
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
@@ -118,31 +119,8 @@ impl NemoConfig {
 }
 
 enum Mixer<'a> {
-    Gdp {
-        wq: GpuWeight<'a>,
-        wk: GpuWeight<'a>,
-        wv: GpuWeight<'a>,
-        wo: GpuWeight<'a>,
-        wg: GpuWeight<'a>,
-        ssm_conv1d: GpuBuf<'a>,
-        ssm_alpha: GpuWeight<'a>,
-        ssm_beta: GpuWeight<'a>,
-        ssm_a: GpuBuf<'a>,
-        ssm_dt_b: GpuBuf<'a>,
-        ssm_norm: GpuBuf<'a>,
-        conv_state: GpuBuf<'a>,
-        ssm_state: GpuBuf<'a>,
-        channels: usize,
-    },
-    Mqa {
-        wq: GpuWeight<'a>,
-        wk: GpuWeight<'a>,
-        wv: GpuWeight<'a>,
-        wo: GpuWeight<'a>,
-        k_cache: GpuBuf<'a>,
-        v_cache: GpuBuf<'a>,
-        n_kv: usize,
-    },
+    Gdp { wq: GpuWeight<'a>, wk: GpuWeight<'a>, wv: GpuWeight<'a>, wo: GpuWeight<'a>, wg: GpuWeight<'a>, ssm_conv1d: WeightBuf<'a>, ssm_alpha: GpuWeight<'a>, ssm_beta: GpuWeight<'a>, ssm_a: WeightBuf<'a>, ssm_dt_b: WeightBuf<'a>, ssm_norm: WeightBuf<'a>, conv_state: GpuBuf<'a>, ssm_state: GpuBuf<'a>, channels: usize },
+    Mqa { wq: GpuWeight<'a>, wk: GpuWeight<'a>, wv: GpuWeight<'a>, wo: GpuWeight<'a>, k_cache: GpuBuf<'a>, v_cache: GpuBuf<'a>, n_kv: usize },
 }
 
 struct MoeDiskInfo {
@@ -166,13 +144,13 @@ enum Ffn<'a> {
         ff: usize,
     },
     Moe {
-        hc_moe_read: GpuBuf<'a>,
-        pre_exp_norm: GpuBuf<'a>,
+        hc_moe_read: WeightBuf<'a>,
+        pre_exp_norm: WeightBuf<'a>,
         router_gpu: GpuWeight<'a>, // [n_expert, n_embd]
-        exp_bias_cpu: Vec<f32>,
+        exp_bias: HostWeight,
         latent_down: GpuWeight<'a>,
         latent_up: GpuWeight<'a>,
-        routed_norm: GpuBuf<'a>,
+        routed_norm: WeightBuf<'a>,
         shexp_up: GpuWeight<'a>,
         shexp_down: GpuWeight<'a>,
         disk: MoeDiskInfo,
@@ -181,15 +159,15 @@ enum Ffn<'a> {
 }
 
 struct NemoLayer<'a> {
-    attn_norm: GpuBuf<'a>,
-    hc_attn_read: GpuBuf<'a>,
-    hc_attn_write: GpuBuf<'a>,
-    hc_attn_mix: GpuBuf<'a>,
+    attn_norm: WeightBuf<'a>,
+    hc_attn_read: WeightBuf<'a>,
+    hc_attn_write: WeightBuf<'a>,
+    hc_attn_mix: WeightBuf<'a>,
     mixer: Mixer<'a>,
-    ffn_norm: Option<GpuBuf<'a>>,
-    hc_ffn_read: Option<GpuBuf<'a>>,
-    hc_ffn_write: Option<GpuBuf<'a>>,
-    hc_ffn_mix: Option<GpuBuf<'a>>,
+    ffn_norm: Option<WeightBuf<'a>>,
+    hc_ffn_read: Option<WeightBuf<'a>>,
+    hc_ffn_write: Option<WeightBuf<'a>>,
+    hc_ffn_mix: Option<WeightBuf<'a>>,
     ffn: Ffn<'a>,
 }
 
@@ -199,8 +177,8 @@ pub struct NemoRunner<'a> {
     kernels: &'a GpuKernels<'a>,
     readers: Vec<Arc<DirectFileReader>>,
     emb_info: TensorInfo,
-    output_norm: GpuBuf<'a>,
-    hc_head_read: GpuBuf<'a>,
+    output_norm: WeightBuf<'a>,
+    hc_head_read: WeightBuf<'a>,
     output: GpuWeight<'a>,
     layers: Vec<NemoLayer<'a>>,
     expert_vram: VramExpertPool<'a>,
@@ -235,6 +213,7 @@ pub struct NemoRunner<'a> {
     // Host scratch
     router_logits_gpu: GpuBuf<'a>,
     router_logits: Vec<f32>,
+    router_bias: Vec<f32>,
     emb_raw: Vec<u8>,
     emb_f32: Vec<f32>,
     zero_f32_heads: GpuBuf<'a>,
@@ -242,18 +221,10 @@ pub struct NemoRunner<'a> {
     pub total_moe_experts: usize,
     pub vram_preload_experts: usize,
     pub slot_bytes: usize,
+    weights: WeightStore<'a>,
 }
 
-fn load_small_f32_cpu(readers: &[Arc<DirectFileReader>], info: &TensorInfo) -> Result<Vec<f32>, String> {
-    load_tensor_as_f32_vec(readers, info)
-}
-
-fn read_expert_blob(
-    readers: &[Arc<DirectFileReader>],
-    disk: &MoeDiskInfo,
-    expert_id: usize,
-    dst: &mut [u8],
-) -> Result<(), String> {
+fn read_expert_blob(readers: &[Arc<DirectFileReader>], disk: &MoeDiskInfo, expert_id: usize, dst: &mut [u8]) -> Result<(), String> {
     let up_off = disk.up_base_off + ((expert_id as u64) * (disk.up_exp_bytes as u64));
     readers[disk.up_shard].read_exact_at(up_off, &mut dst[..disk.up_exp_bytes])?;
     let dn_off = disk.down_base_off + ((expert_id as u64) * (disk.down_exp_bytes as u64));
@@ -264,26 +235,109 @@ fn read_expert_blob(
     Ok(())
 }
 
+trait PackWeight<'a> {
+    fn bind_pack(&mut self, base: u64);
+    fn bind_stable(&mut self, store: &WeightStore<'a>);
+}
+
+impl<'a> PackWeight<'a> for WeightBuf<'a> {
+    fn bind_pack(&mut self, base: u64) {
+        self.bind(base);
+    }
+
+    fn bind_stable(&mut self, store: &WeightStore<'a>) {
+        store.bind_resident(self);
+    }
+}
+
+impl<'a> PackWeight<'a> for GpuWeight<'a> {
+    fn bind_pack(&mut self, base: u64) {
+        self.buf.bind(base);
+    }
+
+    fn bind_stable(&mut self, store: &WeightStore<'a>) {
+        store.bind_resident(&mut self.buf);
+    }
+}
+
+fn bind_nemo_layer<'a>(l: &mut NemoLayer<'a>, store: Option<&WeightStore<'a>>, base: u64) {
+    macro_rules! bind {
+        ($w:expr) => {
+            match store {
+                Some(s) => $w.bind_stable(s),
+                None => $w.bind_pack(base),
+            }
+        };
+    }
+    bind!(l.attn_norm);
+    bind!(l.hc_attn_read);
+    bind!(l.hc_attn_write);
+    bind!(l.hc_attn_mix);
+    match &mut l.mixer {
+        Mixer::Gdp { wq, wk, wv, wo, wg, ssm_conv1d, ssm_alpha, ssm_beta, ssm_a, ssm_dt_b, ssm_norm, .. } => {
+            bind!(wq);
+            bind!(wk);
+            bind!(wv);
+            bind!(wo);
+            bind!(wg);
+            bind!(ssm_conv1d);
+            bind!(ssm_alpha);
+            bind!(ssm_beta);
+            bind!(ssm_a);
+            bind!(ssm_dt_b);
+            bind!(ssm_norm);
+        }
+        Mixer::Mqa { wq, wk, wv, wo, .. } => {
+            bind!(wq);
+            bind!(wk);
+            bind!(wv);
+            bind!(wo);
+        }
+    }
+    if let Some(w) = &mut l.ffn_norm {
+        bind!(w);
+    }
+    if let Some(w) = &mut l.hc_ffn_read {
+        bind!(w);
+    }
+    if let Some(w) = &mut l.hc_ffn_write {
+        bind!(w);
+    }
+    if let Some(w) = &mut l.hc_ffn_mix {
+        bind!(w);
+    }
+    match &mut l.ffn {
+        Ffn::None => {}
+        Ffn::Dense { w_up, w_down, .. } => {
+            bind!(w_up);
+            bind!(w_down);
+        }
+        Ffn::Moe { hc_moe_read, pre_exp_norm, router_gpu, latent_down, latent_up, routed_norm, shexp_up, shexp_down, .. } => {
+            bind!(hc_moe_read);
+            bind!(pre_exp_norm);
+            bind!(router_gpu);
+            bind!(latent_down);
+            bind!(latent_up);
+            bind!(routed_norm);
+            bind!(shexp_up);
+            bind!(shexp_down);
+        }
+    }
+}
+
 impl<'a> NemoRunner<'a> {
-    pub fn load(
-        ctx: &'a CudaContext,
-        kernels: &'a GpuKernels<'a>,
-        gguf: &GgufFile,
-        readers: Vec<Arc<DirectFileReader>>,
-        max_ctx: usize,
-        kv_quant: KvQuant,
-        vram_budget_bytes: u64,
-        ram_cap_bytes: u64,
-    ) -> Result<Self, String> {
+    pub fn load(ctx: &'a CudaContext, kernels: &'a GpuKernels<'a>, gguf: &GgufFile, readers: Vec<Arc<DirectFileReader>>, max_ctx: usize, kv_quant: KvQuant, vram_budget_bytes: u64, ram_cap_bytes: u64) -> Result<Self, String> {
         let cfg = NemoConfig::from_gguf(gguf, max_ctx)?;
         let kv_quant = kv_quant.effective_for(cfg.head_dim);
         let emb_info = gguf.require_tensor("token_embd.weight")?.clone();
         let emb_qt = emb_info.require_quant()?;
         let emb_rb = emb_qt.row_bytes(cfg.n_embd);
 
-        let output_norm = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor("output_norm.weight")?)?;
-        let hc_head_read = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor("hc_head_read.weight")?)?;
-        let output = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor("output.weight")?)?;
+        let mut weights = WeightStore::new(ctx, readers.clone())?;
+        let output_pack = weights.create_pack("nemo output")?;
+        let output_norm = weights.register_f32(output_pack, gguf.require_tensor("output_norm.weight")?)?;
+        let hc_head_read = weights.register_f32(output_pack, gguf.require_tensor("hc_head_read.weight")?)?;
+        let output = register_tensor_to_gpu(&mut weights, output_pack, gguf.require_tensor("output.weight")?)?;
 
         let h = cfg.ssm_groups;
         let d = cfg.ssm_d_state;
@@ -298,10 +352,11 @@ impl<'a> NemoRunner<'a> {
 
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
-            let attn_norm = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_norm.weight"))?)?;
-            let hc_attn_read = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("hc_attn_read.weight"))?)?;
-            let hc_attn_write = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("hc_attn_write.weight"))?)?;
-            let hc_attn_mix = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("hc_attn_mix.weight"))?)?;
+            let pack = weights.create_pack(format!("nemo layer {i}"))?;
+            let attn_norm = weights.register_f32(pack, gguf.require_tensor(&p("attn_norm.weight"))?)?;
+            let hc_attn_read = weights.register_f32(pack, gguf.require_tensor(&p("hc_attn_read.weight"))?)?;
+            let hc_attn_write = weights.register_f32(pack, gguf.require_tensor(&p("hc_attn_write.weight"))?)?;
+            let hc_attn_mix = weights.register_f32(pack, gguf.require_tensor(&p("hc_attn_mix.weight"))?)?;
 
             let kv_h = cfg.kv_heads.get(i).copied().unwrap_or(0);
             let mixer = if kv_h == 0 {
@@ -310,17 +365,17 @@ impl<'a> NemoRunner<'a> {
                 let ssm_state = ctx.alloc(h * v * d * 4)?;
                 ssm_state.zero()?;
                 Mixer::Gdp {
-                    wq: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_q.weight"))?)?,
-                    wk: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_k.weight"))?)?,
-                    wv: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_v.weight"))?)?,
-                    wo: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_output.weight"))?)?,
-                    wg: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_gate.weight"))?)?,
-                    ssm_conv1d: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ssm_conv1d.weight"))?)?,
-                    ssm_alpha: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ssm_alpha.weight"))?)?,
-                    ssm_beta: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ssm_beta.weight"))?)?,
-                    ssm_a: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ssm_a.weight"))?)?,
-                    ssm_dt_b: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ssm_dt.bias"))?)?,
-                    ssm_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ssm_norm.weight"))?)?,
+                    wq: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_q.weight"))?)?,
+                    wk: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_k.weight"))?)?,
+                    wv: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_v.weight"))?)?,
+                    wo: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_output.weight"))?)?,
+                    wg: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_gate.weight"))?)?,
+                    ssm_conv1d: weights.register_f32(pack, gguf.require_tensor(&p("ssm_conv1d.weight"))?)?,
+                    ssm_alpha: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ssm_alpha.weight"))?)?,
+                    ssm_beta: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ssm_beta.weight"))?)?,
+                    ssm_a: weights.register_f32(pack, gguf.require_tensor(&p("ssm_a.weight"))?)?,
+                    ssm_dt_b: weights.register_f32(pack, gguf.require_tensor(&p("ssm_dt.bias"))?)?,
+                    ssm_norm: weights.register_f32(pack, gguf.require_tensor(&p("ssm_norm.weight"))?)?,
                     conv_state,
                     ssm_state,
                     channels: gdp_channels,
@@ -328,10 +383,10 @@ impl<'a> NemoRunner<'a> {
             } else {
                 let kv_bytes = kv_quant.cache_bytes(cfg.max_ctx, kv_h, cfg.head_dim);
                 Mixer::Mqa {
-                    wq: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_q.weight"))?)?,
-                    wk: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_k.weight"))?)?,
-                    wv: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_v.weight"))?)?,
-                    wo: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_output.weight"))?)?,
+                    wq: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_q.weight"))?)?,
+                    wk: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_k.weight"))?)?,
+                    wv: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_v.weight"))?)?,
+                    wo: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_output.weight"))?)?,
                     k_cache: ctx.alloc(kv_bytes)?,
                     v_cache: ctx.alloc(kv_bytes)?,
                     n_kv: kv_h,
@@ -345,13 +400,13 @@ impl<'a> NemoRunner<'a> {
                 (None, None, None, None, Ffn::None)
             } else if ef == 0 {
                 (
-                    Some(load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_norm.weight"))?)?),
-                    Some(load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("hc_ffn_read.weight"))?)?),
-                    Some(load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("hc_ffn_write.weight"))?)?),
-                    Some(load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("hc_ffn_mix.weight"))?)?),
+                    Some(weights.register_f32(pack, gguf.require_tensor(&p("ffn_norm.weight"))?)?),
+                    Some(weights.register_f32(pack, gguf.require_tensor(&p("hc_ffn_read.weight"))?)?),
+                    Some(weights.register_f32(pack, gguf.require_tensor(&p("hc_ffn_write.weight"))?)?),
+                    Some(weights.register_f32(pack, gguf.require_tensor(&p("hc_ffn_mix.weight"))?)?),
                     Ffn::Dense {
-                        w_up: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_up.weight"))?)?,
-                        w_down: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_down.weight"))?)?,
+                        w_up: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_up.weight"))?)?,
+                        w_down: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_down.weight"))?)?,
                         ff: df,
                     },
                 )
@@ -368,22 +423,23 @@ impl<'a> NemoRunner<'a> {
                     slot_bytes = total_slot;
                 }
                 total_moe_experts += cfg.n_expert;
+                let host_pack = weights.create_host_pack(format!("nemo host layer {i}"))?;
 
                 (
-                    Some(load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_norm.weight"))?)?),
-                    Some(load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("hc_ffn_read.weight"))?)?),
-                    Some(load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("hc_ffn_write.weight"))?)?),
-                    Some(load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("hc_ffn_mix.weight"))?)?),
+                    Some(weights.register_f32(pack, gguf.require_tensor(&p("ffn_norm.weight"))?)?),
+                    Some(weights.register_f32(pack, gguf.require_tensor(&p("hc_ffn_read.weight"))?)?),
+                    Some(weights.register_f32(pack, gguf.require_tensor(&p("hc_ffn_write.weight"))?)?),
+                    Some(weights.register_f32(pack, gguf.require_tensor(&p("hc_ffn_mix.weight"))?)?),
                     Ffn::Moe {
-                        hc_moe_read: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("hc_moe_read.weight"))?)?,
-                        pre_exp_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_pre_exp_norm.weight"))?)?,
-                        router_gpu: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_gate_inp.weight"))?)?,
-                        exp_bias_cpu: load_small_f32_cpu(&readers, gguf.require_tensor(&p("exp_probs_b.bias"))?)?,
-                        latent_down: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_latent_down.weight"))?)?,
-                        latent_up: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_latent_up.weight"))?)?,
-                        routed_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_routed_norm.weight"))?)?,
-                        shexp_up: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_up_shexp.weight"))?)?,
-                        shexp_down: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_down_shexp.weight"))?)?,
+                        hc_moe_read: weights.register_f32(pack, gguf.require_tensor(&p("hc_moe_read.weight"))?)?,
+                        pre_exp_norm: weights.register_f32(pack, gguf.require_tensor(&p("ffn_pre_exp_norm.weight"))?)?,
+                        router_gpu: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_gate_inp.weight"))?)?,
+                        exp_bias: weights.register_host_f32(host_pack, gguf.require_tensor(&p("exp_probs_b.bias"))?)?,
+                        latent_down: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_latent_down.weight"))?)?,
+                        latent_up: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_latent_up.weight"))?)?,
+                        routed_norm: weights.register_f32(pack, gguf.require_tensor(&p("ffn_routed_norm.weight"))?)?,
+                        shexp_up: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_up_shexp.weight"))?)?,
+                        shexp_down: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_down_shexp.weight"))?)?,
                         disk: MoeDiskInfo {
                             up_shard: up_info.shard_idx,
                             up_base_off: up_info.file_offset,
@@ -418,13 +474,6 @@ impl<'a> NemoRunner<'a> {
         // Full-VRAM tight packing when every MoE layer fits; otherwise tight-pack only oversized
         // heterogeneous layers (e.g. Q2_K layers 4/5/7/8) and share the rest in one Zipf VRAM pool!
         let scratch_reserve: u64 = 64 * 1024 * 1024 + (cfg.vocab as u64) * 4;
-        let (free_vram, total_vram) = ctx.mem_info();
-        let used_now = total_vram.saturating_sub(free_vram);
-        let mut budget_left = vram_budget_bytes
-            .saturating_sub(used_now)
-            .min(free_vram.saturating_sub(192 * 1024 * 1024))
-            .saturating_sub(scratch_reserve);
-
         let mut total_moe_bytes = 0u64;
         let mut min_layer_slot = usize::MAX;
         for layer in layers.iter() {
@@ -433,6 +482,12 @@ impl<'a> NemoRunner<'a> {
                 let s = (disk.down_slot_off + disk.down_exp_bytes).div_ceil(256) * 256;
                 min_layer_slot = min_layer_slot.min(s);
             }
+        }
+        let expert_demand = (total_moe_experts as u64).saturating_mul(slot_bytes.max(256) as u64);
+        let trunk_streaming = weights.reserve_working_with_demand(vram_budget_bytes, expert_demand.saturating_add(scratch_reserve))?;
+        let mut budget_left = available_vram(ctx, vram_budget_bytes).saturating_sub(scratch_reserve);
+        if !trunk_streaming {
+            budget_left = budget_left.saturating_sub(weights.device_bytes());
         }
         let pack_all = total_moe_bytes <= budget_left;
 
@@ -487,21 +542,19 @@ impl<'a> NemoRunner<'a> {
 
         let remaining_experts = total_moe_experts.saturating_sub(preloaded);
         let vram_slots = if remaining_experts > 0 && slot_bytes > 0 {
-            ((budget_left / (slot_bytes as u64)) as usize)
-                .clamp(16, remaining_experts)
+            let slots = ((budget_left / (slot_bytes as u64)) as usize).min(remaining_experts);
+            if slots == 0 {
+                return Err(format!("no VRAM remains for one routed-expert slot ({slot_bytes} bytes); refusing to exceed the VRAM budget"));
+            }
+            slots
         } else {
             1
         };
         let mut expert_vram = VramExpertPool::new(ctx, vram_slots, slot_bytes.max(256))?;
 
-        // Respect hard total process RSS cap for bounded RAM expert pool.
-        let rss_now = lmx_core::current_rss_bytes();
-        let ram_pool_cap = if preloaded >= total_moe_experts || remaining_experts <= vram_slots {
-            0
-        } else {
-            ram_cap_bytes.saturating_sub(rss_now)
-        };
-        let expert_ram = BoundedRamPool::new(ram_pool_cap);
+        // The actual expert RAM allowance is assigned after trunk finalization, when pinned
+        // packs and all fixed host allocations are included in RSS.
+        let expert_ram = BoundedRamPool::new(0);
 
         // Warm-fill remaining dynamic pool slots from non-resident layers.
         if remaining_experts > 0 && slot_bytes > 0 {
@@ -516,9 +569,7 @@ impl<'a> NemoRunner<'a> {
                             break 'outer;
                         }
                         let total_len = disk.down_slot_off + disk.down_exp_bytes;
-                        expert_vram.insert_with((li as u32, e as u32), total_len, false, |dst| {
-                            read_expert_blob(&readers, disk, e, dst)
-                        })?;
+                        expert_vram.insert_with((li as u32, e as u32), total_len, false, |dst| read_expert_blob(&readers, disk, e, dst))?;
                         warmed += 1;
                         preloaded += 1;
                     }
@@ -529,7 +580,7 @@ impl<'a> NemoRunner<'a> {
 
         let zero_f32_heads = ctx.upload_vec_f32(&vec![0.0f32; h])?;
 
-        Ok(Self {
+        let mut runner = Self {
             streams: ctx.alloc(cfg.n_stream * cfg.n_embd * 4)?,
             cur: ctx.alloc(cfg.n_embd * 4)?,
             shortcut: ctx.alloc(cfg.n_embd * 4)?,
@@ -558,6 +609,7 @@ impl<'a> NemoRunner<'a> {
             argmax_out: ctx.alloc(4)?,
             router_logits_gpu: ctx.alloc(cfg.n_expert * 4)?,
             router_logits: vec![0.0f32; cfg.n_expert],
+            router_bias: vec![0.0f32; cfg.n_expert],
             emb_raw: vec![0u8; emb_rb],
             emb_f32: vec![0.0f32; cfg.n_embd],
             zero_f32_heads,
@@ -576,7 +628,18 @@ impl<'a> NemoRunner<'a> {
             total_moe_experts,
             vram_preload_experts: preloaded,
             slot_bytes,
-        })
+            weights,
+        };
+        runner.weights.finalize(vram_budget_bytes, ram_cap_bytes)?;
+        runner.weights.bind_resident(&mut runner.output_norm);
+        runner.weights.bind_resident(&mut runner.hc_head_read);
+        runner.weights.bind_resident(&mut runner.output.buf);
+        for l in &mut runner.layers {
+            bind_nemo_layer(l, Some(&runner.weights), 0);
+        }
+        let ram_pool_cap = if preloaded >= total_moe_experts || remaining_experts <= vram_slots { 0 } else { ram_cap_bytes.saturating_sub(lmx_core::try_current_rss_bytes()?).saturating_sub(ram_headroom_bytes(ram_cap_bytes)) };
+        runner.expert_ram = BoundedRamPool::new(ram_pool_cap);
+        Ok(runner)
     }
 
     pub fn reset_state(&self) -> Result<(), String> {
@@ -592,6 +655,36 @@ impl<'a> NemoRunner<'a> {
             }
         }
         Ok(())
+    }
+
+    fn resolve_layer(&mut self, index: usize) -> Result<(), String> {
+        let key = self.layers[index].hc_attn_read.pack_key().ok_or_else(|| "Nemo trunk layer is not pack-managed".to_string())?;
+        let base = self.weights.resolve_pack(key)?;
+        bind_nemo_layer(&mut self.layers[index], None, base);
+        Ok(())
+    }
+
+    fn resolve_output(&mut self) -> Result<(), String> {
+        let key = self.output.buf.pack_key().ok_or_else(|| "Nemo output weight is not pack-managed".to_string())?;
+        let base = self.weights.resolve_pack(key)?;
+        self.output_norm.bind(base);
+        self.hc_head_read.bind(base);
+        self.output.buf.bind(base);
+        Ok(())
+    }
+
+    pub fn weight_placement(&self) -> PlacementReport {
+        self.weights.placement()
+    }
+
+    pub fn weight_stats(&self) -> WeightStreamStats {
+        self.weights.stats()
+    }
+
+    pub fn reset_weight_stats(&mut self) {
+        self.weights.reset_stats();
+        self.expert_vram.reset_stats();
+        self.expert_ram.reset_stats();
     }
 
     pub fn vram_pool_stats(&self) -> VramPoolStats {
@@ -647,6 +740,7 @@ impl<'a> NemoRunner<'a> {
         let kq_scale = 1.0 / (self.cfg.head_dim as f32).sqrt();
 
         for li in 0..self.cfg.n_layer {
+            self.resolve_layer(li)?;
             let l = &self.layers[li];
             // Read attention HC stream & RMSNorm
             self.kernels.hc_read_f32(self.cur.ptr, self.streams.ptr, l.hc_attn_read.ptr, n_stream, n_embd)?;
@@ -848,19 +942,7 @@ impl<'a> NemoRunner<'a> {
                         self.kernels.gemv(w_down.qt, w_down.buf.ptr, self.dense_hid.ptr, self.proj.ptr, n_embd, ff)?;
                         self.kernels.hc_write_f32(self.streams.ptr, hm.ptr, hw.ptr, self.proj.ptr, n_stream, n_embd)?;
                     }
-                    Ffn::Moe {
-                        ref hc_moe_read,
-                        ref pre_exp_norm,
-                        ref router_gpu,
-                        ref exp_bias_cpu,
-                        ref latent_down,
-                        ref latent_up,
-                        ref routed_norm,
-                        ref shexp_up,
-                        ref shexp_down,
-                        ref disk,
-                        ref resident,
-                    } => {
+                    Ffn::Moe { ref hc_moe_read, ref pre_exp_norm, ref router_gpu, ref exp_bias, ref latent_down, ref latent_up, ref routed_norm, ref shexp_up, ref shexp_down, ref disk, ref resident } => {
                         // Shortcut read for router + latent projection
                         self.kernels.hc_read_f32(self.shortcut.ptr, self.streams.ptr, hc_moe_read.ptr, n_stream, n_embd)?;
                         self.kernels.rmsnorm_f32(self.shortcut.ptr, self.shortcut.ptr, pre_exp_norm.ptr, 1, n_embd, self.cfg.rms_eps)?;
@@ -879,24 +961,21 @@ impl<'a> NemoRunner<'a> {
                         self.kernels.relu_sqr_clamp_f32(self.shared_hid.ptr, self.shared_hid.ptr, disk.exp_ff)?;
                         self.kernels.gemv(shexp_down.qt, shexp_down.buf.ptr, self.shared_hid.ptr, self.shared_out.ptr, n_embd, disk.exp_ff)?;
                         // Compute router logits on GPU and download only `n_expert` floats (<1 KiB)!
-                        self.kernels.gemv(
-                            router_gpu.qt,
-                            router_gpu.buf.ptr,
-                            self.shortcut.ptr,
-                            self.router_logits_gpu.ptr,
-                            self.cfg.n_expert,
-                            n_embd,
-                        )?;
-                        let rl_bytes = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                self.router_logits.as_mut_ptr() as *mut u8,
-                                self.cfg.n_expert * 4,
-                            )
-                        };
+                        self.kernels.gemv(router_gpu.qt, router_gpu.buf.ptr, self.shortcut.ptr, self.router_logits_gpu.ptr, self.cfg.n_expert, n_embd)?;
+                        let rl_bytes = unsafe { std::slice::from_raw_parts_mut(self.router_logits.as_mut_ptr() as *mut u8, self.cfg.n_expert * 4) };
                         self.ctx.download_sync(rl_bytes, self.router_logits_gpu.ptr)?;
+                        if exp_bias.elems() != self.cfg.n_expert {
+                            return Err(format!("Nemo router bias has {} elements, expected {}", exp_bias.elems(), self.cfg.n_expert));
+                        }
+                        let bias = exp_bias.clone();
+                        let mut bias_offset = 0usize;
+                        for dst in self.router_bias.chunks_mut(HOST_READ_ELEMS) {
+                            self.weights.read_host(&bias, bias_offset, dst)?;
+                            bias_offset += dst.len();
+                        }
                         let selected = route_topk(
                             &self.router_logits,
-                            Some(exp_bias_cpu),
+                            Some(&self.router_bias),
                             self.cfg.bias_on_logit,
                             self.cfg.n_used,
                             true, // sigmoid gating
@@ -927,9 +1006,7 @@ impl<'a> NemoRunner<'a> {
                                         self.expert_ram.insert(ck, host_copy);
                                         ptr
                                     } else {
-                                        self.expert_vram.insert_with(key, total_len_ok(total_slot), false, |dst| {
-                                            read_expert_blob(&self.readers, disk, exp_id, dst)
-                                        })?
+                                        self.expert_vram.insert_with(key, total_len_ok(total_slot), false, |dst| read_expert_blob(&self.readers, disk, exp_id, dst))?
                                     }
                                 };
                                 (slot_ptr, slot_ptr + disk.down_slot_off as u64)
@@ -963,6 +1040,7 @@ impl<'a> NemoRunner<'a> {
         }
 
         if compute_logits {
+            self.resolve_output()?;
             self.kernels.hc_read_f32(self.cur.ptr, self.streams.ptr, self.hc_head_read.ptr, n_stream, n_embd)?;
             if GpuKernels::is_dp4a_supported(self.output.qt, n_embd) {
                 self.kernels.rmsnorm_quant_q8_32_f32(self.cur.ptr, self.output_norm.ptr, n_embd, self.cfg.rms_eps)?;

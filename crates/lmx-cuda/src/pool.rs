@@ -32,13 +32,14 @@ struct SlotMeta {
     stamp: u64,
     freq: u8,
     pinned_layer: bool,
-    ready_event: CuEvent,
 }
 
 pub struct VramExpertPool<'a> {
     ctx: &'a CudaContext,
     arena: GpuBuf<'a>,
     staging: PinnedBuf<'a>,
+    /// One event is sufficient because the single pinned staging buffer serializes all DMA.
+    ready_event: CuEvent,
     num_slots: usize,
     slot_bytes: usize,
     slots: Vec<SlotMeta>,
@@ -54,35 +55,17 @@ impl<'a> VramExpertPool<'a> {
     pub fn new(ctx: &'a CudaContext, num_slots: usize, slot_bytes: usize) -> Result<Self, String> {
         let num_slots = num_slots.max(1);
         let align_slot = slot_bytes.max(256).div_ceil(256) * 256;
-        let total = num_slots
-            .checked_mul(align_slot)
-            .ok_or_else(|| "VRAM pool size overflow".to_string())?;
+        let total = num_slots.checked_mul(align_slot).ok_or_else(|| "VRAM pool size overflow".to_string())?;
         let arena = ctx.alloc(total)?;
-        let staging = ctx.alloc_pinned(align_slot)?;
+        let mut staging = ctx.alloc_pinned(align_slot)?;
+        // Include the bounded DMA staging allocation in RSS before any RAM-cap finalization.
+        staging.as_mut_slice().fill(0);
         let mut slots = Vec::with_capacity(num_slots);
         for _ in 0..num_slots {
-            slots.push(SlotMeta {
-                key: None,
-                stamp: 0,
-                freq: 0,
-                pinned_layer: false,
-                ready_event: ctx.create_event(true)?,
-            });
+            slots.push(SlotMeta { key: None, stamp: 0, freq: 0, pinned_layer: false });
         }
-        Ok(Self {
-            ctx,
-            arena,
-            staging,
-            num_slots,
-            slot_bytes: align_slot,
-            slots,
-            key_to_slot: HashMap::with_capacity(num_slots),
-            clock: 0,
-            hits: 0,
-            misses: 0,
-            evictions: 0,
-            dma_bytes: 0,
-        })
+        let ready_event = ctx.create_event(true)?;
+        Ok(Self { ctx, arena, staging, ready_event, num_slots, slot_bytes: align_slot, slots, key_to_slot: HashMap::with_capacity(num_slots), clock: 0, hits: 0, misses: 0, evictions: 0, dma_bytes: 0 })
     }
 
     pub fn slot_ptr(&self, slot: usize) -> CuDevicePtr {
@@ -163,8 +146,8 @@ impl<'a> VramExpertPool<'a> {
             self.ctx.sync_dma()?;
             self.staging.as_mut_slice()[..data.len()].copy_from_slice(data);
             self.ctx.upload_async(dst, self.staging.ptr, data.len(), self.ctx.dma_stream)?;
-            self.ctx.record_event(self.slots[victim].ready_event, self.ctx.dma_stream)?;
-            self.ctx.wait_event(self.ctx.compute_stream, self.slots[victim].ready_event)?;
+            self.ctx.record_event(self.ready_event, self.ctx.dma_stream)?;
+            self.ctx.wait_event(self.ctx.compute_stream, self.ready_event)?;
         } else {
             self.ctx.upload_sync(dst, data)?;
         }
@@ -208,8 +191,8 @@ impl<'a> VramExpertPool<'a> {
         self.ctx.sync_dma()?;
         fill_staging(&mut self.staging.as_mut_slice()[..data_len])?;
         self.ctx.upload_async(dst, self.staging.ptr, data_len, self.ctx.dma_stream)?;
-        self.ctx.record_event(self.slots[victim].ready_event, self.ctx.dma_stream)?;
-        self.ctx.wait_event(self.ctx.compute_stream, self.slots[victim].ready_event)?;
+        self.ctx.record_event(self.ready_event, self.ctx.dma_stream)?;
+        self.ctx.wait_event(self.ctx.compute_stream, self.ready_event)?;
 
         self.clock = self.clock.wrapping_add(1);
         self.slots[victim].key = Some(key);
@@ -219,6 +202,13 @@ impl<'a> VramExpertPool<'a> {
         self.key_to_slot.insert(key, victim);
         self.dma_bytes = self.dma_bytes.saturating_add(data_len as u64);
         Ok(dst)
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+        self.evictions = 0;
+        self.dma_bytes = 0;
     }
 
     pub fn stats(&self) -> VramPoolStats {
@@ -237,8 +227,10 @@ impl<'a> VramExpertPool<'a> {
 
 impl<'a> Drop for VramExpertPool<'a> {
     fn drop(&mut self) {
-        for s in &self.slots {
-            self.ctx.destroy_event(s.ready_event);
-        }
+        // The arena and pinned staging may still be referenced by asynchronous work. Drop cannot
+        // return an error, so make a best-effort full synchronization before releasing them.
+        let _ = self.ctx.sync_dma();
+        let _ = self.ctx.sync_compute();
+        self.ctx.destroy_event(self.ready_event);
     }
 }

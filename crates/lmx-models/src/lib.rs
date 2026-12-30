@@ -5,6 +5,7 @@ pub mod muse_glimmer;
 pub mod nemochonk;
 pub mod qwen4exp;
 pub mod sampler;
+pub mod weight_stream;
 
 pub use dense::BatchLogits;
 pub use engine::{Engine, GenStats, RunOptions};

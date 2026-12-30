@@ -2,7 +2,8 @@
 //! standard GQA attention; MLA KV compression planned), Qwen MoE (`qwen2moe` / `qwen3moe`), and Mixtral-style MoE
 //! with 3-tier Direct-NVMe SSD streaming.
 
-use crate::dense::{load_tensor_as_f32_vec, load_tensor_f32_to_gpu, load_tensor_to_gpu, GpuWeight};
+use crate::dense::{load_tensor_f32_to_gpu, register_tensor_to_gpu, GpuWeight};
+use crate::weight_stream::{available_vram, ram_headroom_bytes, HostWeight, PlacementReport, WeightStore, WeightStreamStats, HOST_READ_ELEMS};
 use lmx_core::math::route_topk;
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
@@ -95,12 +96,7 @@ struct MoeDisk {
 
 enum LayerFfn<'a> {
     Dense { g: GpuWeight<'a>, u: GpuWeight<'a>, d: GpuWeight<'a>, ff: usize },
-    Moe {
-        router_gpu: GpuWeight<'a>,
-        bias_cpu: Option<Vec<f32>>,
-        shexp: Option<(GpuWeight<'a>, GpuWeight<'a>, GpuWeight<'a>)>,
-        disk: MoeDisk,
-    },
+    Moe { router_gpu: GpuWeight<'a>, bias_cpu: Option<HostWeight>, shexp: Option<(GpuWeight<'a>, GpuWeight<'a>, GpuWeight<'a>)>, disk: MoeDisk },
 }
 
 struct MoeLayer<'a> {
@@ -115,6 +111,48 @@ struct MoeLayer<'a> {
     ffn: LayerFfn<'a>,
     k_cache: GpuBuf<'a>,
     v_cache: GpuBuf<'a>,
+}
+
+fn bind_layer_base(l: &mut MoeLayer<'_>, base: u64) {
+    for w in [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo] {
+        w.buf.bind(base);
+    }
+    match &mut l.ffn {
+        LayerFfn::Dense { g, u, d, .. } => {
+            for w in [g, u, d] {
+                w.buf.bind(base);
+            }
+        }
+        LayerFfn::Moe { router_gpu, shexp, .. } => {
+            router_gpu.buf.bind(base);
+            if let Some((g, u, d)) = shexp {
+                for w in [g, u, d] {
+                    w.buf.bind(base);
+                }
+            }
+        }
+    }
+}
+
+fn bind_layer_resident<'a>(store: &WeightStore<'a>, l: &mut MoeLayer<'a>) {
+    for w in [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo] {
+        store.bind_resident(&mut w.buf);
+    }
+    match &mut l.ffn {
+        LayerFfn::Dense { g, u, d, .. } => {
+            for w in [g, u, d] {
+                store.bind_resident(&mut w.buf);
+            }
+        }
+        LayerFfn::Moe { router_gpu, shexp, .. } => {
+            store.bind_resident(&mut router_gpu.buf);
+            if let Some((g, u, d)) = shexp {
+                for w in [g, u, d] {
+                    store.bind_resident(&mut w.buf);
+                }
+            }
+        }
+    }
 }
 
 fn read_exp(readers: &[Arc<DirectFileReader>], d: &MoeDisk, e: usize, dst: &mut [u8]) -> Result<(), String> {
@@ -153,9 +191,11 @@ pub struct GenericMoeRunner<'a> {
     emb_f32: Vec<f32>,
     router_logits_gpu: GpuBuf<'a>,
     router_logits: Vec<f32>,
+    router_bias: Vec<f32>,
     kv_quant: KvQuant,
     pub total_moe_experts: usize,
     pub vram_preload_experts: usize,
+    weights: WeightStore<'a>,
 }
 
 impl<'a> GenericMoeRunner<'a> {
@@ -173,9 +213,11 @@ impl<'a> GenericMoeRunner<'a> {
         let kv_quant = kv_quant.effective_for(cfg.head_dim);
         let emb_info = gguf.require_tensor("token_embd.weight")?.clone();
         let emb_rb = emb_info.require_quant()?.row_bytes(cfg.n_embd);
+        let mut weights = WeightStore::new(ctx, readers.clone())?;
         let output_norm = load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor("output_norm.weight")?)?;
         let out_info = gguf.tensor("output.weight").unwrap_or(&emb_info);
-        let output = load_tensor_to_gpu(ctx, &readers, out_info)?;
+        let pack = weights.create_pack("output")?;
+        let mut output = register_tensor_to_gpu(&mut weights, pack, out_info)?;
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let mut slot_bytes = 0usize;
@@ -184,10 +226,11 @@ impl<'a> GenericMoeRunner<'a> {
 
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
+            let pack = weights.create_pack(format!("moe layer {i}"))?;
             let ffn = if i < cfg.leading_dense && gguf.tensor(&p("ffn_gate.weight")).is_some() {
-                let g = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_gate.weight"))?)?;
-                let u = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_up.weight"))?)?;
-                let d = load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_down.weight"))?)?;
+                let g = register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_gate.weight"))?)?;
+                let u = register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_up.weight"))?)?;
+                let d = register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_down.weight"))?)?;
                 let ff = g.rows;
                 max_ff = max_ff.max(ff);
                 LayerFfn::Dense { g, u, d, ff }
@@ -206,45 +249,38 @@ impl<'a> GenericMoeRunner<'a> {
                 slot_bytes = slot_bytes.max((dn_off + bd).div_ceil(256) * 256);
                 total_moe_experts += cfg.n_expert;
 
-                let shexp = if let (Some(sg), Some(su), Some(sd)) = (
-                    gguf.tensor(&p("ffn_gate_shexp.weight")),
-                    gguf.tensor(&p("ffn_up_shexp.weight")),
-                    gguf.tensor(&p("ffn_down_shexp.weight")),
-                ) {
-                    let g = load_tensor_to_gpu(ctx, &readers, sg)?;
-                    let u = load_tensor_to_gpu(ctx, &readers, su)?;
-                    let d = load_tensor_to_gpu(ctx, &readers, sd)?;
+                let shexp = if let (Some(sg), Some(su), Some(sd)) = (gguf.tensor(&p("ffn_gate_shexp.weight")), gguf.tensor(&p("ffn_up_shexp.weight")), gguf.tensor(&p("ffn_down_shexp.weight"))) {
+                    let g = register_tensor_to_gpu(&mut weights, pack, sg)?;
+                    let u = register_tensor_to_gpu(&mut weights, pack, su)?;
+                    let d = register_tensor_to_gpu(&mut weights, pack, sd)?;
                     max_ff = max_ff.max(g.rows);
                     Some((g, u, d))
                 } else {
                     None
                 };
 
-                let bias_cpu = gguf
-                    .tensor(&p("exp_probs_b.bias"))
-                    .map(|t| load_tensor_as_f32_vec(&readers, t))
-                    .transpose()?;
+                let bias_cpu = if let Some(t) = gguf.tensor(&p("exp_probs_b.bias")) {
+                    let host_pack = weights.create_host_pack(format!("moe host layer {i}"))?;
+                    Some(weights.register_host_f32(host_pack, t)?)
+                } else {
+                    None
+                };
 
                 LayerFfn::Moe {
-                    router_gpu: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_gate_inp.weight"))?)?,
+                    router_gpu: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("ffn_gate_inp.weight"))?)?,
                     bias_cpu,
                     shexp,
-                    disk: MoeDisk {
-                        sg: gi.shard_idx, og: gi.file_offset, qg, bg,
-                        su: ui.shard_idx, ou: ui.file_offset, qu, bu,
-                        sd: di.shard_idx, od: di.file_offset, qd, bd,
-                        up_off, dn_off, ff: cfg.n_ff_exp,
-                    },
+                    disk: MoeDisk { sg: gi.shard_idx, og: gi.file_offset, qg, bg, su: ui.shard_idx, ou: ui.file_offset, qu, bu, sd: di.shard_idx, od: di.file_offset, qd, bd, up_off, dn_off, ff: cfg.n_ff_exp },
                 }
             };
 
             let kv_bytes = kv_quant.cache_bytes(cfg.max_ctx, cfg.n_kv, cfg.head_dim);
             layers.push(MoeLayer {
                 attn_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_norm.weight"))?)?,
-                wq: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_q.weight"))?)?,
-                wk: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_k.weight"))?)?,
-                wv: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_v.weight"))?)?,
-                wo: load_tensor_to_gpu(ctx, &readers, gguf.require_tensor(&p("attn_output.weight"))?)?,
+                wq: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_q.weight"))?)?,
+                wk: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_k.weight"))?)?,
+                wv: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_v.weight"))?)?,
+                wo: register_tensor_to_gpu(&mut weights, pack, gguf.require_tensor(&p("attn_output.weight"))?)?,
                 q_norm: gguf.tensor(&p("attn_q_norm.weight")).map(|t| load_tensor_f32_to_gpu(ctx, &readers, t)).transpose()?,
                 k_norm: gguf.tensor(&p("attn_k_norm.weight")).map(|t| load_tensor_f32_to_gpu(ctx, &readers, t)).transpose()?,
                 ffn_norm: load_tensor_f32_to_gpu(ctx, &readers, gguf.require_tensor(&p("ffn_norm.weight"))?)?,
@@ -254,18 +290,43 @@ impl<'a> GenericMoeRunner<'a> {
             });
         }
 
-        let (free_vram, total_vram) = ctx.mem_info();
-        let used_now = total_vram.saturating_sub(free_vram);
-        let reserve: u64 = 64 * 1024 * 1024 + (cfg.vocab as u64) * 4;
-        let avail = vram_budget_bytes
-            .saturating_sub(used_now)
-            .min(free_vram.saturating_sub(256 * 1024 * 1024))
-            .saturating_sub(reserve);
-        let vram_slots = ((avail / (slot_bytes.max(256) as u64)) as usize).clamp(16, total_moe_experts.max(16));
-        let mut expert_vram = VramExpertPool::new(ctx, vram_slots, slot_bytes.max(256))?;
-        let rss_now = lmx_core::current_rss_bytes();
-        let ram_cap = if vram_slots >= total_moe_experts { 0 } else { ram_cap_bytes.saturating_sub(rss_now) };
-        let expert_ram = BoundedRamPool::new(ram_cap);
+        let q_dim = cfg.n_head * cfg.head_dim;
+        let kv_dim = cfg.n_kv * cfg.head_dim;
+        // Fixed scratch and host routing/embedding buffers exist before either trunk or expert
+        // placement is sized, so both consumers share the same actual budgets.
+        let x = ctx.alloc(cfg.n_embd * 4)?;
+        let xb = ctx.alloc(cfg.n_embd * 4)?;
+        let router_x = ctx.alloc(cfg.n_embd * 4)?;
+        let q = ctx.alloc(q_dim * 4)?;
+        let k = ctx.alloc(kv_dim * 4)?;
+        let v = ctx.alloc(kv_dim * 4)?;
+        let attn_out = ctx.alloc(q_dim * 4)?;
+        let proj = ctx.alloc(cfg.n_embd * 4)?;
+        let g_buf = ctx.alloc(max_ff * 4)?;
+        let u_buf = ctx.alloc(max_ff * 4)?;
+        let o_buf = ctx.alloc(cfg.n_embd * 4)?;
+        let acc = ctx.alloc(cfg.n_embd * 4)?;
+        let logits = ctx.alloc(cfg.vocab * 4)?;
+        let argmax_out = ctx.alloc(4)?;
+        let emb_raw = vec![0u8; emb_rb];
+        let emb_f32 = vec![0.0f32; cfg.n_embd];
+        let router_logits_gpu = ctx.alloc(cfg.n_expert * 4)?;
+        let router_logits = vec![0.0f32; cfg.n_expert];
+        let router_bias = vec![0.0f32; cfg.n_expert];
+
+        let expert_demand = (total_moe_experts as u64).saturating_mul(slot_bytes.max(256) as u64);
+        let trunk_streaming = weights.reserve_working_with_demand(vram_budget_bytes, expert_demand)?;
+        let mut avail = available_vram(ctx, vram_budget_bytes);
+        if !trunk_streaming {
+            // No active buffer was needed: keep enough VRAM reserved for every trunk pack while
+            // sizing the routed-expert pool.
+            avail = avail.saturating_sub(weights.total_bytes());
+        }
+        let vram_slots = if total_moe_experts == 0 { 0 } else { ((avail / (slot_bytes.max(256) as u64)) as usize).min(total_moe_experts) };
+        if total_moe_experts > 0 && vram_slots == 0 {
+            return Err(format!("no VRAM remains for one routed-expert slot ({} bytes) after reserving the trunk working set; increase the VRAM budget", slot_bytes.max(256)));
+        }
+        let mut expert_vram = VramExpertPool::new(ctx, vram_slots.max(1), slot_bytes.max(256))?;
 
         let mut preloaded = 0usize;
         'outer: for (li, l) in layers.iter().enumerate() {
@@ -275,36 +336,42 @@ impl<'a> GenericMoeRunner<'a> {
                         break 'outer;
                     }
                     let tot = disk.dn_off + disk.bd;
-                    expert_vram.insert_with((li as u32, e as u32), tot, false, |dst| {
-                        read_exp(&readers, disk, e, dst)
-                    })?;
+                    expert_vram.insert_with((li as u32, e as u32), tot, false, |dst| read_exp(&readers, disk, e, dst))?;
                     preloaded += 1;
                 }
             }
         }
         ctx.sync_dma()?;
 
-        let q_dim = cfg.n_head * cfg.head_dim;
-        let kv_dim = cfg.n_kv * cfg.head_dim;
+        weights.finalize(vram_budget_bytes, ram_cap_bytes)?;
+        weights.bind_resident(&mut output.buf);
+        for l in &mut layers {
+            bind_layer_resident(&weights, l);
+        }
+        // Trunk pinned packs are included in RSS now; routed experts only receive the remainder.
+        let ram_cap = if vram_slots >= total_moe_experts { 0 } else { ram_cap_bytes.saturating_sub(lmx_core::try_current_rss_bytes()?).saturating_sub(ram_headroom_bytes(ram_cap_bytes)) };
+        let expert_ram = BoundedRamPool::new(ram_cap);
+
         Ok(Self {
-            x: ctx.alloc(cfg.n_embd * 4)?,
-            xb: ctx.alloc(cfg.n_embd * 4)?,
-            router_x: ctx.alloc(cfg.n_embd * 4)?,
-            q: ctx.alloc(q_dim * 4)?,
-            k: ctx.alloc(kv_dim * 4)?,
-            v: ctx.alloc(kv_dim * 4)?,
-            attn_out: ctx.alloc(q_dim * 4)?,
-            proj: ctx.alloc(cfg.n_embd * 4)?,
-            g_buf: ctx.alloc(max_ff * 4)?,
-            u_buf: ctx.alloc(max_ff * 4)?,
-            o_buf: ctx.alloc(cfg.n_embd * 4)?,
-            acc: ctx.alloc(cfg.n_embd * 4)?,
-            logits: ctx.alloc(cfg.vocab * 4)?,
-            argmax_out: ctx.alloc(4)?,
-            emb_raw: vec![0u8; emb_rb],
-            emb_f32: vec![0.0f32; cfg.n_embd],
-            router_logits_gpu: ctx.alloc(cfg.n_expert * 4)?,
-            router_logits: vec![0.0f32; cfg.n_expert],
+            x,
+            xb,
+            router_x,
+            q,
+            k,
+            v,
+            attn_out,
+            proj,
+            g_buf,
+            u_buf,
+            o_buf,
+            acc,
+            logits,
+            argmax_out,
+            emb_raw,
+            emb_f32,
+            router_logits_gpu,
+            router_logits,
+            router_bias,
             kv_quant,
             cfg,
             ctx,
@@ -318,7 +385,36 @@ impl<'a> GenericMoeRunner<'a> {
             expert_ram,
             total_moe_experts,
             vram_preload_experts: preloaded,
+            weights,
         })
+    }
+
+    fn resolve_layer(&mut self, index: usize) -> Result<(), String> {
+        let key = self.layers[index].wq.buf.pack_key().ok_or_else(|| "MoE trunk layer is not pack-managed".to_string())?;
+        let base = self.weights.resolve_pack(key)?;
+        bind_layer_base(&mut self.layers[index], base);
+        Ok(())
+    }
+
+    fn resolve_output(&mut self) -> Result<(), String> {
+        let key = self.output.buf.pack_key().ok_or_else(|| "MoE output weight is not pack-managed".to_string())?;
+        let base = self.weights.resolve_pack(key)?;
+        self.output.buf.bind(base);
+        Ok(())
+    }
+
+    pub fn weight_placement(&self) -> PlacementReport {
+        self.weights.placement()
+    }
+
+    pub fn weight_stats(&self) -> WeightStreamStats {
+        self.weights.stats()
+    }
+
+    pub fn reset_weight_stats(&mut self) {
+        self.weights.reset_stats();
+        self.expert_vram.reset_stats();
+        self.expert_ram.reset_stats();
     }
 
     pub fn step(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<(), String> {
@@ -339,10 +435,9 @@ impl<'a> GenericMoeRunner<'a> {
         let ne = self.cfg.n_embd;
 
         for li in 0..self.cfg.n_layer {
+            self.resolve_layer(li)?;
             let l = &self.layers[li];
-            let qkv_dp4a = GpuKernels::is_dp4a_supported(l.wq.qt, ne)
-                && GpuKernels::is_dp4a_supported(l.wk.qt, ne)
-                && GpuKernels::is_dp4a_supported(l.wv.qt, ne);
+            let qkv_dp4a = GpuKernels::is_dp4a_supported(l.wq.qt, ne) && GpuKernels::is_dp4a_supported(l.wk.qt, ne) && GpuKernels::is_dp4a_supported(l.wv.qt, ne);
             if qkv_dp4a {
                 self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, l.attn_norm.ptr, ne, self.cfg.eps)?;
                 self.kernels.gemv_prequant(l.wq.qt, l.wq.buf.ptr, self.xb.ptr, self.q.ptr, q_dim, ne)?;
@@ -401,27 +496,27 @@ impl<'a> GenericMoeRunner<'a> {
                     self.kernels.rmsnorm_f32(self.xb.ptr, self.x.ptr, l.ffn_norm.ptr, 1, ne, self.cfg.eps)?;
                     // Keep router activation quantization separate from the expert input in `xb`.
                     self.kernels.copy_f32(self.router_x.ptr, self.xb.ptr, ne)?;
-                    self.kernels.gemv(
-                        router_gpu.qt,
-                        router_gpu.buf.ptr,
-                        self.router_x.ptr,
-                        self.router_logits_gpu.ptr,
-                        self.cfg.n_expert,
-                        ne,
-                    )?;
-                    let rl_bytes = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            self.router_logits.as_mut_ptr() as *mut u8,
-                            self.cfg.n_expert * 4,
-                        )
-                    };
+                    self.kernels.gemv(router_gpu.qt, router_gpu.buf.ptr, self.router_x.ptr, self.router_logits_gpu.ptr, self.cfg.n_expert, ne)?;
+                    let rl_bytes = unsafe { std::slice::from_raw_parts_mut(self.router_logits.as_mut_ptr() as *mut u8, self.cfg.n_expert * 4) };
                     self.ctx.download_sync(rl_bytes, self.router_logits_gpu.ptr)?;
-                    let sel = route_topk(&self.router_logits, bias_cpu.as_deref(), false, self.cfg.n_used, self.cfg.sigmoid_gate, self.cfg.norm_topk, self.cfg.expert_scale);
+                    let bias = if let Some(ref b) = bias_cpu {
+                        if b.elems() != self.cfg.n_expert {
+                            return Err(format!("MoE router bias has {} elements, expected {}", b.elems(), self.cfg.n_expert));
+                        }
+                        let b = b.clone();
+                        let mut offset = 0usize;
+                        for dst in self.router_bias.chunks_mut(HOST_READ_ELEMS) {
+                            self.weights.read_host(&b, offset, dst)?;
+                            offset += dst.len();
+                        }
+                        Some(self.router_bias.as_slice())
+                    } else {
+                        None
+                    };
+                    let sel = route_topk(&self.router_logits, bias, false, self.cfg.n_used, self.cfg.sigmoid_gate, self.cfg.norm_topk, self.cfg.expert_scale);
 
                     // Pre-quantize `xb` ONCE for all routed + shared experts when dp4a is used!
-                    let shexp_gu_dp4a = shexp.as_ref().is_some_and(|(sg, su, _)| {
-                        GpuKernels::is_dp4a_supported(sg.qt, ne) || GpuKernels::is_dp4a_supported(su.qt, ne)
-                    });
+                    let shexp_gu_dp4a = shexp.as_ref().is_some_and(|(sg, su, _)| GpuKernels::is_dp4a_supported(sg.qt, ne) || GpuKernels::is_dp4a_supported(su.qt, ne));
                     let exp_gu_dp4a = GpuKernels::is_dp4a_supported(disk.qg, ne) || GpuKernels::is_dp4a_supported(disk.qu, ne);
                     let exp_d_dp4a = GpuKernels::is_dp4a_supported(disk.qd, disk.ff);
                     if exp_gu_dp4a || shexp_gu_dp4a {
@@ -439,7 +534,10 @@ impl<'a> GenericMoeRunner<'a> {
                             let ck = CacheKey { layer: li as u32, id: eid as u32 };
                             if let Some(cached) = self.expert_ram.get(ck) {
                                 self.expert_vram.insert_bytes(key, cached, false, true)?
-                            } else if self.expert_ram.stats().cap_bytes >= tot as u64 {
+                            } else if {
+                                let s = self.expert_ram.stats();
+                                s.cap_bytes.saturating_sub(s.used_bytes) >= tot as u64
+                            } {
                                 let mut host = vec![0u8; tot];
                                 read_exp(&self.readers, disk, eid, &mut host)?;
                                 let p = self.expert_vram.insert_bytes(key, &host, false, true)?;
@@ -448,9 +546,7 @@ impl<'a> GenericMoeRunner<'a> {
                             } else {
                                 // Below the RAM-cache threshold, read Direct-NVMe straight into
                                 // pinned DMA staging instead of allocating and copying a host blob.
-                                self.expert_vram.insert_with(key, tot, false, |dst| {
-                                    read_exp(&self.readers, disk, eid, dst)
-                                })?
+                                self.expert_vram.insert_with(key, tot, false, |dst| read_exp(&self.readers, disk, eid, dst))?
                             }
                         };
                         if exp_gu_dp4a && !q8_xb_valid {
@@ -507,6 +603,7 @@ impl<'a> GenericMoeRunner<'a> {
         }
 
         if compute_logits {
+            self.resolve_output()?;
             if GpuKernels::is_dp4a_supported(self.output.qt, ne) {
                 self.kernels.rmsnorm_quant_q8_32_f32(self.x.ptr, self.output_norm.ptr, ne, self.cfg.eps)?;
                 self.kernels.gemv_prequant(self.output.qt, self.output.buf.ptr, self.xb.ptr, self.logits.ptr, self.cfg.vocab, ne)?;
