@@ -220,6 +220,10 @@ impl Tokenizer {
                 s.push_str("<|im_end|>\n");
             }
             s.push_str("<|im_start|>assistant\n");
+            // Cascade's template opens the reasoning block in the prompt itself.
+            if self.arch == "nemotron_h_moe" {
+                s.push_str("<think>");
+            }
             return s;
         }
         if tmpl.contains("[INST]") || self.arch == "nemochonk" || self.arch == "mistral" || self.arch == "mistral3" {

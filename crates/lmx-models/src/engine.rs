@@ -4,6 +4,7 @@ use crate::bailingmoe3::BailingMoe3Runner;
 use crate::dense::{BatchLogits, DenseRunner};
 use crate::moe_generic::GenericMoeRunner;
 use crate::muse_glimmer::MuseGlimmerRunner;
+use crate::nemotron_h::NemotronHRunner;
 use crate::neutrino::NeutrinoRunner;
 use crate::nemochonk::NemoRunner;
 use crate::qwen4exp::Qwen4Runner;
@@ -44,6 +45,9 @@ impl Default for RunOptions {
 
 /// Left free below the card's capacity by the automatic budget, for the desktop compositor.
 const AUTO_VRAM_MARGIN_MB: u64 = 384;
+/// The margin for `nemotron_h_moe`, which cannot stream: the abliterated Cascade 3 file fits a
+/// 12 GiB card only with almost nothing to spare.
+const NEMOTRON_VRAM_MARGIN_MB: u64 = 64;
 
 /// Resolves a VRAM budget of 0 (automatic) against the card's capacity. A fixed default made
 /// models that nearly fill the card stream weights from disk on every token.
@@ -100,6 +104,7 @@ enum Runner<'a> {
     GenericMoe(GenericMoeRunner<'a>),
     BailingMoe3(BailingMoe3Runner<'a>),
     Neutrino(Box<NeutrinoRunner<'a>>),
+    NemotronH(Box<NemotronHRunner<'a>>),
 }
 
 pub struct Engine<'a> {
@@ -142,7 +147,12 @@ impl<'a> Engine<'a> {
         }
 
         let mut opts = opts;
-        opts.vram_budget_mb = resolve_vram_budget_mb(opts.vram_budget_mb, ctx.try_mem_info()?.1);
+        let total_vram = ctx.try_mem_info()?.1;
+        opts.vram_budget_mb = if opts.vram_budget_mb == 0 && gguf.arch() == "nemotron_h_moe" {
+            (total_vram >> 20).saturating_sub(NEMOTRON_VRAM_MARGIN_MB)
+        } else {
+            resolve_vram_budget_mb(opts.vram_budget_mb, total_vram)
+        };
         let vram_budget = opts.vram_budget_mb.saturating_mul(1024 * 1024);
         let ram_cap = opts.ram_cap_mb.saturating_mul(1024 * 1024);
         let arch = gguf.arch().to_string();
@@ -150,6 +160,7 @@ impl<'a> Engine<'a> {
         let runner = match arch.as_str() {
             "muse-glimmer" => Runner::MuseGlimmer(MuseGlimmerRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
             "inkling2_loop" => Runner::Neutrino(Box::new(NeutrinoRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, vram_budget)?)),
+            "nemotron_h_moe" => Runner::NemotronH(Box::new(NemotronHRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, vram_budget)?)),
             "nemochonk" => Runner::Nemo(NemoRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
             "qwen4exp" | "qwen35moe" => Runner::Qwen4(Qwen4Runner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
             "bailingmoe3" => Runner::BailingMoe3(BailingMoe3Runner::load(
@@ -217,6 +228,7 @@ impl<'a> Engine<'a> {
             Runner::Qwen4(q) => format!("Qwen4 Exp Hybrid ({}L, {}/{} experts in VRAM, Direct-NVMe PLE={}; {})", q.cfg.n_layer, q.vram_preload_experts, q.total_moe_experts, self.unbuffered, q.weight_placement().summary()),
             Runner::GenericMoe(m) => format!("{} MoE ({}L, {}/{} routed experts in VRAM, Direct-NVMe={}; {})", m.cfg.arch, m.cfg.n_layer, m.vram_preload_experts, m.total_moe_experts, self.unbuffered, m.weight_placement().summary()),
             Runner::Neutrino(n) => format!("Neutrino 2 looped hybrid ({}L, 48 visits, ctx<={}, KV F16, Direct-NVMe={}; {})", n.layers(), n.max_ctx, self.unbuffered, n.weight_placement().summary()),
+            Runner::NemotronH(n) => format!("Nemotron-H hybrid ({}L Mamba-2/attention/MoE, ctx<={}, KV F16, Direct-NVMe={}; {})", n.layers(), n.max_ctx, self.unbuffered, n.weight_placement().summary()),
             Runner::BailingMoe3(b) => format!(
                 "Ling 3.3 BailingMoE3 TEXT-ONLY ({}L, {}/{} experts in VRAM, ctx<={}, CSA>={}, MLA/indexer caches F32, Direct-NVMe={}; {})",
                 b.cfg.n_layer,
@@ -230,7 +242,7 @@ impl<'a> Engine<'a> {
         };
         let kv_label = match &self.runner {
             Runner::BailingMoe3(_) => "MLA/indexer=F32 (KV option not applied)".to_string(),
-            Runner::Neutrino(_) => "F16 (KV option not applied)".to_string(),
+            Runner::Neutrino(_) | Runner::NemotronH(_) => "F16 (KV option not applied)".to_string(),
             _ => self.opts.kv_quant.label().to_string(),
         };
         format!("{} | {} | KV={} | {} | {}", self.gguf.model_name(), mode, kv_label, vram_label, rss_label)
@@ -246,6 +258,7 @@ impl<'a> Engine<'a> {
             Runner::GenericMoe(_) => Ok(()),
             Runner::BailingMoe3(b) => b.reset_state(),
             Runner::Neutrino(n) => n.reset(),
+            Runner::NemotronH(n) => n.reset(),
         }
     }
 
@@ -287,7 +300,7 @@ impl<'a> Engine<'a> {
             Runner::Nemo(n) => n.reset_weight_stats(),
             Runner::Qwen4(q) => q.reset_weight_stats(),
             Runner::BailingMoe3(b) => b.reset_weight_stats(),
-            Runner::Neutrino(_) => {}
+            Runner::Neutrino(_) | Runner::NemotronH(_) => {}
         }
         let mut sampler = Sampler::new(sampler_cfg.clone());
         let mut logits = Vec::new();
@@ -343,6 +356,7 @@ impl<'a> Engine<'a> {
                     n.step(tok, i, i + 1 == p_len)?;
                 }
             }
+            Runner::NemotronH(n) => n.prefill(&prompt_tokens[reused..], reused)?,
         }
         self.ctx.sync_compute()?;
         kv.extend_from_slice(&prompt_tokens[reused..]);
@@ -370,6 +384,15 @@ impl<'a> Engine<'a> {
         let max_draft = max_verify.saturating_sub(1);
         let mut pld_draft_cap = max_draft.min(7);
         let mut pld_zero_streak = 0usize;
+
+        // A template that opens the reasoning block in the prompt leaves the reply without its
+        // opening tag, which the chat views and API clients need to separate reasoning from answer.
+        if let Some(&last) = prompt_tokens.last() {
+            if self.tokenizer.decode_token(last) == "<think>" {
+                text_out.push_str("<think>");
+                on_token("<think>", last);
+            }
+        }
 
         let t_decode = Instant::now();
         let mut stop_gen = false;
@@ -468,6 +491,7 @@ impl<'a> Engine<'a> {
                 Runner::GenericMoe(m) => m.step(next_tok, pos, true)?,
                 Runner::BailingMoe3(b) => b.step(next_tok, pos, true)?,
                 Runner::Neutrino(n) => n.step(next_tok, pos, true)?,
+                Runner::NemotronH(n) => n.step(next_tok, pos)?,
             }
             kv.push(next_tok);
             pos += 1;
@@ -501,7 +525,7 @@ impl<'a> Engine<'a> {
                 let rs = b.ram_pool_stats();
                 (vs.hits, vs.misses, rs.hits)
             }
-            Runner::Neutrino(_) => (0, 0, 0),
+            Runner::Neutrino(_) | Runner::NemotronH(_) => (0, 0, 0),
         };
         let nvme_bytes: u64 = self.readers.iter().map(|r| r.stats().bytes_read).sum();
         let (weight, weight_vram, weight_ram, weight_ssd, weight_working) = match &self.runner {
@@ -530,6 +554,10 @@ impl<'a> Engine<'a> {
                 (b.weight_stats(), p.vram_bytes, p.pinned_ram_bytes, p.ssd_bytes, p.working_bytes)
             }
             Runner::Neutrino(n) => {
+                let p = n.weight_placement();
+                (Default::default(), p.vram_bytes, p.pinned_ram_bytes, p.ssd_bytes, p.working_bytes)
+            }
+            Runner::NemotronH(n) => {
                 let p = n.weight_placement();
                 (Default::default(), p.vram_bytes, p.pinned_ram_bytes, p.ssd_bytes, p.working_bytes)
             }
@@ -600,6 +628,7 @@ impl<'a> Engine<'a> {
                 Runner::GenericMoe(m) => m.argmax_gpu(),
                 Runner::BailingMoe3(b) => b.argmax_gpu(),
                 Runner::Neutrino(n) => n.argmax_gpu(),
+                Runner::NemotronH(n) => n.argmax_gpu(),
             };
         }
         let (logits, vocab) = self.logits_info();
@@ -622,6 +651,7 @@ impl<'a> Engine<'a> {
             Runner::GenericMoe(m) => m.logits_info(),
             Runner::BailingMoe3(b) => b.logits_info(),
             Runner::Neutrino(n) => n.logits_info(),
+            Runner::NemotronH(n) => n.logits_info(),
         }
     }
 

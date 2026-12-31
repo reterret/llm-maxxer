@@ -1,10 +1,12 @@
 pub mod bench;
 pub mod driver;
+pub mod nemotron;
 pub mod neutrino;
 pub mod pool;
 pub mod ptx;
 pub mod ptx_batch;
 pub mod ptx_mma;
+mod ptx_nemotron;
 mod ptx_neutrino_seq;
 mod ptx_neutrino_vec;
 mod ptx_neutrino_weights;

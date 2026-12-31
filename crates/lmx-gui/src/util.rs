@@ -44,8 +44,8 @@ impl InspectReport {
     pub fn load(path: &Path) -> Result<Self, String> {
         let g = GgufFile::open(path)?;
         let arch = g.arch().to_string();
-        let (trunk_bytes, expert_total_bytes, total_experts, expert_slot_bytes) = if arch == "inkling2_loop" {
-            // Neutrino keeps its experts resident with the trunk; only the embedding table is read from disk.
+        let (trunk_bytes, expert_total_bytes, total_experts, expert_slot_bytes) = if is_resident_hybrid(&arch) {
+            // These hybrids keep their experts resident with the trunk; only the embedding table is read from disk.
             (g.total_tensor_bytes, 0, 0, 0)
         } else {
             g.split_trunk_and_experts()
@@ -56,7 +56,7 @@ impl InspectReport {
         let head_dim = g.get_arch_usize("attention.key_length").unwrap_or_else(|| {
             if n_head > 0 { n_embd / n_head } else { 0 }
         });
-        let embd_nvme_bytes = if arch == "muse-glimmer" || arch == "inkling2_loop" {
+        let embd_nvme_bytes = if arch == "muse-glimmer" || is_resident_hybrid(&arch) {
             g.tensors
                 .iter()
                 .find(|t| t.name == "token_embd.weight")
@@ -99,6 +99,9 @@ impl InspectReport {
         if self.arch == "inkling2_loop" {
             // Always F16, and most layers only cache their attention window.
             return lmx_models::neutrino::kv_cache_bytes(ctx);
+        }
+        if self.arch == "nemotron_h_moe" {
+            return lmx_models::nemotron_h::kv_cache_bytes(ctx);
         }
         kv_quant.total_kv_bytes(self.n_layers, ctx, self.n_kv, self.head_dim)
     }
@@ -144,6 +147,11 @@ impl InspectReport {
             8192
         }
     }
+}
+
+/// Architectures whose runner keeps every weight in VRAM and always caches K/V as F16.
+pub fn is_resident_hybrid(arch: &str) -> bool {
+    matches!(arch, "inkling2_loop" | "nemotron_h_moe")
 }
 
 pub fn format_ctx(ctx: usize) -> String {

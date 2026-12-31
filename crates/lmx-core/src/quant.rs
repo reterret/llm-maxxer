@@ -19,8 +19,10 @@ pub enum QuantType {
     IQ3_XXS = 18,
     IQ3_S = 21,
     IQ2_S = 22,
+    IQ4_NL = 20,
     IQ4_XS = 23,
     BF16 = 30,
+    Q2_0 = 42,
 }
 
 impl QuantType {
@@ -39,8 +41,10 @@ impl QuantType {
             18 => Some(Self::IQ3_XXS),
             21 => Some(Self::IQ3_S),
             22 => Some(Self::IQ2_S),
+            20 => Some(Self::IQ4_NL),
             23 => Some(Self::IQ4_XS),
             30 => Some(Self::BF16),
+            42 => Some(Self::Q2_0),
             _ => None,
         }
     }
@@ -61,6 +65,8 @@ impl QuantType {
             Self::IQ3_S => "IQ3_S",
             Self::IQ2_S => "IQ2_S",
             Self::IQ4_XS => "IQ4_XS",
+            Self::IQ4_NL => "IQ4_NL",
+            Self::Q2_0 => "Q2_0",
             Self::BF16 => "BF16",
         }
     }
@@ -69,7 +75,8 @@ impl QuantType {
     pub const fn block_elems(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q8_0 => 32,
+            Self::Q4_0 | Self::Q8_0 | Self::IQ4_NL => 32,
+            Self::Q2_0 => 64,
             Self::Q2_K
             | Self::Q4_K
             | Self::Q5_K
@@ -88,7 +95,7 @@ impl QuantType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
-            Self::Q4_0 => 18,
+            Self::Q4_0 | Self::IQ4_NL | Self::Q2_0 => 18,
             Self::Q8_0 => 34,
             Self::Q2_K => 84,
             Self::Q4_K => 144,
@@ -134,7 +141,6 @@ impl QuantType {
             17 => (256, 74),  // IQ2_XS
             18 => (256, 98),  // IQ3_XXS
             19 => (256, 50),  // IQ1_S
-            20 => (32, 18),   // IQ4_NL
             21 => (256, 110), // IQ3_S
             22 => (256, 82),  // IQ2_S
             23 => (256, 136), // IQ4_XS
@@ -604,6 +610,25 @@ pub fn dequantize_row(ty: QuantType, src: &[u8], out: &mut [f32]) {
                             dst[base + j + 4] = db * (g2[j] as f32) * s2;
                         }
                     }
+                }
+            }
+        }
+        QuantType::IQ4_NL => {
+            for (b, dst) in out.chunks_exact_mut(32).enumerate() {
+                let blk = &src[b * 18..(b + 1) * 18];
+                let d = f16_to_f32(read_u16_le(blk, 0));
+                for (j, &q) in blk[2..].iter().enumerate() {
+                    dst[j] = d * KVALUES_IQ4NL[(q & 0x0F) as usize] as f32;
+                    dst[j + 16] = d * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
+                }
+            }
+        }
+        QuantType::Q2_0 => {
+            for (b, dst) in out.chunks_exact_mut(64).enumerate() {
+                let blk = &src[b * 18..(b + 1) * 18];
+                let d = f16_to_f32(read_u16_le(blk, 0));
+                for (j, v) in dst.iter_mut().enumerate() {
+                    *v = d * (((blk[2 + j / 4] >> (2 * (j % 4))) & 3) as i32 - 1) as f32;
                 }
             }
         }

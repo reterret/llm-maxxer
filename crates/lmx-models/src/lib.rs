@@ -3,6 +3,7 @@ pub mod dense;
 pub mod engine;
 pub mod moe_generic;
 pub mod muse_glimmer;
+pub mod nemotron_h;
 pub mod nemochonk;
 pub mod neutrino;
 pub mod qwen4exp;

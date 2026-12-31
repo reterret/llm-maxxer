@@ -130,7 +130,7 @@ impl LmxApp {
                 ("Disk Size".into(), format_bytes(rep.total_tensor_bytes)),
                 ("Layers".into(), format!("{}{loops}", rep.n_layers)),
                 ("Embed Dim".into(), rep.n_embd.to_string()),
-                (format!("KV Cache ({} · {})", format_ctx(self.max_ctx), if rep.arch == "inkling2_loop" { "F16" } else { self.kv_quant.label() }), format_bytes(kv)),
+                (format!("KV Cache ({} · {})", format_ctx(self.max_ctx), if crate::util::is_resident_hybrid(&rep.arch) { "F16" } else { self.kv_quant.label() }), format_bytes(kv)),
                 ("Est. GPU Total".into(), format_bytes(need)),
                 ("Experts".into(), experts),
                 ("Shards / Tensors".into(), format!("{} (v{}) · {}", rep.shards, rep.version, rep.tensor_count)),

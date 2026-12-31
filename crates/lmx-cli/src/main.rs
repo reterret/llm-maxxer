@@ -526,7 +526,7 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
             let is_scale_hi = match qt {
                 QuantType::F16 | QuantType::BF16 => (b_off & 1) == 1,
                 QuantType::F32 => (b_off & 3) == 3,
-                QuantType::Q4_0 => (b_off % 18) == 1,
+                QuantType::Q4_0 | QuantType::IQ4_NL | QuantType::Q2_0 => (b_off % 18) == 1,
                 QuantType::Q8_0 => (b_off % 34) == 1,
                 QuantType::Q2_K => (b_off % 84) == 81 || (b_off % 84) == 83,
                 QuantType::Q4_K => (b_off % 144) == 1 || (b_off % 144) == 3,
@@ -689,7 +689,7 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
                     QuantType::Q5_K => (b_off % 176) == 1 || (b_off % 176) == 3,
                     QuantType::Q6_K => (b_off % 210) == 209,
                     QuantType::Q8_0 => (b_off % 34) == 1,
-                    QuantType::Q4_0 => (b_off % 18) == 1,
+                    QuantType::Q4_0 | QuantType::IQ4_NL | QuantType::Q2_0 => (b_off % 18) == 1,
                     _ => false,
                 };
                 *byte = if hi { 0x30 } else { (seed >> 24) as u8 };
@@ -764,7 +764,7 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
                     QuantType::Q5_K => (b_off % 176) == 1 || (b_off % 176) == 3,
                     QuantType::Q6_K => (b_off % 210) == 209,
                     QuantType::Q8_0 => (b_off % 34) == 1,
-                    QuantType::Q4_0 => (b_off % 18) == 1,
+                    QuantType::Q4_0 | QuantType::IQ4_NL | QuantType::Q2_0 => (b_off % 18) == 1,
                     _ => false,
                 };
                 *byte = if hi { 0x30 } else { (seed >> 24) as u8 };
@@ -1030,7 +1030,7 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
                         QuantType::Q5_K => (b_off % 176) == 1 || (b_off % 176) == 3,
                         QuantType::Q6_K => (b_off % 210) == 209,
                         QuantType::Q8_0 => (b_off % 34) == 1,
-                        QuantType::Q4_0 => (b_off % 18) == 1,
+                        QuantType::Q4_0 | QuantType::IQ4_NL | QuantType::Q2_0 => (b_off % 18) == 1,
                         _ => false,
                     };
                     *byte = if hi { 0x30 } else { (seed >> 24) as u8 };

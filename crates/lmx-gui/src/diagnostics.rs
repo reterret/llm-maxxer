@@ -292,7 +292,7 @@ pub fn run_kernel_oracles(
             let is_scale_hi = match qt {
                 QuantType::F16 | QuantType::BF16 => (b_off & 1) == 1,
                 QuantType::F32 => (b_off & 3) == 3,
-                QuantType::Q4_0 => (b_off % 18) == 1,
+                QuantType::Q4_0 | QuantType::IQ4_NL | QuantType::Q2_0 => (b_off % 18) == 1,
                 QuantType::Q8_0 => (b_off % 34) == 1,
                 QuantType::Q2_K => (b_off % 84) == 81 || (b_off % 84) == 83,
                 QuantType::Q4_K => (b_off % 144) == 1 || (b_off % 144) == 3,
