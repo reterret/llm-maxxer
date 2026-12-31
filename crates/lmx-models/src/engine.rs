@@ -4,6 +4,7 @@ use crate::bailingmoe3::BailingMoe3Runner;
 use crate::dense::{BatchLogits, DenseRunner};
 use crate::moe_generic::GenericMoeRunner;
 use crate::muse_glimmer::MuseGlimmerRunner;
+use crate::neutrino::NeutrinoRunner;
 use crate::nemochonk::NemoRunner;
 use crate::qwen4exp::Qwen4Runner;
 use crate::sampler::{repeat_penalty_pairs, Sampler, SamplerConfig, REPEAT_PENALTY_WINDOW};
@@ -98,6 +99,7 @@ enum Runner<'a> {
     Qwen4(Qwen4Runner<'a>),
     GenericMoe(GenericMoeRunner<'a>),
     BailingMoe3(BailingMoe3Runner<'a>),
+    Neutrino(Box<NeutrinoRunner<'a>>),
 }
 
 pub struct Engine<'a> {
@@ -147,6 +149,7 @@ impl<'a> Engine<'a> {
 
         let runner = match arch.as_str() {
             "muse-glimmer" => Runner::MuseGlimmer(MuseGlimmerRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
+            "inkling2_loop" => Runner::Neutrino(Box::new(NeutrinoRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, vram_budget)?)),
             "nemochonk" => Runner::Nemo(NemoRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
             "qwen4exp" | "qwen35moe" => Runner::Qwen4(Qwen4Runner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
             "bailingmoe3" => Runner::BailingMoe3(BailingMoe3Runner::load(
@@ -213,6 +216,7 @@ impl<'a> Engine<'a> {
             Runner::Nemo(n) => format!("Mistral 5 Nano Hybrid ({}L, {}/{} experts in VRAM, Direct-NVMe={}; {})", n.cfg.n_layer, n.vram_preload_experts, n.total_moe_experts, self.unbuffered, n.weight_placement().summary()),
             Runner::Qwen4(q) => format!("Qwen4 Exp Hybrid ({}L, {}/{} experts in VRAM, Direct-NVMe PLE={}; {})", q.cfg.n_layer, q.vram_preload_experts, q.total_moe_experts, self.unbuffered, q.weight_placement().summary()),
             Runner::GenericMoe(m) => format!("{} MoE ({}L, {}/{} routed experts in VRAM, Direct-NVMe={}; {})", m.cfg.arch, m.cfg.n_layer, m.vram_preload_experts, m.total_moe_experts, self.unbuffered, m.weight_placement().summary()),
+            Runner::Neutrino(n) => format!("Neutrino 2 looped hybrid ({}L, 48 visits, ctx<={}, KV F16, Direct-NVMe={}; {})", n.layers(), n.max_ctx, self.unbuffered, n.weight_placement().summary()),
             Runner::BailingMoe3(b) => format!(
                 "Ling 3.3 BailingMoE3 TEXT-ONLY ({}L, {}/{} experts in VRAM, ctx<={}, CSA>={}, MLA/indexer caches F32, Direct-NVMe={}; {})",
                 b.cfg.n_layer,
@@ -226,6 +230,7 @@ impl<'a> Engine<'a> {
         };
         let kv_label = match &self.runner {
             Runner::BailingMoe3(_) => "MLA/indexer=F32 (KV option not applied)".to_string(),
+            Runner::Neutrino(_) => "F16 (KV option not applied)".to_string(),
             _ => self.opts.kv_quant.label().to_string(),
         };
         format!("{} | {} | KV={} | {} | {}", self.gguf.model_name(), mode, kv_label, vram_label, rss_label)
@@ -240,6 +245,7 @@ impl<'a> Engine<'a> {
             Runner::Qwen4(q) => q.reset_state(),
             Runner::GenericMoe(_) => Ok(()),
             Runner::BailingMoe3(b) => b.reset_state(),
+            Runner::Neutrino(n) => n.reset(),
         }
     }
 
@@ -281,6 +287,7 @@ impl<'a> Engine<'a> {
             Runner::Nemo(n) => n.reset_weight_stats(),
             Runner::Qwen4(q) => q.reset_weight_stats(),
             Runner::BailingMoe3(b) => b.reset_weight_stats(),
+            Runner::Neutrino(_) => {}
         }
         let mut sampler = Sampler::new(sampler_cfg.clone());
         let mut logits = Vec::new();
@@ -329,6 +336,11 @@ impl<'a> Engine<'a> {
             Runner::BailingMoe3(b) => {
                 for (i, &tok) in prompt_tokens.iter().enumerate().skip(reused) {
                     b.step(tok, i, i + 1 == p_len)?;
+                }
+            }
+            Runner::Neutrino(n) => {
+                for (i, &tok) in prompt_tokens.iter().enumerate().skip(reused) {
+                    n.step(tok, i, i + 1 == p_len)?;
                 }
             }
         }
@@ -455,6 +467,7 @@ impl<'a> Engine<'a> {
                 Runner::Qwen4(q) => q.step(next_tok, pos, true)?,
                 Runner::GenericMoe(m) => m.step(next_tok, pos, true)?,
                 Runner::BailingMoe3(b) => b.step(next_tok, pos, true)?,
+                Runner::Neutrino(n) => n.step(next_tok, pos, true)?,
             }
             kv.push(next_tok);
             pos += 1;
@@ -488,6 +501,7 @@ impl<'a> Engine<'a> {
                 let rs = b.ram_pool_stats();
                 (vs.hits, vs.misses, rs.hits)
             }
+            Runner::Neutrino(_) => (0, 0, 0),
         };
         let nvme_bytes: u64 = self.readers.iter().map(|r| r.stats().bytes_read).sum();
         let (weight, weight_vram, weight_ram, weight_ssd, weight_working) = match &self.runner {
@@ -514,6 +528,10 @@ impl<'a> Engine<'a> {
             Runner::BailingMoe3(b) => {
                 let p = b.weight_placement();
                 (b.weight_stats(), p.vram_bytes, p.pinned_ram_bytes, p.ssd_bytes, p.working_bytes)
+            }
+            Runner::Neutrino(n) => {
+                let p = n.weight_placement();
+                (Default::default(), p.vram_bytes, p.pinned_ram_bytes, p.ssd_bytes, p.working_bytes)
             }
         };
 
@@ -581,6 +599,7 @@ impl<'a> Engine<'a> {
                 Runner::Qwen4(q) => q.argmax_gpu(),
                 Runner::GenericMoe(m) => m.argmax_gpu(),
                 Runner::BailingMoe3(b) => b.argmax_gpu(),
+                Runner::Neutrino(n) => n.argmax_gpu(),
             };
         }
         let (logits, vocab) = self.logits_info();
@@ -602,6 +621,7 @@ impl<'a> Engine<'a> {
             Runner::Qwen4(q) => q.logits_info(),
             Runner::GenericMoe(m) => m.logits_info(),
             Runner::BailingMoe3(b) => b.logits_info(),
+            Runner::Neutrino(n) => n.logits_info(),
         }
     }
 

@@ -126,6 +126,9 @@ function setPreview(key) {
   })) {
     byId('pv-' + id).textContent = run[field];
   }
+  byId('pv-bar-tps').textContent = run.tps + ' tok/s';
+  byId('pv-bar-vram').textContent = 'VRAM ' + run.vram;
+  byId('pv-bar-rss').textContent = 'RAM ' + run.rssSide;
   byId('pv-vram-bar').style.width = run.vramPct + '%';
   byId('pv-rss-bar').style.width = run.rssPct + '%';
   byId('pv-spark-line').setAttribute('points', run.spark);

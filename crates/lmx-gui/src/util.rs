@@ -43,15 +43,20 @@ pub struct InspectReport {
 impl InspectReport {
     pub fn load(path: &Path) -> Result<Self, String> {
         let g = GgufFile::open(path)?;
-        let (trunk_bytes, expert_total_bytes, total_experts, expert_slot_bytes) = g.split_trunk_and_experts();
         let arch = g.arch().to_string();
+        let (trunk_bytes, expert_total_bytes, total_experts, expert_slot_bytes) = if arch == "inkling2_loop" {
+            // Neutrino keeps its experts resident with the trunk; only the embedding table is read from disk.
+            (g.total_tensor_bytes, 0, 0, 0)
+        } else {
+            g.split_trunk_and_experts()
+        };
         let n_embd = g.get_arch_usize("embedding_length").unwrap_or(0);
         let n_head = g.get_arch_usize("attention.head_count").unwrap_or(0);
         let n_kv = g.get_arch_usize("attention.head_count_kv").unwrap_or(n_head);
         let head_dim = g.get_arch_usize("attention.key_length").unwrap_or_else(|| {
             if n_head > 0 { n_embd / n_head } else { 0 }
         });
-        let embd_nvme_bytes = if arch == "muse-glimmer" {
+        let embd_nvme_bytes = if arch == "muse-glimmer" || arch == "inkling2_loop" {
             g.tensors
                 .iter()
                 .find(|t| t.name == "token_embd.weight")
@@ -84,13 +89,17 @@ impl InspectReport {
         })
     }
 
-    /// Trunk bytes that actually reside in GPU VRAM (subtracts NVMe-streamed `token_embd` on Muse Glimmer).
+    /// Trunk bytes that actually reside in GPU VRAM (subtracts a `token_embd` read from NVMe).
     pub fn gpu_trunk_bytes(&self) -> u64 {
         self.trunk_bytes.saturating_sub(self.embd_nvme_bytes)
     }
 
     /// Exact K+V cache bytes allocated for a given `max_ctx` and `KvQuant` mode.
     pub fn kv_bytes_for_ctx(&self, ctx: usize, kv_quant: KvQuant) -> u64 {
+        if self.arch == "inkling2_loop" {
+            // Always F16, and most layers only cache their attention window.
+            return lmx_models::neutrino::kv_cache_bytes(ctx);
+        }
         kv_quant.total_kv_bytes(self.n_layers, ctx, self.n_kv, self.head_dim)
     }
 
@@ -310,6 +319,7 @@ const TAG_PAIRS: &[(&str, &str)] = &[
     ("<think>", "</think>"),
     ("[THINK]", "[/THINK]"),
     ("<|thought|>", "</|thought|>"),
+    ("<|content_thinking|>", "<|end_message|>"),
     ("<|start|>assistant to=self<|message|>", "<|eom|>"),
     (" to=self<|message|>", "<|eom|>"),
 ];
@@ -317,6 +327,9 @@ const TAG_PAIRS: &[(&str, &str)] = &[
 const STRIP_TOKENS: &[&str] = &[
     "<|start|>assistant to=user<|message|>",
     " to=user<|message|>",
+    "<|message_model|>",
+    "<|content_text|>",
+    "<|end_message|>",
 ];
 
 impl UniversalThinkSplitter {
@@ -340,8 +353,10 @@ impl UniversalThinkSplitter {
                     break;
                 }
             } else {
-                let mut earliest: Option<(usize, &str, &'static str)> = None;
-                for &(open, close) in TAG_PAIRS {
+                // The earliest marker wins, so markup in front of a reasoning tag is dropped too.
+                let mut earliest: Option<(usize, &str, Option<&'static str>)> = None;
+                let pairs = TAG_PAIRS.iter().map(|&(open, close)| (open, Some(close)));
+                for (open, close) in pairs.chain(STRIP_TOKENS.iter().map(|&tok| (tok, None))) {
                     if let Some(pos) = self.buf.find(open) {
                         if earliest.map_or(true, |(bp, _, _)| pos < bp) {
                             earliest = Some((pos, open, close));
@@ -351,22 +366,10 @@ impl UniversalThinkSplitter {
                 if let Some((pos, open, close)) = earliest {
                     answer.push_str(&self.buf[..pos]);
                     self.buf.drain(..pos + open.len());
-                    self.active_close = Some(close);
+                    self.active_close = close;
                 } else {
                     let mut opens: Vec<&str> = TAG_PAIRS.iter().map(|&(o, _)| o).collect();
                     opens.extend_from_slice(STRIP_TOKENS);
-                    let mut stripped = false;
-                    for tok in STRIP_TOKENS {
-                        if let Some(pos) = self.buf.find(tok) {
-                            answer.push_str(&self.buf[..pos]);
-                            self.buf.drain(..pos + tok.len());
-                            stripped = true;
-                            break;
-                        }
-                    }
-                    if stripped {
-                        continue;
-                    }
                     let safe = keep_partial_any(&self.buf, &opens);
                     if safe > 0 {
                         answer.push_str(&self.buf[..safe]);
@@ -505,5 +508,15 @@ mod tests {
         small.trunk_bytes = 2 * 1024 * 1024 * 1024;
         small.embd_nvme_bytes = 0;
         assert_eq!(small.recommended_ctx_for(KvQuant::F16), 8192);
+    }
+
+    #[test]
+    fn splits_neutrino_reasoning_from_the_answer() {
+        let mut sp = UniversalThinkSplitter::default();
+        let raw = "<|message_model|><|content_thinking|>add them<|end_message|><|message_model|><|content_text|>4<|end_message|>";
+        let (reasoning, answer) = sp.push(raw);
+        let (r2, a2) = sp.finish();
+        assert_eq!(reasoning + &r2, "add them");
+        assert_eq!(answer + &a2, "4");
     }
 }

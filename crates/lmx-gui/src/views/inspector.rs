@@ -192,7 +192,7 @@ impl LmxApp {
         }
         if let Some(r) = &self.inspect {
             let kv = format_bytes(r.kv_bytes_for_ctx(self.max_ctx, self.kv_quant));
-            let note = if r.expert_count == 0 {
+            let note = if r.expert_total_bytes == 0 {
                 format!("KV {kv} · Est. GPU {}", format_bytes(r.est_gpu_bytes(self.max_ctx, self.kv_quant)))
             } else {
                 format!("KV {kv} · MoE hybrid pool")

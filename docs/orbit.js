@@ -6,7 +6,7 @@
   const ctx = canvas.getContext('2d');
   const still = matchMedia('(prefers-reduced-motion: reduce)');
   const TAU = Math.PI * 2;
-  const COLORS = ['#ff8a3d', '#5b7bff', '#8f6bff', '#2fb6ff', '#2ee6d6'];
+  const COLORS = ['#fab368', '#7aaff5', '#b59dff', '#7aaff5', '#54d6b6'];
 
   // Neurons sit on three shells; each links to its nearest neighbours.
   const nodes = [];
@@ -57,7 +57,7 @@
     ctx.clearRect(0, 0, size, size);
 
     // Two dashed rings turning against each other.
-    [[0.78, 1, '#8f6bff55', [2, 10]], [0.66, -1.6, '#2ee6d644', [26, 14]]].forEach(([r, speed, color, dash]) => {
+    [[0.78, 1, '#b59dff44', [2, 10]], [0.66, -1.6, '#54d6b644', [26, 14]]].forEach(([r, speed, color, dash]) => {
       ctx.save();
       ctx.translate(c, c);
       ctx.rotate(t * 0.08 * speed);
@@ -84,7 +84,7 @@
       // Neighbours drift apart as shells counter-rotate; fade the long links out.
       const fade = 1 - Math.hypot(a.x - b.x, a.y - b.y) / (c * 0.42);
       if (fade <= 0) return;
-      ctx.strokeStyle = `rgba(150, 140, 255, ${0.5 * fade})`;
+      ctx.strokeStyle = `rgba(122, 175, 245, ${0.45 * fade})`;
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
       ctx.lineTo(b.x, b.y);
@@ -96,7 +96,7 @@
     });
     nodes.forEach((n, i) => {
       const beat = (Math.sin(t * 2.2 + n.phase * 2) + 1) / 2;
-      dot(n.x, n.y, 1.6 + beat * 1.6, i % 3 ? '#b9b0ff' : '#5ff0e0', 4 + beat * 10);
+      dot(n.x, n.y, 1.6 + beat * 1.6, i % 3 ? '#a9c8f7' : '#54d6b6', 4 + beat * 10);
     });
 
     // Logos, each with a spoke carrying signals to the core.

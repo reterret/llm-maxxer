@@ -4,6 +4,7 @@ pub mod engine;
 pub mod moe_generic;
 pub mod muse_glimmer;
 pub mod nemochonk;
+pub mod neutrino;
 pub mod qwen4exp;
 pub mod sampler;
 pub mod weight_stream;

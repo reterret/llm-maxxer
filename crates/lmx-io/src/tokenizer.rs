@@ -133,6 +133,7 @@ impl Tokenizer {
             "<|user|>",
             "<|return|>",
             "<|eot|>",
+            "<|message_user|>",
         ] {
             if let Some(&id) = token_to_id.get(s) {
                 if !stop_ids.contains(&id) {
@@ -188,6 +189,9 @@ impl Tokenizer {
 
     pub fn format_chat(&self, msgs: &[ChatMessage]) -> String {
         let tmpl = self.chat_template.as_deref().unwrap_or("");
+        if self.arch == "inkling2_loop" {
+            return format_neutrino(msgs);
+        }
         if self.arch == "muse-glimmer" {
             let mut s = String::new();
             for m in msgs {
@@ -294,7 +298,7 @@ impl Tokenizer {
                 self.encode_sp_piece(&s, out);
             }
             TokMode::ByteBpe => {
-                for chunk in pretokenize_simple(text) {
+                for chunk in pretokenize(text, self.pre == "inkling2") {
                     let mapped: String = chunk
                         .bytes()
                         .map(|b| self.byte_encoder[b as usize])
@@ -479,8 +483,67 @@ mod merge_tests {
     }
 }
 
+/// Neutrino 2's chat format. The model writes its own `<|message_model|>`
+/// header, so the prompt carries no generation prefix.
+fn format_neutrino(msgs: &[ChatMessage]) -> String {
+    const IDENTITY: &str = "You are Neutrino-2, a model by Fermion Research.";
+    const EFFORT: &str = "<|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|>";
+    fn block(s: &mut String, role: &str, content: &str) {
+        s.push_str(role);
+        s.push_str("<|content_text|>");
+        s.push_str(content);
+        s.push_str("<|end_message|>");
+    }
+    let is_system = |m: &ChatMessage| m.role == "system" || m.role == "developer";
+    let mut s = String::new();
+    if !msgs.iter().any(is_system) {
+        block(&mut s, "<|message_system|>", IDENTITY);
+    }
+    let (mut first_system, mut effort_sent) = (true, false);
+    for m in msgs {
+        if is_system(m) {
+            let content = if !first_system {
+                m.content.clone()
+            } else if m.content.is_empty() {
+                IDENTITY.to_string()
+            } else if m.content.to_lowercase().contains("neutrino") {
+                m.content.clone()
+            } else {
+                format!("{IDENTITY}\n\n{}", m.content)
+            };
+            first_system = false;
+            block(&mut s, "<|message_system|>", &content);
+            continue;
+        }
+        if !effort_sent {
+            s.push_str(EFFORT);
+            effort_sent = true;
+        }
+        if m.role != "assistant" {
+            block(&mut s, "<|message_user|>", &m.content);
+            continue;
+        }
+        if m.content.contains("<|content_text|>") || m.content.contains("<|content_thinking|>") {
+            // Raw model output kept as history, possibly cut off mid-message.
+            s.push_str(&m.content);
+            if !m.content.ends_with("<|end_message|>") {
+                s.push_str("<|end_message|>");
+            }
+        } else {
+            block(&mut s, "<|message_model|>", &m.content);
+        }
+        s.push_str("<|content_model_end_sampling|>");
+    }
+    if !effort_sent {
+        s.push_str(EFFORT);
+    }
+    s
+}
+
 /// Fast whitespace/punctuation/number/letter pre-tokenizer matching GPT-2 / Tekken habits.
-fn pretokenize_simple(text: &str) -> Vec<&str> {
+/// `digit_runs` groups digits in threes and leaves the space before them on its
+/// own, as the GPT-4o style pre-tokenizer does.
+fn pretokenize(text: &str, digit_runs: bool) -> Vec<&str> {
     let mut parts = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -507,7 +570,9 @@ fn pretokenize_simple(text: &str) -> Vec<&str> {
                 }
                 parts.push(&text[start..i]);
             } else if i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
+                if !digit_runs {
+                    i += 1;
+                }
                 parts.push(&text[start..i]);
             } else if i < bytes.len() && bytes[i] != b' ' && bytes[i] != b'\r' && bytes[i] != b'\n' {
                 while i < bytes.len() {
@@ -528,6 +593,9 @@ fn pretokenize_simple(text: &str) -> Vec<&str> {
         } else if b.is_ascii_digit() {
             let start = i;
             i += 1;
+            while digit_runs && i < bytes.len() && i - start < 3 && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
             parts.push(&text[start..i]);
         } else {
             let ch = text[i..].chars().next().unwrap();
@@ -620,4 +688,30 @@ fn keep_partial_tag(s: &str, tag: &str) -> usize {
         }
     }
     s.len()
+}
+
+#[cfg(test)]
+mod neutrino_tests {
+    use super::*;
+
+    #[test]
+    fn neutrino_template_adds_identity_and_effort() {
+        let msg = |role: &str, content: &str| ChatMessage { role: role.into(), content: content.into() };
+        let prompt = format_neutrino(&[msg("user", "hi")]);
+        assert_eq!(
+            prompt,
+            "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|>\
+             <|message_user|><|content_text|>hi<|end_message|>"
+        );
+        let custom = format_neutrino(&[msg("system", "Be brief."), msg("user", "hi"), msg("assistant", "Hello.")]);
+        assert!(custom.starts_with("<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.\n\nBe brief.<|end_message|>"));
+        assert!(custom.ends_with("<|message_model|><|content_text|>Hello.<|end_message|><|content_model_end_sampling|>"));
+    }
+
+    #[test]
+    fn digit_runs_are_grouped_in_threes() {
+        assert_eq!(pretokenize("x 12345", true), ["x", " ", "123", "45"]);
+        assert_eq!(pretokenize("x 12", false), ["x", " 1", "2"]);
+    }
 }

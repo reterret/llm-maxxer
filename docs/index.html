@@ -8,7 +8,7 @@
   <meta property="og:title" content="LLM Maxxer — Big models. Tiny RAM.">
   <meta property="og:description" content="Explore the native desktop app, estimate memory use and compare RTX 5070 benchmarks.">
   <meta property="og:type" content="website">
-  <meta name="theme-color" content="#0b0924">
+  <meta name="theme-color" content="#0d0f12">
   <link rel="icon" type="image/svg+xml" href="assets/llm-maxxer.svg">
   <link rel="preload" href="assets/inter.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
@@ -126,8 +126,16 @@
       </div>
       <p class="lead">The desktop app has searchable chats, a Ctrl+K command palette, live memory meters and GPU diagnostics. Pick a recorded RTX 5070 run to compare speed and memory use.</p>
       <div class="window">
+        <div class="rail" aria-hidden="true">
+          <img src="assets/llm-maxxer.svg" alt="" width="26" height="22">
+          <span class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-4 4v-4H4z"/></svg></span>
+          <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg></span>
+          <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v6H4zM4 14h16v6H4zM16 7h.01M16 17h.01"/></svg></span>
+          <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg></span>
+          <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg></span>
+        </div>
         <aside class="library">
-          <div><img src="assets/llm-maxxer.svg" alt="" width="25" height="21">LLM Maxxer</div>
+          <div>Chats</div>
           <small>Recorded runs</small>
           <div class="selectors" role="group" aria-label="Select a recorded model run">
             <button data-preview="m5nano148" aria-pressed="true">Mistral 5 Nano<span>pruned148 · 8.97 GiB</span></button>
@@ -157,9 +165,9 @@
           <small>Decode speed</small>
           <div class="rate"><strong id="pv-tps"></strong> tok/s</div>
           <svg viewBox="0 0 180 42" aria-hidden="true">
-            <defs><linearGradient id="spark" x2="0" y2="1"><stop stop-color="#5fe3c4" stop-opacity=".28"/><stop offset="1" stop-color="#5fe3c4" stop-opacity="0"/></linearGradient></defs>
+            <defs><linearGradient id="spark" x2="0" y2="1"><stop stop-color="#54d6b6" stop-opacity=".28"/><stop offset="1" stop-color="#54d6b6" stop-opacity="0"/></linearGradient></defs>
             <path id="pv-spark-area" fill="url(#spark)"/>
-            <polyline id="pv-spark-line" fill="none" stroke="#5fe3c4" stroke-width="1.5" stroke-linejoin="round"/>
+            <polyline id="pv-spark-line" fill="none" stroke="#54d6b6" stroke-width="1.5" stroke-linejoin="round"/>
           </svg>
           <div class="kv">Prefill <strong id="pv-prefill"></strong></div>
           <div class="kv">VRAM <strong id="pv-vram"></strong></div>
@@ -168,6 +176,10 @@
           <div class="kv">Experts <strong id="pv-experts"></strong></div>
           <div class="kv">NVMe reads <strong id="pv-nvme"></strong></div>
         </aside>
+        <div class="statusbar">
+          <b>Ready</b><span>NVIDIA GeForce RTX 5070</span>
+          <span class="end rate-line" id="pv-bar-tps"></span><span id="pv-bar-vram"></span><span id="pv-bar-rss"></span>
+        </div>
       </div>
       <p class="note">Preview based on earlier builds. The sparkline illustrates throughput. Chat text is an example.</p>
     </section>
@@ -398,6 +410,12 @@
               <td class="mono">deepseek2, qwen3moe, mixtral</td>
               <td>Sigmoid + score-bias routing, shared experts, leading dense blocks, 3-tier Direct-NVMe streaming (standard GQA only)</td>
               <td><span class="status-tag status-oracle">Unit tests</span></td>
+            </tr>
+            <tr>
+              <td><strong>Neutrino 2 Uncensored</strong></td>
+              <td class="mono">inkling2_loop</td>
+              <td>Looped hybrid of sliding-window attention, causal convolutions and a 128-expert MoE, with reasoning output and an F16 cache. Powered by Neutrino, Fermion Research.</td>
+              <td><span class="status-tag status-live">RTX 5070 run</span></td>
             </tr>
             <tr>
               <td><strong>Ling 3.3 Flash (BailingMoE V3), text only</strong></td>

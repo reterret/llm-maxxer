@@ -5,8 +5,9 @@ use crate::driver::{CuDevicePtr, CudaContext, GpuBuf, KernelFn, PtxModule};
 use lmx_core::{KvQuant, QuantType, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use std::ffi::c_void;
 
-pub fn build_ptx_source(sm_major: i32, sm_minor: i32) -> String {
-    let header = if sm_major >= 12 {
+/// Module header for the running GPU architecture.
+pub(crate) fn ptx_header(sm_major: i32, sm_minor: i32) -> &'static str {
+    if sm_major >= 12 {
         ".version 8.7\n.target sm_120\n.address_size 64\n\n"
     } else if sm_major == 9 {
         ".version 8.4\n.target sm_90\n.address_size 64\n\n"
@@ -14,7 +15,11 @@ pub fn build_ptx_source(sm_major: i32, sm_minor: i32) -> String {
         ".version 8.4\n.target sm_89\n.address_size 64\n\n"
     } else {
         ".version 8.4\n.target sm_80\n.address_size 64\n\n"
-    };
+    }
+}
+
+pub fn build_ptx_source(sm_major: i32, sm_minor: i32) -> String {
+    let header = ptx_header(sm_major, sm_minor);
     let mut s = String::with_capacity(140 * 1024);
     s.push_str(header);
     s.push_str(PTX_ELEMENTWISE);

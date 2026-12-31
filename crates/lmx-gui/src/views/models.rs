@@ -130,7 +130,7 @@ impl LmxApp {
                 ("Disk Size".into(), format_bytes(rep.total_tensor_bytes)),
                 ("Layers".into(), format!("{}{loops}", rep.n_layers)),
                 ("Embed Dim".into(), rep.n_embd.to_string()),
-                (format!("KV Cache ({} · {})", format_ctx(self.max_ctx), self.kv_quant.label()), format_bytes(kv)),
+                (format!("KV Cache ({} · {})", format_ctx(self.max_ctx), if rep.arch == "inkling2_loop" { "F16" } else { self.kv_quant.label() }), format_bytes(kv)),
                 ("Est. GPU Total".into(), format_bytes(need)),
                 ("Experts".into(), experts),
                 ("Shards / Tensors".into(), format!("{} (v{}) · {}", rep.shards, rep.version, rep.tensor_count)),
@@ -154,7 +154,7 @@ impl LmxApp {
                 if plan.trunk_ram_bytes > 0 {
                     legend(ui, CYAN, &format!("Trunk pinned RAM {}", format_bytes(plan.trunk_ram_bytes)));
                 }
-                if rep.expert_count > 0 {
+                if rep.total_experts > 0 {
                     legend(ui, ACCENT, &format!("VRAM {} experts ({})", plan.vram_expert_slots, format_bytes(plan.vram_expert_bytes)));
                     legend(ui, CYAN, &format!("RAM {} experts ({})", plan.ram_expert_slots, format_bytes(plan.ram_expert_bytes)));
                 }
