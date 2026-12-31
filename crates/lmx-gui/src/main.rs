@@ -117,6 +117,7 @@ struct LmxApp {
     tab: Tab,
     sidebar_list: SidebarList,
     show_inspector: bool,
+    inspector_tab: usize,
     show_canvas: bool,
     dark_caption_applied: bool,
 
@@ -209,8 +210,9 @@ impl LmxApp {
         let mut app = Self {
             worker: WorkerHandle::spawn(ctx.clone()),
             tab: Tab::Chat,
-            sidebar_list: if saved_chats.is_empty() { SidebarList::Models } else { SidebarList::Chats },
+            sidebar_list: SidebarList::Chats,
             show_inspector: true,
+            inspector_tab: 0,
             show_canvas: false,
             dark_caption_applied: false,
             device: 0,
@@ -614,6 +616,7 @@ impl LmxApp {
             return;
         }
         self.messages.clear();
+        self.send_when_loaded = false;
         self.active_chat_id = None;
         self.composer.clear();
         self.tok_spark.clear();
@@ -811,6 +814,10 @@ impl LmxApp {
         }
 
         // Side and bottom panels first; the central panel takes what is left.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) && !self.generating {
+            self.start_new_chat();
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("main_composer")));
+        }
         self.ui_sidebar(ctx);
         self.ui_topbar(ctx);
         self.ui_canvas(ctx);

@@ -6,12 +6,12 @@ impl LmxApp {
     pub(crate) fn ui_server(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().id_salt("server_page").auto_shrink([false, false]).show(ui, |ui| {
             column(ui, 900.0, |ui| {
-                page_header(ui, "OpenAI-Compatible API Server", "Use the loaded model from other apps: /v1/chat/completions, /v1/models, /health and /stats.", |_| {});
+                page_header(ui, "API server", "Connect other apps to your local model through the OpenAI-compatible API.", |_| {});
                 surface_card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         if self.srv_running {
-                            pill(ui, "LISTENING", LIME, LIME_SOFT);
+                            pill(ui, "LISTENING", ACCENT, ACCENT_SOFT);
                             ui.label(RichText::new(format!("http://{}", self.srv_addr)).font(mono_font(13.0)).color(CYAN));
                             ui.label(RichText::new(format!("{} requests", self.srv_requests)).font(body_font(12.5)).color(TEXT_SEC));
                         } else {

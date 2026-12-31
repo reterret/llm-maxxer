@@ -3,7 +3,8 @@
 //! plus chat templates and streaming `<think>` block splitting.
 
 use crate::gguf::{GgufFile, GgufValue};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TokMode {
@@ -16,9 +17,9 @@ pub struct Tokenizer {
     vocab: Vec<String>,
     token_to_id: HashMap<String, u32>,
     scores: Vec<f32>,
-    merges: HashMap<(String, String), usize>,
+    merges: HashMap<String, usize>,
     special_tokens: Vec<(String, u32)>,
-    byte_decoder: [u8; 256],
+    byte_decoder: HashMap<char, u8>,
     byte_encoder: [char; 256],
     pub bos_id: Option<u32>,
     pub eos_id: u32,
@@ -91,8 +92,10 @@ impl Tokenizer {
         let mut merges = HashMap::new();
         if let Some(GgufValue::ArrayStr(ms)) = gguf.kv.get("tokenizer.ggml.merges") {
             for (rank, m) in ms.iter().enumerate() {
-                if let Some((a, b)) = m.split_once(' ') {
-                    merges.insert((a.to_string(), b.to_string()), rank);
+                // GPT byte encoding maps spaces to a non-space glyph, so a
+                // single literal space unambiguously separates the two pieces.
+                if m.contains(' ') {
+                    merges.insert(m.clone(), rank);
                 }
             }
         }
@@ -149,11 +152,7 @@ impl Tokenizer {
         let add_space_prefix = gguf.get_bool("tokenizer.ggml.add_space_prefix").unwrap_or(false);
         let chat_template = gguf.get_str("tokenizer.chat_template").map(|s| s.to_string());
 
-        let (byte_encoder, _dec_map) = build_gpt2_byte_tables();
-        let mut byte_decoder = [0u8; 256];
-        for b in 0..256 {
-            byte_decoder[b] = b as u8;
-        }
+        let (byte_encoder, byte_decoder) = build_gpt2_byte_tables();
 
         Ok(Self {
             mode,
@@ -258,19 +257,11 @@ impl Tokenizer {
         let mut rem = text;
         let mut first_chunk = true;
         while !rem.is_empty() {
-            // Scan for earliest special token match.
-            let mut best: Option<(usize, usize, u32)> = None;
-            for (tok, id) in &self.special_tokens {
-                if let Some(pos) = rem.find(tok.as_str()) {
-                    let cand = (pos, tok.len(), *id);
-                    if match best {
-                        None => true,
-                        Some((bp, bl, _)) => pos < bp || (pos == bp && tok.len() > bl),
-                    } {
-                        best = Some(cand);
-                    }
-                }
-            }
+            // Control tokens start with '<' or '[' and are already longest first.
+            let best = rem.match_indices(['<', '[']).find_map(|(pos, _)| {
+                self.special_tokens.iter().find(|(tok, _)| rem[pos..].starts_with(tok))
+                    .map(|(tok, id)| (pos, tok.len(), *id))
+            });
             if let Some((pos, len, id)) = best {
                 if pos > 0 {
                     self.encode_plain(&rem[..pos], first_chunk, &mut out);
@@ -318,29 +309,15 @@ impl Tokenizer {
         if s.is_empty() {
             return;
         }
-        // Start with UTF-8 char symbols (or byte fallback <0xXX> if unknown).
-        let mut syms: Vec<String> = s.chars().map(|c| c.to_string()).collect();
-        loop {
-            let mut best_score = f32::NEG_INFINITY;
-            let mut best_i: Option<usize> = None;
-            for i in 0..syms.len().saturating_sub(1) {
-                let mut cand = String::with_capacity(syms[i].len() + syms[i + 1].len());
-                cand.push_str(&syms[i]);
-                cand.push_str(&syms[i + 1]);
-                if let Some(&id) = self.token_to_id.get(&cand) {
-                    let sc = self.scores.get(id as usize).copied().unwrap_or(0.0);
-                    if sc > best_score {
-                        best_score = sc;
-                        best_i = Some(i);
-                    }
-                }
-            }
-            let Some(i) = best_i else { break };
-            let next = syms.remove(i + 1);
-            syms[i].push_str(&next);
-        }
-        for sym in syms {
-            if let Some(&id) = self.token_to_id.get(&sym) {
+        merge_symbols(s, |pair, _| {
+            let id = *self.token_to_id.get(pair)?;
+            let score = self.scores.get(id as usize).copied().unwrap_or(0.0);
+            // Monotone key for finite scores and +infinity. Preserve leftmost
+            // ties (including signed zeros) and the old -infinity cutoff.
+            if score.is_nan() || score == f32::NEG_INFINITY { return None; }
+            Some(if score < 0.0 { !score.to_bits() } else { score.to_bits() | (1 << 31) })
+        }, |sym| {
+            if let Some(&id) = self.token_to_id.get(sym) {
                 out.push(id);
             } else {
                 for b in sym.bytes() {
@@ -350,7 +327,7 @@ impl Tokenizer {
                     }
                 }
             }
-        }
+        });
     }
 
     fn encode_bpe_piece(&self, mapped: &str, out: &mut Vec<u32>) {
@@ -361,30 +338,18 @@ impl Tokenizer {
             out.push(id);
             return;
         }
-        let mut syms: Vec<String> = mapped.chars().map(|c| c.to_string()).collect();
-        if !self.merges.is_empty() {
-            while syms.len() >= 2 {
-                let mut best_rank = usize::MAX;
-                let mut best_i = None;
-                for i in 0..syms.len() - 1 {
-                    let key = (syms[i].clone(), syms[i + 1].clone());
-                    if let Some(&rank) = self.merges.get(&key) {
-                        if rank < best_rank {
-                            best_rank = rank;
-                            best_i = Some(i);
-                        }
-                    }
-                }
-                let Some(i) = best_i else { break };
-                let next = syms.remove(i + 1);
-                syms[i].push_str(&next);
-            }
-        }
-        for sym in syms {
-            if let Some(&id) = self.token_to_id.get(&sym) {
+        let mut key = String::new();
+        merge_symbols(mapped, |pair, split| {
+            key.clear();
+            key.push_str(&pair[..split]);
+            key.push(' ');
+            key.push_str(&pair[split..]);
+            self.merges.get(&key).map(|&rank| Reverse(rank))
+        }, |sym| {
+            if let Some(&id) = self.token_to_id.get(sym) {
                 out.push(id);
             }
-        }
+        });
     }
 
     pub fn decode_token(&self, id: u32) -> String {
@@ -401,22 +366,19 @@ impl Tokenizer {
         }
         // ByteBpe decode via GPT-2 reverse mapping.
         let mut bytes = Vec::with_capacity(tok.len());
-        let (_enc, dec) = build_gpt2_byte_tables();
         for ch in tok.chars() {
-            if let Some(&b) = dec.get(&ch) {
+            if let Some(&b) = self.byte_decoder.get(&ch) {
                 bytes.push(b);
             } else {
                 let mut buf = [0u8; 4];
                 bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
             }
         }
-        let _ = self.byte_decoder;
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut bytes = Vec::new();
-        let (_enc, dec) = build_gpt2_byte_tables();
         for &id in ids {
             let Some(tok) = self.vocab.get(id as usize) else {
                 continue;
@@ -431,7 +393,7 @@ impl Tokenizer {
                 bytes.extend_from_slice(tok.replace('\u{2581}', " ").as_bytes());
             } else {
                 for ch in tok.chars() {
-                    if let Some(&b) = dec.get(&ch) {
+                    if let Some(&b) = self.byte_decoder.get(&ch) {
                         bytes.push(b);
                     } else {
                         let mut buf = [0u8; 4];
@@ -441,6 +403,79 @@ impl Tokenizer {
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Merge only newly adjacent pairs. Nodes store byte offsets in the original
+/// UTF-8 string, so even a long SentencePiece prompt needs no substring copies.
+fn merge_symbols<P: Ord>(
+    input: &str,
+    mut priority: impl FnMut(&str, usize) -> Option<P>,
+    mut emit: impl FnMut(&str),
+) {
+    struct Symbol {
+        start: usize,
+        end: usize,
+        prev: usize,
+        next: usize,
+    }
+    let mut nodes: Vec<_> = input.char_indices().enumerate().map(|(i, (start, c))| Symbol {
+        start, end: start + c.len_utf8(), prev: i.wrapping_sub(1), next: i + 1,
+    }).collect();
+    let mut queue = BinaryHeap::new();
+    let mut enqueue = |nodes: &[Symbol], i: usize, queue: &mut BinaryHeap<_>| {
+        let Some(left) = nodes.get(i) else { return };
+        let Some(right) = nodes.get(left.next) else { return };
+        if let Some(rank) = priority(&input[left.start..right.end], left.end - left.start) {
+            queue.push((rank, Reverse(i), left.next, right.end));
+        }
+    };
+    for i in 0..nodes.len() {
+        enqueue(&nodes, i, &mut queue);
+    }
+    while let Some((_, Reverse(i), j, end)) = queue.pop() {
+        // Skip stale pairs when either side has merged in the meantime.
+        if nodes[i].next != j || nodes[j].end != end { continue; }
+        let next = nodes[j].next;
+        nodes[j].next = usize::MAX;
+        nodes[i].next = next;
+        nodes[i].end = end;
+        if let Some(after) = nodes.get_mut(next) { after.prev = i; }
+        enqueue(&nodes, nodes[i].prev, &mut queue);
+        enqueue(&nodes, i, &mut queue);
+    }
+    let mut i = 0;
+    while let Some(node) = nodes.get(i) {
+        emit(&input[node.start..node.end]);
+        i = node.next;
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn matches_rescanning_leftmost_merges() {
+        // Exercise stale entries, overlapping pairs, tied ranks and Unicode.
+        for text in ["", "a", "aaabaaaa", "abababa", "éaabéba", "▁abc▁ab"] {
+            for seed in 0..40 {
+                let rank = |pair: &str, split: usize| {
+                    let v = (pair.bytes().map(usize::from).sum::<usize>() + seed * split) % 7;
+                    (v > 1).then_some(v)
+                };
+                let mut expected: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+                while let Some((_, Reverse(i))) = expected.windows(2).enumerate()
+                    .filter_map(|(i, w)| Some((rank(&w.concat(), w[0].len())?, Reverse(i)))).max()
+                {
+                    let right = expected.remove(i + 1);
+                    expected[i].push_str(&right);
+                }
+                let mut actual = Vec::new();
+                merge_symbols(text, rank, |s| actual.push(s.to_owned()));
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }
 

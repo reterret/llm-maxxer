@@ -7,20 +7,20 @@ impl LmxApp {
     pub(crate) fn ui_diagnostics(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().id_salt("diag_page").auto_shrink([false, false]).show(ui, |ui| {
             column(ui, 1000.0, |ui| {
-                let sub = "Probe CUDA, compile the PTX kernels, verify oracles, and measure GDDR7 / PCIe / NVMe.";
-                page_header(ui, "Diagnostics & Benchmarks", sub, |ui| {
+                let sub = "Inspect your GPU, verify kernel accuracy and measure memory bandwidth.";
+                page_header(ui, "Diagnostics", sub, |ui| {
                     if self.diag_busy || self.generating || self.loading {
                         ui.label(RichText::new(&self.status_line).font(body_font(13.0)).color(CYAN));
                         spinner(ui, 15.0, CYAN);
                         return;
                     }
                     let device = self.device;
-                    if primary_button(ui, "Run Doctor", 104.0).clicked() {
+                    if primary_button(ui, "Check GPU", 104.0).clicked() {
                         self.diag_busy = true;
                         self.doctor_err = None;
                         self.worker.send(WorkerCmd::RunDoctor { device });
                     }
-                    if secondary_button(ui, "PTX Oracles", 104.0).clicked() {
+                    if secondary_button(ui, "Test kernels", 104.0).clicked() {
                         self.diag_busy = true;
                         self.oracles.clear();
                         self.oracles_err = None;
@@ -39,14 +39,14 @@ impl LmxApp {
                     surface_card().show(ui, |ui| {
                         ui.vertical_centered(|ui| {
                             ui.add_space(20.0);
-                            let hint = "Run Doctor, PTX Oracles or Benchmarks above to probe your GPU.";
+                            let hint = "Choose a check above to see results for this device.";
                             ui.label(RichText::new(hint).font(body_font(13.5)).color(TEXT_SEC));
                             ui.add_space(20.0);
                         });
                     });
                 }
                 if let Some(d) = &self.doctor {
-                    result_card(ui, "Hardware & PTX JIT", LIME, |ui| {
+                    result_card(ui, "Hardware & PTX JIT", ACCENT, |ui| {
                         let cells = [
                             ("GPU", format!("{} ({} #{})", d.gpu_name, d.sm, d.device_index)),
                             ("VRAM Free", format!("{} / {}", format_bytes(d.free_vram), format_bytes(d.total_vram))),
@@ -70,7 +70,7 @@ impl LmxApp {
                 if let Some(b) = &self.bench {
                     result_card(ui, &format!("Bandwidth · {}", b.gpu.gpu_name), CYAN, |ui| {
                         let peak = 672.0f32;
-                        draw_progress_bar(ui, "GDDR7 Copy", &format!("{:.1} GB/s", b.gpu.vram_bw_gbs), b.gpu.vram_bw_gbs as f32 / peak, LIME);
+                        draw_progress_bar(ui, "GDDR7 Copy", &format!("{:.1} GB/s", b.gpu.vram_bw_gbs), b.gpu.vram_bw_gbs as f32 / peak, ACCENT);
                         for g in &b.gpu.gemvs {
                             let label = format!("GEMV {} · {}×{} ({:.1} µs)", g.quant, g.rows, g.cols, g.us);
                             draw_progress_bar(ui, &label, &format!("{:.1} GB/s", g.eff_gbs), g.eff_gbs as f32 / peak, CYAN);
@@ -89,10 +89,10 @@ impl LmxApp {
                     let passed = self.oracles.iter().filter(|r| r.passed).count();
                     let all = passed == self.oracles.len();
                     let title = format!("PTX kernel oracles · {passed}/{} passed", self.oracles.len());
-                    result_card(ui, &title, if all { LIME } else { RED }, |ui| {
+                    result_card(ui, &title, if all { ACCENT } else { RED }, |ui| {
                         for r in &self.oracles {
                             ui.horizontal(|ui| {
-                                status_dot(ui, if r.passed { LIME } else { RED }, 7.0);
+                                status_dot(ui, if r.passed { ACCENT } else { RED }, 7.0);
                                 ui.label(RichText::new(&r.name).font(mono_font(12.0)).color(TEXT));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.add(egui::Label::new(RichText::new(&r.detail).font(mono_font(11.0)).color(TEXT_DIM)).truncate());

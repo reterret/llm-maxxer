@@ -9,11 +9,13 @@ impl LmxApp {
             return;
         }
         let live = self.sync_canvas_with_reply();
+        let inspector = if self.inspector_visible(ctx) { 294.0 } else { 0.0 };
+        let max_w = (ctx.available_rect().width() - inspector - 415.0).clamp(340.0, 860.0);
         egui::SidePanel::right("lmx_canvas_panel")
             .resizable(true)
             .default_width(480.0)
-            .width_range(340.0..=860.0)
-            .show_separator_line(false)
+            .width_range(340.0..=max_w)
+            .show_separator_line(true)
             .frame(egui::Frame::new().fill(SIDEBAR_BG).inner_margin(Margin { left: 18, right: 12, top: 10, bottom: 10 }))
             .show(ctx, |ui| {
                 bar(ui, 28.0, |ui| {
@@ -33,7 +35,7 @@ impl LmxApp {
                             self.copy_with_feedback(ctx, "canvas".into(), text);
                         }
                         if live {
-                            pill(ui, "LIVE", LIME, LIME_SOFT);
+                            pill(ui, "LIVE", ACCENT, ACCENT_SOFT);
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.canvas_title)
@@ -45,17 +47,19 @@ impl LmxApp {
                     });
                 });
                 ui.add_space(6.0);
+                let narrow = ui.available_width() < 410.0;
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         // Centres the switch on the taller menus beside it.
                         ui.add_space(2.0);
-                        if let Some(i) = segmented(ui, &["Preview", "Edit"], Some(self.canvas_edit_mode as usize), 150.0) {
+                        if let Some(i) = segmented(ui, &["Preview", "Edit"], Some(self.canvas_edit_mode as usize), if narrow { 132.0 } else { 150.0 }) {
                             self.canvas_edit_mode = i == 1;
                         }
                     });
                     self.ui_canvas_language(ui);
-                    self.ui_canvas_snippets(ui);
+                    if !narrow { self.ui_canvas_snippets(ui); }
                 });
+                if narrow { self.ui_canvas_snippets(ui); }
                 ui.add_space(8.0);
                 self.ui_canvas_body(ui);
                 ui.add_space(4.0);
@@ -155,7 +159,7 @@ impl LmxApp {
                     return;
                 }
                 if self.canvas_code.is_empty() {
-                    ui.label(RichText::new("Nothing here yet. Open a code block from the chat, or switch to Edit.").font(body_font(13.0)).color(TEXT_DIM));
+                    ui.add(egui::Label::new(RichText::new("Open code from chat or switch to Edit.").font(body_font(13.0)).color(TEXT_DIM)).wrap());
                     return;
                 }
                 let fresh = self.canvas_job.as_ref().is_some_and(|j| j.code == self.canvas_code && j.lang == self.canvas_lang);

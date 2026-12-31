@@ -19,7 +19,31 @@ See [runtime weight streaming](docs/weight-streaming.md) for VRAM/pinned-RAM/dir
 
 ---
 
-## Live RTX 5070 Benchmarks
+## Inference changes on the RTX 5070
+
+The desktop, CLI and API use the same engine. The egui inspector groups controls under **Model**, **Sampling** and **Stats**. Use **Ctrl+N** (**Cmd+N** on macOS) to start a chat.
+
+- Dense and Muse greedy decoding can verify up to 32 positions per batch when memory permits. Drafts grow after successful matches. Use `--no-spec` for single-token decoding. Batched reductions can change output.
+- Recurrent runners reuse state only when the next prompt extends the entire cached token sequence. Edits, shorter prompts and identical prompts reset recurrent state.
+- Streaming can place a large output matrix first to reduce the active buffer. Two halves of the existing 4 MiB staging allocation overlap SSD reads with uploads. MoE placement prioritizes matrices used on every step over extra expert cache slots.
+- Prompt encoding updates only adjacent merge candidates. Temperature sampling reuses buffers and keeps a shortlist for small top-k values. Tied scores favor lower token IDs, so a fixed seed can produce different text from older builds.
+
+### Before and after
+
+Median tokens/s over three release runs per configuration, compared with `2ad0781` on Windows with an RTX 5070, F16 KV, direct reads and a 512 MiB host cap. Each pair used the same prompt and settings. Prefill excludes tokenization. Model loading is excluded.
+
+| Workload | VRAM budget (MiB) | Context | Prompt / generated tokens | Prefill before → after | Decode before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Muse Glimmer 1.5 30B IQ3_S_RCO, number sequence, temperature 0.6 | 10,600 | 1,024 | 133 / 48 | 29.9 → 46.3 | 0.72 → 1.23 |
+| Nanbeige 4.3 3B Q4_K_M, paragraph copy, greedy PLD | 10,600 | 2,048 | 118 / 96 | 1,161.1 → 1,132.9 | 247.13 → 342.87 |
+| Nanbeige, numbered list, greedy PLD | 10,600 | 2,048 | 31 / 96 | 805.5 → 774.8 | 181.75 → 237.32 |
+| Nanbeige, numbered list, temperature 0.6 | 10,600 | 2,048 | 31 / 96 | 802.2 → 802.8 | 97.92 → 102.61 |
+| Synthetic wide Qwen3 MoE, greedy, partial expert cache | 1,800 | 64 | 5 / 16 | 86.7 → 90.4 | 106.87 → 150.50 |
+| Same synthetic fixture, fully resident | 4,096 | 64 | 5 / 16 | 1,495.5 → 1,519.6 | 1,305.89 → 1,302.61 |
+
+The Muse run still reads hundreds of MiB from SSD per step. Its active buffer fell from 881.7 to 208.7 MiB. The Nanbeige greedy outputs were repetitive, which favors prompt lookup. The fully resident fixture showed little change. Results depend on available VRAM, routing and prompt repetition. No real MoE or recurrent checkpoints were benchmarked in this comparison.
+
+## Earlier RTX 5070 Benchmarks
 
 Measured directly on **NVIDIA GeForce RTX 5070 (`sm_120`, 12 GiB GDDR7, 48 SMs, 48 MiB L2)**, AMD Ryzen 9 3900X, **15.92 GiB Host RAM**, Windows 11, release build:
 

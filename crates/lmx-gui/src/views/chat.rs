@@ -2,7 +2,7 @@ use super::*;
 use crate::code::{lang_accent, lang_display_name, line_numbers_text, CodeBlock};
 use crate::markdown::{draw_block, Block, MsgView};
 use crate::util::format_ctx;
-use crate::{truncate_chars, LmxApp, MsgRole, Tab};
+use crate::{LmxApp, MsgRole, Tab};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{CornerRadius, Margin, Rect, Sense};
 use lmx_core::planner::format_bytes;
@@ -75,7 +75,7 @@ impl LmxApp {
         let max_w = (ui.available_width() * 0.78).max(220.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
             egui::Frame::new()
-                .fill(Color32::from_rgb(25, 34, 49))
+                .fill(Color32::from_rgb(28, 46, 50))
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::symmetric(16, 11))
                 .show(ui, |ui| {
@@ -98,8 +98,8 @@ impl LmxApp {
         let mut toggled = false;
         let m = &self.messages[idx];
         bar(ui, 22.0, |ui| {
-            status_dot(ui, LIME, 8.0);
-            ui.label(RichText::new("LLM Maxxer").font(semibold(12.5)).color(TEXT));
+            draw_logo(ui, 19.0);
+            ui.label(RichText::new("LLM Maxxer").font(semibold(14.0)).color(TEXT));
             if m.cancelled {
                 pill(ui, "STOPPED", RUST, RUST_SOFT);
             }
@@ -107,7 +107,7 @@ impl LmxApp {
             if let Some(st) = &m.stats {
                 ui.label(mono(format!("{:.1} tok/s · {} tok", st.decode_tok_s, st.generated_tokens), TEXT_DIM));
             } else if live && self.live_tok_s > 0.0 {
-                ui.label(mono(format!("streaming · {:.1} tok/s · {} tok", self.live_tok_s, self.live_tok_count), LIME));
+                ui.label(mono(format!("streaming · {:.1} tok/s · {} tok", self.live_tok_s, self.live_tok_count), ACCENT));
             }
             if !live && !m.content.is_empty() {
                 let tag = format!("msg-{idx}");
@@ -150,7 +150,7 @@ impl LmxApp {
 
         if live && self.messages[idx].content.is_empty() && self.messages[idx].reasoning.is_empty() {
             ui.horizontal(|ui| {
-                spinner(ui, 14.0, LIME);
+                spinner(ui, 14.0, ACCENT);
                 ui.label(RichText::new("Prefilling…").font(body_font(13.0)).color(TEXT_SEC));
             });
         }
@@ -226,61 +226,65 @@ impl LmxApp {
     }
 
     fn ui_welcome(&mut self, ui: &mut egui::Ui) {
+        let height = ui.available_height();
         egui::ScrollArea::vertical().id_salt("welcome").auto_shrink([false, false]).show(ui, |ui| {
-            column(ui, 720.0, |ui| {
-                ui.add_space(((ui.ctx().screen_rect().height() - 640.0) * 0.4).max(20.0));
-                ui.vertical_centered(|ui| {
-                    draw_logo(ui, 52.0);
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Run big models on tiny RAM.").font(semibold(26.0)).color(TEXT));
-                    let sub = "Native Blackwell PTX engine · Unbuffered Direct-NVMe streaming · Zero Electron";
-                    ui.label(RichText::new(sub).font(body_font(13.0)).color(TEXT_SEC));
-                });
-                ui.add_space(30.0);
-                if self.loaded.is_some() {
+            column(ui, COLUMN, |ui| {
+                let ready = self.loaded.is_some();
+                let count = if ready { 3 } else { self.discovered.len().clamp(1, 5) };
+                let room = height - 224.0 - count as f32 * 74.0;
+                ui.add_space((room * 0.35).clamp(8.0, 92.0));
+                welcome_heading(ui, ready);
+                ui.add_space(18.0);
+                if ready {
                     self.ui_suggested_prompts(ui);
                 } else {
                     self.ui_quick_load(ui);
                 }
+                ui.add_space(16.0);
             });
         });
     }
 
     fn ui_suggested_prompts(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "Suggested prompts");
+        section_title(ui, "Try a prompt");
         ui.add_space(4.0);
-        let prompts = [
-            "What is the capital of France?",
-            "Explain Mixture-of-Experts routing in 3 concise bullets.",
-            "Write a short Rust function checking if a number is prime.",
-        ];
-        for text in prompts {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
-            let hot = resp.hovered();
-            ui.painter().rect_filled(rect, CornerRadius::same(10), if hot { SURFACE_HI } else { SURFACE });
-            let pos = egui::pos2(rect.min.x + 16.0, rect.center().y);
-            ui.painter().text(pos, egui::Align2::LEFT_CENTER, text, body_font(13.5), if hot { LIME } else { TEXT });
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.submit_prompt(text.into());
+        for (title, icon, prompt) in [
+            ("Explain", Icon::Models, "Explain how a mixture of experts chooses which experts to use."),
+            ("Code", Icon::Code, "Write a Rust function to find duplicate files in a folder."),
+            ("Plan", Icon::Edit, "Plan a weekend project I can build with a local language model."),
+        ] {
+            if launch_row(ui, icon, title, prompt, "Send", !self.loading).on_hover_text(prompt).clicked() {
+                self.submit_prompt(prompt.into());
             }
         }
     }
 
     fn ui_quick_load(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "Quick load");
-        ui.add_space(4.0);
+        bar(ui, 28.0, |ui| {
+            section_title(ui, "Local models");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if text_button(ui, "View library", ACCENT).clicked() {
+                    self.tab = Tab::Models;
+                }
+            });
+        });
         if self.discovered.is_empty() {
             surface_card().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let msg = if self.scanning { "Looking for models on this computer…" } else { "No GGUF models found on this computer." };
-                    ui.label(RichText::new(msg).font(body_font(13.0)).color(TEXT_SEC));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary_button(ui, "Open GGUF", 104.0).clicked() {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(10.0);
+                    if self.scanning {
+                        spinner(ui, 18.0, ACCENT);
+                        ui.label(RichText::new("Looking for local models…").color(TEXT_SEC));
+                    } else {
+                        ui.label(RichText::new("No GGUF files found").font(semibold(16.0)).color(TEXT));
+                        if icon_action_button(ui, Icon::Folder, "Open GGUF", ACCENT, ACCENT_INK, 132.0).clicked() {
                             if let Some(path) = self.browse_gguf() {
                                 self.load_model(path);
                             }
                         }
-                    });
+                    }
+                    ui.add_space(10.0);
                 });
             });
             return;
@@ -289,26 +293,16 @@ impl LmxApp {
         for m in self.discovered.iter().take(5) {
             let auto = self.reports.get(&m.path).filter(|_| !self.ctx_user_override);
             let ctx_len = auto.map_or(self.max_ctx, |r| r.recommended_ctx_for(self.kv_quant));
-            surface_card().inner_margin(Margin::symmetric(16, 11)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.label(RichText::new(truncate_chars(&m.display_name, 52)).font(semibold(13.8)).color(TEXT));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new(format_bytes(m.size_bytes)).font(mono_font(11.0)).color(CYAN));
-                            let rest = format!("· {} ctx · {}", format_ctx(ctx_len), m.source);
-                            ui.label(RichText::new(rest).font(body_font(11.0)).color(TEXT_DIM));
-                        });
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled_ui(!self.loading, |ui| primary_button(ui, "Load", 68.0)).inner.clicked() {
-                            load = Some(m.path.clone());
-                        }
-                    });
-                });
-            });
-            ui.add_space(2.0);
+            let mut detail = format!("{}   ·   {} context", format_bytes(m.size_bytes), format_ctx(ctx_len));
+            if ui.available_width() > 460.0 {
+                detail.push_str(&format!("   ·   {}", m.source));
+            }
+            let pending = self.loading && self.selected_path.as_ref() == Some(&m.path);
+            let action = if pending { "Loading…" } else { "Load" };
+            if launch_row(ui, Icon::Models, &m.display_name, &detail, action, !self.loading)
+                .on_hover_text(m.path.display().to_string()).clicked() {
+                load = Some(m.path.clone());
+            }
         }
         if let Some(path) = load {
             self.load_model(path);
@@ -327,13 +321,14 @@ impl LmxApp {
             .show(ctx, |ui| {
                 column(ui, COLUMN, |ui| {
                     let id = egui::Id::new("main_composer");
+                    let hint = if self.loaded.is_some() { "Message your model…" } else { "Write a message…" };
                     let focused = ui.memory(|m| m.has_focus(id));
                     // Taken before the text box sees it, so Enter sends and Shift+Enter adds a line.
                     let mut submit =
                         focused && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                     egui::Frame::new()
                         .fill(SURFACE)
-                        .stroke(egui::Stroke::new(1.0_f32, if focused { LIME_BORDER } else { BORDER }))
+                        .stroke(egui::Stroke::new(1.0_f32, if focused { ACCENT_BORDER } else { BORDER_HI }))
                         .corner_radius(CornerRadius::same(16))
                         .inner_margin(Margin { left: 16, right: 11, top: 11, bottom: 10 })
                         .show(ui, |ui| {
@@ -342,8 +337,8 @@ impl LmxApp {
                                     egui::TextEdit::multiline(&mut self.composer)
                                         .id(id)
                                         .frame(false)
-                                        .font(body_font(14.0))
-                                        .hint_text(RichText::new("Message your local model…").color(TEXT_DIM))
+                                        .font(body_font(15.5))
+                                        .hint_text(RichText::new(hint).color(TEXT_DIM))
                                         .margin(Margin::ZERO)
                                         .desired_rows(2)
                                         .desired_width(f32::INFINITY),
@@ -363,12 +358,24 @@ impl LmxApp {
     /// Setup summary on the left, buttons on the right. Returns true when Send was clicked.
     fn ui_composer_actions(&mut self, ui: &mut egui::Ui) -> bool {
         let meta = if let Some(i) = &self.loaded {
-            let mode = if self.temperature <= 1e-6 && self.repeat_penalty <= 1.0 { "greedy" } else { "sampled" };
+            let mode = if self.temperature <= 1e-6 { "greedy" } else { "sampled" };
             format!("{} · {} ctx · {} · {mode}", i.arch, format_ctx(i.max_ctx), i.kv_quant.label())
+        } else if ui.available_width() < 370.0 {
+            "Enter to send".into()
         } else {
-            "Enter to send · Shift+Enter for a new line".to_string()
+            "Enter to send    ·    Shift + Enter for a new line".into()
         };
-        ui.label(RichText::new(meta).font(mono_font(10.8)).color(TEXT_DIM));
+        let narrow = ui.available_width() < 380.0;
+        let meta_w = (ui.available_width() - if self.messages.is_empty() || self.generating {
+            106.0
+        } else if narrow {
+            146.0
+        } else {
+            208.0
+        }).max(30.0);
+        ui.allocate_ui(Vec2::new(meta_w, 20.0), |ui| {
+            ui.add(egui::Label::new(RichText::new(meta).font(body_font(12.0)).color(TEXT_DIM)).truncate());
+        });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if self.generating {
                 if icon_action_button(ui, Icon::Stop, "Stop", RED, Color32::WHITE, 82.0).clicked() {
@@ -376,14 +383,79 @@ impl LmxApp {
                 }
                 return false;
             }
-            let send = icon_action_button(ui, Icon::Send, "Send", LIME, LIME_INK, 82.0).clicked();
-            if !self.messages.is_empty() && ghost_button(ui, "Export .md").on_hover_text("Save this chat as Markdown").clicked() {
-                self.export_active_chat_md();
+            let enabled = !self.composer.trim().is_empty();
+            let send = ui.add_enabled_ui(enabled, |ui| icon_action_button(ui, Icon::Send, "Send", ACCENT, ACCENT_INK, 86.0)).inner.clicked();
+            if !self.messages.is_empty() {
+                let export = if narrow { icon_button(ui, Icon::Save, 30.0, false) } else { ghost_button(ui, "Export .md") };
+                if export.on_hover_text("Save this chat as Markdown").clicked() {
+                    self.export_active_chat_md();
+                }
             }
             send
         })
         .inner
     }
+}
+
+/// An egui-only header. Lines taper into the canvas on both sides of the wave.
+fn welcome_heading(ui: &mut egui::Ui, ready: bool) {
+    let h = if ui.available_width() < 410.0 { 82.0 } else { 132.0 };
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let p = ui.painter_at(r);
+    let compact = r.width() < 525.0;
+    let (title, detail) = if ready {
+        ("New conversation", "Send a message or try a prompt below.")
+    } else {
+        ("Start a conversation", "Load a local model to start chatting.")
+    };
+    let title = p.layout_no_wrap(title.into(), semibold(if compact { 25.0 } else { 32.0 }), TEXT);
+    let detail = p.layout_no_wrap(detail.into(), body_font(if compact { 13.0 } else { 15.0 }), TEXT_SEC);
+    let x0 = r.left() + title.size().x.max(detail.size().x) + 36.0;
+    let width = r.right() - x0;
+    p.galley(r.left_center() - Vec2::Y * if compact { 29.0 } else { 37.0 }, title, TEXT);
+    p.galley(r.left_center() + Vec2::Y * 12.0, detail, TEXT_SEC);
+    if width < 100.0 { return; }
+    for layer in 0..27 {
+        let t = layer as f32 / 26.0;
+        let color = Color32::from_rgb((89.0 + 40.0 * t) as u8, (230.0 - 82.0 * t) as u8, (194.0 + 61.0 * t) as u8);
+        let points = (0..=88).map(|i| {
+            let x = i as f32 / 88.0;
+            let envelope = (x * std::f32::consts::PI).sin();
+            let y = (x * 9.0 + t * 2.6).sin() * 35.0 + (t - 0.5) * 38.0 + (x * 13.0 - t * 1.6).cos() * 12.0;
+            egui::pos2(x0 + x * width, r.center().y + envelope * y)
+        }).collect();
+        let alpha = if layer % 6 == 0 { 0.93 } else { 0.48 };
+        p.add(egui::Shape::line(points, egui::Stroke::new(1.1_f32, color.gamma_multiply(alpha))));
+    }
+}
+
+fn launch_row(ui: &mut egui::Ui, icon: Icon, title: &str, detail: &str, action: &str, enabled: bool) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 70.0), sense);
+    let hot = enabled && (response.hovered() || response.has_focus());
+    let p = ui.painter();
+    let (bg, line) = if hot { (SURFACE_HI, ACCENT_BORDER) } else { (SURFACE, BORDER) };
+    p.rect(r, 12, bg, egui::Stroke::new(1.0_f32, line), egui::StrokeKind::Inside);
+    let y = r.center().y;
+    let compact = r.width() < 410.0;
+    let mut x = r.left() + 15.0;
+    if !compact {
+        let center = egui::pos2(x + 19.0, y);
+        p.rect_filled(Rect::from_center_size(center, Vec2::splat(38.0)), 10, if hot { ACCENT_SOFT } else { CYAN_SOFT });
+        paint_icon(p, Rect::from_center_size(center, Vec2::splat(21.0)), icon, if hot { ACCENT } else { CYAN });
+        x += 52.0;
+    }
+    let button = Rect::from_center_size(egui::pos2(r.right() - 54.0, y), Vec2::new(78.0, 32.0));
+    p.rect(button, 8, if hot { ACCENT } else { SURFACE_HI }, egui::Stroke::new(1.0_f32, if hot { ACCENT } else { BORDER_HI }), egui::StrokeKind::Inside);
+    p.text(button.center(), egui::Align2::CENTER_CENTER, action, semibold(13.0), if hot { ACCENT_INK } else { TEXT });
+    let w = (button.left() - x - 10.0).max(1.0);
+    for (text, font, color, dy) in [(title, semibold(15.0), TEXT, -11.0), (detail, body_font(12.8), TEXT_SEC, 11.0)] {
+        let mut job = LayoutJob::simple_singleline(text.into(), font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(w);
+        let g = p.layout_job(job);
+        p.galley(egui::pos2(x, y + dy - g.size().y * 0.5), g, color);
+    }
+    if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
 
 /// One-line message with optional actions. Returns true when dismissed.
@@ -428,7 +500,7 @@ fn code_card(ui: &mut egui::Ui, code: &CodeBlock, job: &LayoutJob, live: bool, c
                             return;
                         }
                         canvas = text_button(ui, "Canvas", CYAN).on_hover_text("Open in Canvas to edit or save").clicked();
-                        copy = text_button(ui, if copied { "Copied" } else { "Copy" }, if copied { LIME } else { TEXT_SEC }).clicked();
+                        copy = text_button(ui, if copied { "Copied" } else { "Copy" }, if copied { ACCENT } else { TEXT_SEC }).clicked();
                     });
                 });
             });

@@ -33,7 +33,17 @@ pub(crate) fn choose_max_batch(free_vram: u64, per_tok_bytes: usize, hi_thresh_m
     }
 }
 
-pub(crate) const MAX_VERIFY_TOKENS: usize = 8;
+pub(crate) const MAX_VERIFY_TOKENS: usize = 32;
+
+/// Grow the verification batch only when the trunk already fits. Leave room
+/// for graph capture and avoid trading a resident layer for speculative logits.
+pub(crate) fn verify_capacity(spare: u64, vocab: usize, batch: usize, resident: bool) -> usize {
+    let room = spare.saturating_sub(128 * 1024 * 1024);
+    let limit = if resident { MAX_VERIFY_TOKENS } else { 8 };
+    [32, 16, 8, 4, 2].into_iter().find(|&n| {
+        n <= limit && n <= batch && (vocab as u64).saturating_mul(4 * n as u64) <= room
+    }).unwrap_or(1)
+}
 
 pub struct GpuWeight<'a> {
     pub buf: WeightBuf<'a>,
@@ -299,9 +309,9 @@ impl<'a> DenseRunner<'a> {
         if (per_tok * max_batch) as u64 + fixed_scratch > scratch_budget {
             return Err(format!("dense KV/scratch/workingset exceeds the {vram_budget_bytes}-byte VRAM budget"));
         }
-        let batch_logits_bytes = (MAX_VERIFY_TOKENS * cfg.vocab * 4) as u64;
-        let logits_batch = if scratch_budget > (per_tok * max_batch) as u64 + fixed_scratch + batch_logits_bytes + 128 * 1024 * 1024 { Some(ctx.alloc(MAX_VERIFY_TOKENS * cfg.vocab * 4)?) } else { None };
-        let max_verify = if logits_batch.is_some() { MAX_VERIFY_TOKENS.min(max_batch) } else { 1 };
+        let spare = scratch_budget - (per_tok * max_batch) as u64 - fixed_scratch;
+        let max_verify = crate::dense::verify_capacity(spare, cfg.vocab, max_batch, weights.total_bytes() <= available);
+        let logits_batch = if max_verify > 1 { Some(ctx.alloc(max_verify * cfg.vocab * 4)?) } else { None };
 
         // Allocate every fixed scratch/host buffer before placement so actual free VRAM and RSS
         // include them. Full-VRAM mode keeps the existing graph and batched paths.
@@ -762,6 +772,9 @@ impl<'a> DenseRunner<'a> {
     }
 
     pub fn argmax_batch_gpu(&self, count: usize) -> Result<Vec<u32>, String> {
+        if count > self.max_verify {
+            return Err(format!("argmax batch {count} exceeds capacity {}", self.max_verify));
+        }
         let lb = self.logits_batch.as_ref().ok_or("logits_batch not allocated")?;
         self.kernels.argmax_batch_f32(self.argmax_batch_out.ptr, lb.ptr, self.cfg.vocab, count)?;
         let mut raw = vec![0u8; count * 4];
@@ -788,6 +801,16 @@ impl<'a> DenseRunner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_respects_batch_capacity_and_spill_headroom() {
+        let mib = 1024 * 1024;
+        assert_eq!(verify_capacity(128 * mib, 131072, 64, true), 1);
+        assert_eq!(verify_capacity(132 * mib, 131072, 64, true), 8);
+        assert_eq!(verify_capacity(160 * mib, 131072, 64, true), 32);
+        assert_eq!(verify_capacity(160 * mib, 131072, 16, true), 16);
+        assert_eq!(verify_capacity(160 * mib, 131072, 64, false), 8);
+    }
 
     fn f32_tensor(elems: usize) -> TensorInfo {
         TensorInfo { name: "norm".into(), dims: vec![elems], raw_type: QuantType::F32 as u32, quant: Some(QuantType::F32), shard_idx: 0, file_offset: 0, byte_len: (elems * 4) as u64 }

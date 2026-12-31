@@ -215,9 +215,9 @@ impl<'a> MuseGlimmerRunner<'a> {
         if (per_tok * max_batch) as u64 + fixed_scratch > scratch_budget {
             return Err(format!("Muse KV/scratch/working set exceeds the {vram_budget_bytes}-byte VRAM budget"));
         }
-        let batch_logits_bytes = (MAX_VERIFY_TOKENS * cfg.vocab * 4) as u64;
-        let logits_batch = if scratch_budget > (per_tok * max_batch) as u64 + fixed_scratch + batch_logits_bytes + 128 * 1024 * 1024 { Some(ctx.alloc(MAX_VERIFY_TOKENS * cfg.vocab * 4)?) } else { None };
-        let max_verify = if logits_batch.is_some() { MAX_VERIFY_TOKENS.min(max_batch) } else { 1 };
+        let spare = scratch_budget - (per_tok * max_batch) as u64 - fixed_scratch;
+        let max_verify = crate::dense::verify_capacity(spare, cfg.vocab, max_batch, weights.total_bytes() <= available);
+        let logits_batch = if max_verify > 1 { Some(ctx.alloc(max_verify * cfg.vocab * 4)?) } else { None };
         let ff_hid_elems = if any_wdown_slow { max_batch * cfg.n_ff } else { cfg.n_ff };
 
         let x = ctx.alloc(max_batch * cfg.n_embd * 4)?;
@@ -859,6 +859,9 @@ impl<'a> MuseGlimmerRunner<'a> {
     }
 
     pub fn argmax_batch_gpu(&self, count: usize) -> Result<Vec<u32>, String> {
+        if count > self.max_verify {
+            return Err(format!("argmax batch {count} exceeds capacity {}", self.max_verify));
+        }
         let lb = self.logits_batch.as_ref().ok_or("logits_batch not allocated")?;
         self.kernels.argmax_batch_f32(self.argmax_batch_out.ptr, lb.ptr, self.cfg.vocab, count)?;
         let mut raw = vec![0u8; count * 4];

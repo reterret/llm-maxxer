@@ -228,7 +228,7 @@ impl<'a> Engine<'a> {
     }
 
     /// True when K/V rows are addressed purely by position, so any prefix can be kept as is.
-    /// Nemo and Qwen4 also carry recurrent state that cannot be rewound to an earlier token.
+    /// Recurrent runners may only continue from the exact end of their saved state.
     fn kv_is_positional(&self) -> bool {
         matches!(self.runner, Runner::Dense(_) | Runner::MuseGlimmer(_) | Runner::GenericMoe(_))
     }
@@ -249,7 +249,7 @@ impl<'a> Engine<'a> {
         let reused = if self.kv_is_positional() {
             reusable_prefix(&kv, prompt_tokens)
         } else {
-            0
+            recurrent_prefix(&kv, prompt_tokens)
         };
         kv.truncate(reused);
         if reused == 0 {
@@ -267,6 +267,7 @@ impl<'a> Engine<'a> {
             Runner::BailingMoe3(b) => b.reset_weight_stats(),
         }
         let mut sampler = Sampler::new(sampler_cfg.clone());
+        let mut logits = Vec::new();
         let greedy = sampler_cfg.temperature <= 1e-6;
         let mut history = prompt_tokens.to_vec();
 
@@ -295,12 +296,12 @@ impl<'a> Engine<'a> {
                 }
             }
             Runner::Nemo(n) => {
-                for (i, &tok) in prompt_tokens.iter().enumerate() {
+                for (i, &tok) in prompt_tokens.iter().enumerate().skip(reused) {
                     n.step(tok, i, i + 1 == p_len)?;
                 }
             }
             Runner::Qwen4(q) => {
-                for (i, &tok) in prompt_tokens.iter().enumerate() {
+                for (i, &tok) in prompt_tokens.iter().enumerate().skip(reused) {
                     q.step(tok, i, i + 1 == p_len)?;
                 }
             }
@@ -310,7 +311,7 @@ impl<'a> Engine<'a> {
                 }
             }
             Runner::BailingMoe3(b) => {
-                for (i, &tok) in prompt_tokens.iter().enumerate() {
+                for (i, &tok) in prompt_tokens.iter().enumerate().skip(reused) {
                     b.step(tok, i, i + 1 == p_len)?;
                 }
             }
@@ -319,8 +320,8 @@ impl<'a> Engine<'a> {
         kv.extend_from_slice(&prompt_tokens[reused..]);
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
-        let mut next_tok = self.pick_next(greedy, sampler_cfg.repeat_penalty, &mut sampler, &history)?;
-        let mut generated = Vec::with_capacity(n_predict);
+        let mut next_tok = self.pick_next(greedy, sampler_cfg.repeat_penalty, &mut sampler, &history, &mut logits)?;
+        let mut generated = 0usize;
         let mut text_out = String::new();
         let mut spec_drafted = 0u64;
         let mut spec_accepted = 0u64;
@@ -337,25 +338,25 @@ impl<'a> Engine<'a> {
             && self.opts.speculative
             && max_verify > 1
             && n_predict > 4;
-        // Start at capacity; shrink after rejections and restore full width after a clean acceptance.
+        // Probe with a short draft, then widen on clean matches.
         let max_draft = max_verify.saturating_sub(1);
-        let mut pld_draft_cap = max_draft;
+        let mut pld_draft_cap = max_draft.min(7);
         let mut pld_zero_streak = 0usize;
 
         let t_decode = Instant::now();
         let mut stop_gen = false;
-        while generated.len() < n_predict && !stop_gen {
+        while generated < n_predict && !stop_gen {
             if self.tokenizer.is_stop(next_tok) {
                 break;
             }
-            generated.push(next_tok);
+            generated += 1;
             history.push(next_tok);
             let piece = self.tokenizer.decode_token(next_tok);
             text_out.push_str(&piece);
             if !on_token(&piece, next_tok) {
                 break;
             }
-            if generated.len() >= n_predict || pos >= self.opts.max_ctx {
+            if generated >= n_predict || pos >= self.opts.max_ctx {
                 break;
             }
 
@@ -363,7 +364,7 @@ impl<'a> Engine<'a> {
             // reductions can differ in floating point, so accepted output is not guaranteed bit-exact.
             if pld_enabled {
                 let max_k = pld_draft_cap
-                    .min(n_predict - generated.len())
+                    .min(n_predict - generated)
                     .min(self.opts.max_ctx.saturating_sub(pos + 1));
                 if max_k >= 1 {
                     if let Some(draft) = prompt_lookup_draft(&history, max_k) {
@@ -390,7 +391,7 @@ impl<'a> Engine<'a> {
                                 stop_gen = true;
                                 break;
                             }
-                            generated.push(tok_ok);
+                            generated += 1;
                             history.push(tok_ok);
                             let pc = self.tokenizer.decode_token(tok_ok);
                             text_out.push_str(&pc);
@@ -400,7 +401,7 @@ impl<'a> Engine<'a> {
                             }
                             accepted += 1;
                             spec_accepted += 1;
-                            if generated.len() >= n_predict {
+                            if generated >= n_predict {
                                 stop_gen = true;
                                 break;
                             }
@@ -411,9 +412,9 @@ impl<'a> Engine<'a> {
                             pld_zero_streak = 0;
                         }
                         if accepted == k_len {
-                            pld_draft_cap = max_draft;
+                            pld_draft_cap = (pld_draft_cap * 2 + 1).min(max_draft);
                         } else {
-                            pld_draft_cap = accepted.max(1).min(k_len);
+                            pld_draft_cap = accepted.max(3).min(max_draft);
                         }
                         if pld_zero_streak >= 2 {
                             pld_enabled = false;
@@ -441,7 +442,7 @@ impl<'a> Engine<'a> {
             }
             kv.push(next_tok);
             pos += 1;
-            next_tok = self.pick_next(greedy, sampler_cfg.repeat_penalty, &mut sampler, &history)?;
+            next_tok = self.pick_next(greedy, sampler_cfg.repeat_penalty, &mut sampler, &history, &mut logits)?;
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         self.kv_tokens = kv;
@@ -507,7 +508,7 @@ impl<'a> Engine<'a> {
             sm: format!("sm_{}{}", self.ctx.info.sm_major, self.ctx.info.sm_minor),
             prompt_tokens: prompt_tokens.len(),
             reused_tokens: reused,
-            generated_tokens: generated.len(),
+            generated_tokens: generated,
             prefill_ms,
             decode_ms,
             prefill_tok_s: if prefill_ms > 0.0 {
@@ -515,8 +516,8 @@ impl<'a> Engine<'a> {
             } else {
                 0.0
             },
-            decode_tok_s: if decode_ms > 0.0 && generated.len() > 1 {
-                ((generated.len() - 1) as f64) / (decode_ms / 1000.0)
+            decode_tok_s: if decode_ms > 0.0 && generated > 1 {
+                ((generated - 1) as f64) / (decode_ms / 1000.0)
             } else {
                 0.0
             },
@@ -551,6 +552,7 @@ impl<'a> Engine<'a> {
         repeat_penalty: f32,
         sampler: &mut Sampler,
         history: &[u32],
+        scratch: &mut Vec<f32>,
     ) -> Result<u32, String> {
         if greedy {
             if repeat_penalty > 1.0 && !history.is_empty() {
@@ -565,26 +567,30 @@ impl<'a> Engine<'a> {
                 Runner::BailingMoe3(b) => b.argmax_gpu(),
             };
         }
-        let mut logits = match &self.runner {
-            Runner::Dense(d) => d.download_logits()?,
-            Runner::MuseGlimmer(m) => m.download_logits()?,
-            Runner::Nemo(n) => n.download_logits()?,
-            Runner::Qwen4(q) => q.download_logits()?,
-            Runner::GenericMoe(m) => m.download_logits()?,
-            Runner::BailingMoe3(b) => b.download_logits()?,
+        let (logits, vocab) = self.logits_info();
+        scratch.resize(vocab, 0.0);
+        // f32 accepts every bit pattern. The exclusive byte view ends before sampling.
+        let byte_len = std::mem::size_of_val(scratch.as_slice());
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<u8>(), byte_len)
         };
-        Ok(sampler.sample(&mut logits, history))
+        self.ctx.download_sync(dst, logits)?;
+        Ok(sampler.sample(scratch, history))
     }
 
-    fn apply_repeat_penalty_gpu(&self, history: &[u32], penalty: f32) -> Result<(), String> {
-        let (logits, vocab) = match &self.runner {
+    fn logits_info(&self) -> (lmx_cuda::driver::CuDevicePtr, usize) {
+        match &self.runner {
             Runner::Dense(d) => d.logits_info(),
             Runner::MuseGlimmer(m) => m.logits_info(),
             Runner::Nemo(n) => n.logits_info(),
             Runner::Qwen4(q) => q.logits_info(),
             Runner::GenericMoe(m) => m.logits_info(),
             Runner::BailingMoe3(b) => b.logits_info(),
-        };
+        }
+    }
+
+    fn apply_repeat_penalty_gpu(&self, history: &[u32], penalty: f32) -> Result<(), String> {
+        let (logits, vocab) = self.logits_info();
         let (pairs, count) = repeat_penalty_pairs(history, vocab);
         if count == 0 {
             return Ok(());
@@ -599,6 +605,12 @@ impl<'a> Engine<'a> {
     }
 }
 
+// No rewinding recurrent state. A strict extension leaves at least one
+// uncached position whose forward pass will produce fresh logits.
+fn recurrent_prefix(cached: &[u32], prompt: &[u32]) -> usize {
+    if prompt.len() > cached.len() && prompt.starts_with(cached) { cached.len() } else { 0 }
+}
+
 /// How many leading K/V rows in `cached` can serve `prompt`. Always leaves at least one prompt token
 /// to run, because its logits pick the first generated token.
 fn reusable_prefix(cached: &[u32], prompt: &[u32]) -> usize {
@@ -609,40 +621,58 @@ fn reusable_prefix(cached: &[u32], prompt: &[u32]) -> usize {
         .count()
 }
 
-/// Zero-VRAM n-gram Prompt Lookup Drafting (longest match n=4..3 in trailing history window).
+/// Look back up to 4096 tokens. Resolve ambiguous short matches using up
+/// to 32 preceding tokens, preferring the newest occurrence on ties.
 fn prompt_lookup_draft(history: &[u32], max_k: usize) -> Option<Vec<u32>> {
-    let len = history.len();
-    if max_k == 0 || len < 4 {
+    let window = &history[history.len().saturating_sub(4096)..];
+    let len = window.len();
+    if max_k == 0 || len < 6 {
         return None;
     }
-    let search_start = len.saturating_sub(4096);
-    for n in [4usize, 3usize] {
-        if len <= n {
-            continue;
+    let mut best = 2;
+    let mut start = 0;
+    for end in (3..=len - 3).rev() {
+        if end <= best { break; }
+        if window[end - 3..end] != window[len - 3..] { continue; }
+        let mut n = 3;
+        while n < end.min(32) && window[end - n - 1] == window[len - n - 1] {
+            n += 1;
         }
-        let needle = &history[len - n..len];
-        let limit = len - n;
-        if limit <= search_start {
-            continue;
-        }
-        let mut i = limit;
-        while i > search_start {
-            i -= 1;
-            if i + n <= limit && &history[i..i + n] == needle {
-                let start = i + n;
-                let take = max_k.min(len - start);
-                if take >= 1 {
-                    return Some(history[start..start + take].to_vec());
-                }
-            }
+        if n > best {
+            best = n;
+            start = end;
+            if best == 32 { break; }
         }
     }
-    None
+    if start == 0 { return None; }
+    // Only cycle when the matched suffix spans at least a full period.
+    // Every proposed token still requires model verification.
+    let suffix = &window[start..];
+    let take = if best >= suffix.len() { max_k } else { max_k.min(suffix.len()) };
+    Some(suffix.iter().copied().cycle().take(take).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drafts_use_longer_context_and_respect_token_limits() {
+        let h = [0, 1, 2, 3, 4, 8, 9, 1, 2, 3, 4, 7, 0, 1, 2, 3, 4];
+        assert_eq!(prompt_lookup_draft(&h, 2), Some(vec![8, 9]));
+        assert_eq!(prompt_lookup_draft(&h, 0), None);
+        assert_eq!(prompt_lookup_draft(&[1, 2, 3, 1, 2, 3], 5), Some(vec![1, 2, 3, 1, 2]));
+        assert_eq!(prompt_lookup_draft(&[1, 2, 3, 4, 1, 2], 4), None);
+    }
+
+    #[test]
+    fn recurrent_state_requires_an_exact_extension() {
+        let saved = [1, 2, 3];
+        assert_eq!(recurrent_prefix(&saved, &[1, 2, 3, 9]), 3);
+        for prompt in [&[1, 2, 4, 9][..], &[1, 2], &saved, &[]] {
+            assert_eq!(recurrent_prefix(&saved, prompt), 0);
+        }
+    }
 
     #[test]
     fn reuses_only_the_shared_prefix() {

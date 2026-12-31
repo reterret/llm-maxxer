@@ -34,13 +34,12 @@ pub fn column<R>(ui: &mut egui::Ui, max_w: f32, add: impl FnOnce(&mut egui::Ui) 
 
 /// Page title and description on the left, actions on the right.
 pub fn page_header(ui: &mut egui::Ui, title: &str, sub: &str, actions: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title).font(semibold(22.0)).color(TEXT));
-            ui.label(RichText::new(sub).font(body_font(13.0)).color(TEXT_SEC));
-        });
+    ui.add_space(18.0);
+    bar(ui, 36.0, |ui| {
+        ui.label(RichText::new(title).font(semibold(25.0)).color(TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
     });
+    ui.label(RichText::new(sub).font(body_font(14.0)).color(TEXT_SEC));
     ui.add_space(16.0);
 }
 
@@ -71,7 +70,7 @@ pub fn stat_cell(ui: &mut egui::Ui, label: &str, value: &str) {
 /// Little free VRAM makes Windows page GPU memory, unless the model manages its own pool.
 pub fn vram_color(free_mb: f64, pooled: bool) -> Color32 {
     match free_mb {
-        f if pooled || f >= 500.0 => LIME,
+        f if pooled || f >= 500.0 => ACCENT,
         f if f >= 250.0 => CYAN,
         _ => RUST,
     }

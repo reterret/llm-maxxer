@@ -76,7 +76,7 @@
 
 use crate::dense::{register_tensor_to_gpu, GpuWeight};
 use crate::weight_stream::{
-    ram_headroom_bytes, try_available_vram, HostWeight, PackKey, PlacementReport, WeightBuf,
+    ram_headroom_bytes, HostWeight, PackKey, PlacementReport, WeightBuf,
     WeightStore, WeightStreamStats, HOST_READ_ELEMS,
 };
 use lmx_core::math::route_topk_group_limited;
@@ -1602,17 +1602,11 @@ impl<'a> BailingMoe3Runner<'a> {
             host_usize_vec(pooled_blocks, "Ling CSA sort-order host scratch")?;
         let idx_mask_host = host_f32_vec(cfg.max_ctx, "Ling CSA mask host scratch")?;
 
-        // Reserve the trunk working buffer before the expert arena can consume VRAM. Fixed
-        // state/scratch is already allocated and therefore already reflected in available_vram.
-        let expert_demand = (total_moe_experts as u64)
-            .checked_mul(slot_bytes.max(256) as u64)
-            .ok_or_else(|| "Ling routed-expert VRAM demand overflow".to_string())?;
-        let trunk_streaming =
-            weights.reserve_working_with_demand(vram_budget_bytes, expert_demand)?;
-        let mut avail = try_available_vram(ctx, vram_budget_bytes)?;
-        if !trunk_streaming {
-            avail = avail.saturating_sub(weights.total_bytes());
-        }
+        let avail = if total_moe_experts == 0 {
+            0
+        } else {
+            weights.expert_budget(vram_budget_bytes, 0, slot_bytes, cfg.n_used)?
+        };
         let vram_slots = if total_moe_experts == 0 {
             0
         } else {
@@ -1736,22 +1730,23 @@ impl<'a> BailingMoe3Runner<'a> {
         for l in &self.layers {
             match l.mixer {
                 Mixer::Kda(ref k) => {
-                    k.conv_state_q.zero()?;
-                    k.conv_state_k.zero()?;
-                    k.conv_state_v.zero()?;
-                    k.ssm_state.zero()?;
+                    k.conv_state_q.zero_async()?;
+                    k.conv_state_k.zero_async()?;
+                    k.conv_state_v.zero_async()?;
+                    k.ssm_state.zero_async()?;
                 }
                 Mixer::Mla(ref m) => {
-                    m.kv_cache.zero()?;
+                    m.kv_cache.zero_async()?;
                     if m.has_indexer {
-                        m.idx_raw_k.zero()?;
-                        m.idx_raw_gate.zero()?;
-                        m.idx_pooled.zero()?;
+                        m.idx_raw_k.zero_async()?;
+                        m.idx_raw_gate.zero_async()?;
+                        m.idx_pooled.zero_async()?;
                     }
                 }
             }
         }
-        Ok(())
+        // All clears share the compute stream. Wait once for the complete reset.
+        self.ctx.sync_compute()
     }
 
     pub fn vram_pool_stats(&self) -> VramPoolStats {

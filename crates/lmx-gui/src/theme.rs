@@ -10,32 +10,32 @@ use eframe::egui::{
 use std::sync::Arc;
 
 // Layered neutral obsidian elevation (zero harsh wireframe white borders)
-pub const SIDEBAR_BG: Color32 = Color32::from_rgb(10, 12, 16);
-pub const CANVAS_BG: Color32 = Color32::from_rgb(14, 17, 23);
-pub const SURFACE: Color32 = Color32::from_rgb(21, 25, 34);
-pub const SURFACE_HI: Color32 = Color32::from_rgb(29, 35, 48);
-pub const SURFACE_IN: Color32 = Color32::from_rgb(15, 19, 26);
+pub const SIDEBAR_BG: Color32 = Color32::from_rgb(16, 19, 25);
+pub const CANVAS_BG: Color32 = Color32::from_rgb(12, 15, 20);
+pub const SURFACE: Color32 = Color32::from_rgb(23, 28, 36);
+pub const SURFACE_HI: Color32 = Color32::from_rgb(33, 40, 51);
+pub const SURFACE_IN: Color32 = Color32::from_rgb(12, 16, 22);
 
-pub const BORDER: Color32 = Color32::from_rgb(35, 41, 54);
-pub const BORDER_HI: Color32 = Color32::from_rgb(53, 62, 82);
+pub const BORDER: Color32 = Color32::from_rgb(39, 46, 57);
+pub const BORDER_HI: Color32 = Color32::from_rgb(60, 72, 86);
 pub const TRACK_BG: Color32 = Color32::from_rgb(34, 40, 52);
 
-pub const TEXT: Color32 = Color32::from_rgb(237, 241, 247);
-pub const TEXT_SEC: Color32 = Color32::from_rgb(154, 164, 181);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(120, 132, 152);
+pub const TEXT: Color32 = Color32::from_rgb(241, 245, 250);
+pub const TEXT_SEC: Color32 = Color32::from_rgb(175, 186, 201);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(137, 152, 173);
 
-pub const LIME: Color32 = Color32::from_rgb(155, 240, 11);
-pub const LIME_SOFT: Color32 = Color32::from_rgb(25, 39, 14);
-pub const LIME_BORDER: Color32 = Color32::from_rgb(66, 108, 18);
-pub const LIME_INK: Color32 = Color32::from_rgb(10, 16, 4);
+pub const ACCENT: Color32 = Color32::from_rgb(95, 227, 196);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(22, 51, 49);
+pub const ACCENT_BORDER: Color32 = Color32::from_rgb(54, 124, 111);
+pub const ACCENT_INK: Color32 = Color32::from_rgb(6, 33, 30);
 
-pub const CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-pub const CYAN_SOFT: Color32 = Color32::from_rgb(14, 34, 48);
+pub const CYAN: Color32 = Color32::from_rgb(119, 183, 251);
+pub const CYAN_SOFT: Color32 = Color32::from_rgb(26, 41, 63);
 
-pub const RUST: Color32 = Color32::from_rgb(251, 113, 56);
+pub const RUST: Color32 = Color32::from_rgb(250, 179, 104);
 pub const RUST_SOFT: Color32 = Color32::from_rgb(44, 24, 16);
 
-pub const VIOLET: Color32 = Color32::from_rgb(168, 122, 255);
+pub const VIOLET: Color32 = Color32::from_rgb(181, 157, 255);
 pub const RED: Color32 = Color32::from_rgb(244, 63, 94);
 pub const RED_SOFT: Color32 = Color32::from_rgb(46, 18, 25);
 
@@ -165,8 +165,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     v.warn_fg_color = RUST;
     v.error_fg_color = RED;
 
-    v.selection.bg_fill = Color32::from_rgb(44, 72, 18);
-    v.selection.stroke = Stroke::new(1.0_f32, LIME);
+    v.selection.bg_fill = ACCENT_BORDER;
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
 
     v.window_stroke = Stroke::new(1.0_f32, BORDER_HI);
     v.window_corner_radius = CornerRadius::same(12);
@@ -202,8 +202,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     // Active
     v.widgets.active.bg_fill = Color32::from_rgb(35, 43, 58);
     v.widgets.active.weak_bg_fill = Color32::from_rgb(35, 43, 58);
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, LIME_BORDER);
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, LIME);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_BORDER);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, ACCENT);
     v.widgets.active.corner_radius = CornerRadius::same(8);
 
     // Open
@@ -234,6 +234,7 @@ pub fn apply_theme(ctx: &egui::Context) {
 pub fn surface_card() -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(16))
 }
@@ -253,8 +254,8 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32, size: f32) {
 
 pub fn primary_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
     let button =
-        egui::Button::new(RichText::new(label).font(semibold(12.8)).color(LIME_INK))
-            .fill(LIME)
+        egui::Button::new(RichText::new(label).font(semibold(12.8)).color(ACCENT_INK))
+            .fill(ACCENT)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(8));
     // Sized through `add_sized` so the label is centred.
@@ -262,7 +263,7 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Respo
 }
 
 pub fn icon_action_button(ui: &mut egui::Ui, icon: Icon, label: &str, fill: Color32, fg: Color32, min_w: f32) -> egui::Response {
-    let text_w = label.len() as f32 * 7.5;
+    let text_w = ui.painter().layout_no_wrap(label.into(), semibold(13.0), fg).size().x;
     let w = min_w.max(text_w + 40.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
     let bg = if resp.hovered() {
@@ -276,10 +277,11 @@ pub fn icon_action_button(ui: &mut egui::Ui, icon: Icon, label: &str, fill: Colo
     };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(8), bg);
-    let ir = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, rect.center().y - 7.0), Vec2::splat(14.0));
+    let x = rect.center().x - (text_w + 21.0) * 0.5;
+    let ir = Rect::from_min_size(Pos2::new(x, rect.center().y - 7.0), Vec2::splat(14.0));
     paint_icon(p, ir, icon, fg);
-    p.text(Pos2::new(rect.min.x + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, label, semibold(12.6), fg);
-    resp
+    p.text(Pos2::new(x + 21.0, rect.center().y), egui::Align2::LEFT_CENTER, label, semibold(13.0), fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Icon and label without an outline; tinted in `accent` while `active`.
@@ -303,7 +305,7 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Res
     let button =
         egui::Button::new(RichText::new(label).font(semibold(12.5)).color(TEXT))
             .fill(SURFACE_HI)
-            .stroke(Stroke::NONE)
+            .stroke(Stroke::new(1.0_f32, BORDER_HI))
             .corner_radius(CornerRadius::same(8));
     // Sized through `add_sized` so the label is centred.
     ui.add_sized(Vec2::new(min_w, 30.0), button)
@@ -421,13 +423,8 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([Pos2::new(c.x - r * 0.15, c.y + r * 0.5), Pos2::new(c.x + r * 0.7, c.y - r * 0.5)], st);
         }
         Icon::Send => {
-            let pts = vec![
-                Pos2::new(c.x - r * 0.85, c.y - r * 0.65),
-                Pos2::new(c.x + r * 0.9, c.y),
-                Pos2::new(c.x - r * 0.85, c.y + r * 0.65),
-                Pos2::new(c.x - r * 0.45, c.y),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+            painter.vline(c.x, c.y - r..=c.y + r, st);
+            painter.add(egui::Shape::line(vec![c + Vec2::new(-r * 0.8, -r * 0.12), c - Vec2::Y * r, c + Vec2::new(r * 0.8, -r * 0.12)], st));
         }
         Icon::Stop => {
             let b = Rect::from_center_size(c, Vec2::splat(r * 1.15));
@@ -476,42 +473,18 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
     }
 }
 
-/// Sleek sidebar navigation row with icon + soft active pill + subtle left indicator bar.
 pub fn nav_row(ui: &mut egui::Ui, icon: Icon, label: &str, active: bool) -> egui::Response {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
-    let bg = if active {
-        SURFACE_HI
-    } else if resp.hovered() {
-        Color32::from_rgb(20, 24, 33)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let fg = if active {
-        TEXT
-    } else if resp.hovered() {
-        Color32::from_rgb(215, 222, 234)
-    } else {
-        TEXT_SEC
-    };
-    let icon_col = if active { LIME } else { fg };
-
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(8), bg);
-    if active {
-        let bar = Rect::from_min_size(Pos2::new(rect.min.x + 2.0, rect.min.y + 8.0), Vec2::new(3.0, rect.height() - 16.0));
-        p.rect_filled(bar, CornerRadius::same(2), LIME);
+    if active || resp.hovered() {
+        p.rect_filled(rect, 8, if active { ACCENT_SOFT } else { SURFACE_HI });
     }
-    let ir = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, rect.center().y - 8.0), Vec2::splat(16.0));
-    paint_icon(p, ir, icon, icon_col);
-    p.text(
-        Pos2::new(rect.min.x + 36.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        if active { semibold(13.2) } else { body_font(13.2) },
-        fg,
-    );
-    resp
+    let fg = if active { ACCENT } else if resp.hovered() { TEXT } else { TEXT_SEC };
+    let center = Pos2::new(rect.left() + 22.0, rect.center().y);
+    paint_icon(p, Rect::from_center_size(center, Vec2::splat(18.0)), icon, fg);
+    p.text(center + Vec2::X * 22.0, egui::Align2::LEFT_CENTER, label,
+        if active { semibold(14.0) } else { body_font(14.0) }, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Square borderless icon button.
@@ -540,12 +513,12 @@ pub fn spinner(ui: &mut egui::Ui, size: f32, color: Color32) {
 
 /// Small capitals heading above a group.
 pub fn section_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text.to_uppercase()).font(semibold(10.5)).color(TEXT_DIM));
+    ui.label(RichText::new(text.to_uppercase()).font(semibold(11.0)).extra_letter_spacing(1.1).color(TEXT_DIM));
 }
 
-/// One track split into equal choices; the chosen one is lime. Returns the index that was clicked.
+/// One track split into equal choices; the chosen one is teal. Returns the index that was clicked.
 pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: Option<usize>, width: f32) -> Option<usize> {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(7), SURFACE_IN);
     let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
@@ -556,10 +529,12 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: Option<usize>, wi
         let resp = ui.interact(r, id.with(i), Sense::click());
         let on = selected == Some(i);
         if on {
-            ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(5), LIME);
+            ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(6), ACCENT_SOFT);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r.shrink(2.0), 6, SURFACE_HI);
         }
-        let fg = if on { LIME_INK } else if resp.hovered() { TEXT } else { TEXT_SEC };
-        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, semibold(11.0), fg);
+        let fg = if on { ACCENT } else if resp.hovered() { TEXT } else { TEXT_SEC };
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, semibold(12.0), fg);
         if resp.clicked() {
             clicked = Some(i);
         }
@@ -578,8 +553,8 @@ pub fn ui_toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Respons
                     *on = !*on;
                 }
                 let t = ui.ctx().animate_bool_responsive(r.id, *on);
-                let track = lerp_color(Color32::from_rgb(42, 49, 63), LIME, t);
-                let knob = lerp_color(Color32::from_rgb(185, 195, 210), LIME_INK, t);
+                let track = lerp_color(Color32::from_rgb(42, 49, 63), ACCENT, t);
+                let knob = lerp_color(Color32::from_rgb(185, 195, 210), ACCENT_INK, t);
                 let p = ui.painter();
                 p.rect_filled(rect, CornerRadius::same(9), track);
                 let cx = rect.min.x + 9.0 + t * (rect.width() - 18.0);
@@ -605,14 +580,14 @@ pub fn ui_slider_f32(
 ) {
     let display = display_fn(*value);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).font(body_font(12.0)).color(TEXT_SEC));
+        ui.label(RichText::new(label).font(body_font(13.0)).color(TEXT_SEC));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(display).font(mono_font(11.5)).color(TEXT));
         });
     });
 
     let w = ui.available_width().max(80.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::click_and_drag());
     let min = *range.start();
     let max = *range.end();
     if resp.dragged() || resp.clicked() {
@@ -627,7 +602,7 @@ pub fn ui_slider_f32(
     }
     let t = ((*value - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
     let p = ui.painter();
-    let track_h = 4.0;
+    let track_h = 3.0;
     let track = Rect::from_min_size(Pos2::new(rect.min.x + 6.0, rect.center().y - track_h * 0.5), Vec2::new(rect.width() - 12.0, track_h));
     p.rect_filled(track, CornerRadius::same(2), TRACK_BG);
     let fill = Rect::from_min_size(track.min, Vec2::new(track.width() * t, track_h));
@@ -637,8 +612,8 @@ pub fn ui_slider_f32(
     if resp.hovered() || resp.dragged() {
         p.circle_filled(Pos2::new(kx, rect.center().y), 11.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40));
     }
-    p.circle_filled(Pos2::new(kx, rect.center().y), rad, Color32::from_rgb(245, 248, 252));
-    p.circle_stroke(Pos2::new(kx, rect.center().y), rad, Stroke::new(1.6_f32, accent));
+    p.circle_filled(Pos2::new(kx, rect.center().y), rad, accent);
+    p.circle_stroke(Pos2::new(kx, rect.center().y), rad, Stroke::new(1.5_f32, SIDEBAR_BG));
 }
 
 pub fn ui_slider_u64(
@@ -678,21 +653,19 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
-/// Crisp vector LLM Maxxer brand mark (3 stacked tiers + lightning thrust).
+// Three slanted strokes share the same geometry in the sidebar and window icon.
+const MARK: [(f32, f32, Color32); 3] = [
+    (0.0, 0.53, CYAN), (0.30, 0.80, ACCENT), (0.60, 0.60, TEXT),
+];
+
 pub fn draw_logo(ui: &mut egui::Ui, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter_at(rect);
-    let s = size / 64.0;
-    let pt = |x: f32, y: f32| Pos2::new(rect.min.x + x * s, rect.min.y + y * s);
-
-    p.rect_filled(rect, CornerRadius::same((14.0 * s) as u8), Color32::from_rgb(16, 20, 28));
-    p.rect_stroke(rect.shrink(1.0), CornerRadius::same((13.0 * s) as u8), Stroke::new(1.8_f32 * s, Color32::from_rgb(120, 205, 16)), StrokeKind::Inside);
-
-    p.add(egui::Shape::convex_polygon(vec![pt(16.0, 19.0), pt(38.0, 19.0), pt(33.0, 27.0), pt(16.0, 27.0)], LIME, Stroke::NONE));
-    p.add(egui::Shape::convex_polygon(vec![pt(16.0, 30.0), pt(48.0, 30.0), pt(44.0, 37.0), pt(16.0, 37.0)], CYAN, Stroke::NONE));
-    p.add(egui::Shape::convex_polygon(vec![pt(16.0, 41.0), pt(44.0, 41.0), pt(39.0, 49.0), pt(16.0, 49.0)], RUST, Stroke::NONE));
-    p.add(egui::Shape::convex_polygon(vec![pt(40.0, 15.0), pt(45.0, 15.0), pt(37.0, 29.0), pt(29.0, 33.0)], Color32::WHITE, Stroke::NONE));
-    p.add(egui::Shape::convex_polygon(vec![pt(39.0, 33.0), pt(48.0, 29.0), pt(32.0, 49.0), pt(34.0, 33.0)], Color32::WHITE, Stroke::NONE));
+    for (x, h, color) in MARK {
+        let base = rect.left_top() + Vec2::new(x, 0.88) * size;
+        let v = Vec2::new(h * 0.33, -h) * size;
+        let w = Vec2::X * (0.21 * size);
+        ui.painter().add(egui::Shape::convex_polygon(vec![base, base + w, base + w + v, base + v], color, Stroke::NONE));
+    }
     resp
 }
 
@@ -723,7 +696,7 @@ pub fn draw_tier_bar(ui: &mut egui::Ui, height: f32, trunk: u64, vram: u64, ram:
 
     let segs = [
         (trunk, VIOLET, "Trunk", Color32::WHITE),
-        (vram, LIME, "VRAM Pool", LIME_INK),
+        (vram, ACCENT, "VRAM Pool", ACCENT_INK),
         (ram, CYAN, "RAM", SIDEBAR_BG),
         (nvme, RUST, "Direct-NVMe", Color32::WHITE),
     ];
@@ -782,58 +755,20 @@ pub fn draw_sparkline(ui: &mut egui::Ui, samples: &[f32], color: Color32, height
     p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, color)));
 }
 
-/// Pure-Rust 64x64 RGBA window icon matching `docs/assets/llm-maxxer.svg`.
 pub fn make_window_icon() -> egui::IconData {
-    let size = 64usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    let set_px = |buf: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8, a: u8| {
-        if x < size && y < size {
-            let i = (y * size + x) * 4;
-            buf[i] = r;
-            buf[i + 1] = g;
-            buf[i + 2] = b;
-            buf[i + 3] = a;
-        }
-    };
-    let inside_rounded = |x: f32, y: f32, min: f32, max: f32, rad: f32| -> bool {
-        let cx = x.clamp(min + rad, max - rad);
-        let cy = y.clamp(min + rad, max - rad);
-        (x - cx).powi(2) + (y - cy).powi(2) <= rad * rad
-    };
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            if !inside_rounded(fx, fy, 2.0, 62.0, 14.0) {
-                continue;
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            let height = 0.88 - (y as f32 - 6.0) / 52.0;
+            let u = (x as f32 - 6.0) / 52.0 - height * 0.33;
+            let mut pixel = SIDEBAR_BG;
+            for (left, h, color) in MARK {
+                if (left..left + 0.21).contains(&u) && (0.0..h).contains(&height) {
+                    pixel = color;
+                }
             }
-            if !inside_rounded(fx, fy, 4.5, 59.5, 11.5) {
-                let t = ((fx + fy) / 128.0).clamp(0.0, 1.0);
-                let (r, g, b) = if t < 0.55 {
-                    let u = t / 0.55;
-                    ((155.0 + (56.0 - 155.0) * u) as u8, (240.0 + (189.0 - 240.0) * u) as u8, (11.0 + (248.0 - 11.0) * u) as u8)
-                } else {
-                    let u = (t - 0.55) / 0.45;
-                    ((56.0 + (251.0 - 56.0) * u) as u8, (189.0 + (113.0 - 189.0) * u) as u8, (248.0 + (56.0 - 248.0) * u) as u8)
-                };
-                set_px(&mut rgba, x, y, r, g, b, 255);
-                continue;
-            }
-            let mut col = (14u8, 17u8, 24u8);
-            if (19.0..=27.0).contains(&fy) && fx >= 16.0 && fx <= 38.0 - (fy - 19.0) * 0.625 {
-                col = (155, 240, 11);
-            } else if (30.0..=37.0).contains(&fy) && fx >= 16.0 && fx <= 48.0 - (fy - 30.0) * 0.57 {
-                col = (56, 189, 248);
-            } else if (41.0..=49.0).contains(&fy) && fx >= 16.0 && fx <= 44.0 - (fy - 41.0) * 0.625 {
-                col = (251, 113, 56);
-            }
-            let upper = (15.0..=33.0).contains(&fy) && fx >= 40.0 - (fy - 15.0) * 0.61 && fx <= 45.0 - (fy - 15.0) * 0.35;
-            let lower = (30.0..=49.0).contains(&fy) && fx >= 39.0 - (fy - 30.0) * 0.38 && fx <= 48.0 - (fy - 30.0) * 0.85;
-            if upper || lower {
-                col = (248, 250, 252);
-            }
-            set_px(&mut rgba, x, y, col.0, col.1, col.2, 255);
+            rgba.extend_from_slice(&pixel.to_array());
         }
     }
-    egui::IconData { rgba, width: size as u32, height: size as u32 }
+    egui::IconData { rgba, width: 64, height: 64 }
 }

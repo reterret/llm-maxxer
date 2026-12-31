@@ -3,7 +3,7 @@
 //! with 3-tier Direct-NVMe SSD streaming.
 
 use crate::dense::{load_tensor_f32_to_gpu, register_tensor_to_gpu, GpuWeight};
-use crate::weight_stream::{try_available_vram, ram_headroom_bytes, HostWeight, PlacementReport, WeightStore, WeightStreamStats, HOST_READ_ELEMS};
+use crate::weight_stream::{ram_headroom_bytes, HostWeight, PlacementReport, WeightStore, WeightStreamStats, HOST_READ_ELEMS};
 use lmx_core::math::route_topk;
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
@@ -322,14 +322,11 @@ impl<'a> GenericMoeRunner<'a> {
         let router_logits = vec![0.0f32; cfg.n_expert];
         let router_bias = vec![0.0f32; cfg.n_expert];
 
-        let expert_demand = (total_moe_experts as u64).saturating_mul(slot_bytes.max(256) as u64);
-        let trunk_streaming = weights.reserve_working_with_demand(vram_budget_bytes, expert_demand)?;
-        let mut avail = try_available_vram(ctx, vram_budget_bytes)?;
-        if !trunk_streaming {
-            // No active buffer was needed: keep enough VRAM reserved for every trunk pack while
-            // sizing the routed-expert pool.
-            avail = avail.saturating_sub(weights.total_bytes());
-        }
+        let avail = if total_moe_experts == 0 {
+            0
+        } else {
+            weights.expert_budget(vram_budget_bytes, 0, slot_bytes, cfg.n_used)?
+        };
         let vram_slots = if total_moe_experts == 0 { 0 } else { ((avail / (slot_bytes.max(256) as u64)) as usize).min(total_moe_experts) };
         if total_moe_experts > 0 && vram_slots == 0 {
             return Err(format!("no VRAM remains for one routed-expert slot ({} bytes) after reserving the trunk working set; increase the VRAM budget", slot_bytes.max(256)));

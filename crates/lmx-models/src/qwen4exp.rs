@@ -7,7 +7,7 @@
 //! - Sparse SwiGLU MoE (softmax + normalized top-k + sigmoid-gated shared expert) with 3-tier SSD streaming!
 
 use crate::dense::{register_tensor_to_gpu, GpuWeight};
-use crate::weight_stream::{try_available_vram, ram_headroom_bytes, HostWeight, PackKey, PlacementReport, WeightBuf, WeightStore, WeightStreamStats};
+use crate::weight_stream::{ram_headroom_bytes, HostWeight, PackKey, PlacementReport, WeightBuf, WeightStore, WeightStreamStats};
 use lmx_core::math::{sigmoid, silu, softmax_inplace, softplus};
 use lmx_core::quant::dequantize_row;
 use lmx_core::{KvQuant, QuantType};
@@ -738,12 +738,11 @@ impl<'a> Qwen4Runner<'a> {
         }
 
         let reserve: u64 = 96 * 1024 * 1024 + (cfg.vocab as u64) * 4;
-        let expert_demand = (total_moe_experts as u64).saturating_mul(slot_bytes.max(256) as u64);
-        let trunk_streaming = weights.reserve_working_with_demand(vram_budget_bytes, expert_demand.saturating_add(reserve))?;
-        let mut avail = try_available_vram(ctx, vram_budget_bytes)?.saturating_sub(reserve);
-        if !trunk_streaming {
-            avail = avail.saturating_sub(weights.device_bytes());
-        }
+        let avail = if total_moe_experts == 0 {
+            0
+        } else {
+            weights.expert_budget(vram_budget_bytes, reserve, slot_bytes, cfg.n_used)?
+        };
         let vram_slots = if total_moe_experts == 0 { 0 } else { ((avail / (slot_bytes.max(256) as u64)) as usize).min(total_moe_experts) };
         if total_moe_experts > 0 && vram_slots == 0 {
             return Err(format!("no VRAM remains for one routed-expert slot ({} bytes) after reserving the trunk working set; increase the VRAM budget", slot_bytes.max(256)));
@@ -871,11 +870,12 @@ impl<'a> Qwen4Runner<'a> {
                 ..
             } = l.mixer
             {
-                conv_state.zero()?;
-                ssm_state.zero()?;
+                conv_state.zero_async()?;
+                ssm_state.zero_async()?;
             }
         }
-        Ok(())
+        // All clears share the compute stream. Wait once for the complete reset.
+        self.ctx.sync_compute()
     }
 
     fn resolve_layer(&mut self, index: usize) -> Result<(), String> {

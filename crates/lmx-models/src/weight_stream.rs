@@ -89,6 +89,29 @@ fn device_demand(packs: impl IntoIterator<Item = (PackKind, usize, Option<PackTi
     demand
 }
 
+// An oversized output projection can otherwise also dictate the size of the streaming
+// buffer, costing its entire size a second time on every decode step.
+fn resident_outlier(sizes: impl Iterator<Item = (usize, usize)>, available: u64) -> Option<usize> {
+    let (mut largest, mut second) = ((0, 0), 0);
+    for (id, size) in sizes {
+        if size > largest.1 {
+            second = largest.1;
+            largest = (id, size);
+        } else {
+            second = second.max(size);
+        }
+    }
+    (largest.1 > second && (largest.1 as u64).saturating_add(second as u64) <= available)
+        .then_some(largest.0)
+}
+
+fn expert_allowance(available: u64, trunk: u64, slot: u64, active: usize) -> u64 {
+    // Keep room for at least one active group where possible. When the trunk
+    // itself spills, prefer a small rotating pool over rereading the entire trunk.
+    let floor = slot.saturating_mul(active.max(1) as u64).min(available);
+    available.saturating_sub(trunk).max(floor)
+}
+
 fn finish_ssd_io<T>(stats: &mut WeightStreamStats, before: u64, after: u64, result: Result<T, String>) -> Result<T, String> {
     // Physical I/O may have completed before an error; always retain its byte delta.
     stats.ssd_read_bytes = stats.ssd_read_bytes.saturating_add(after.saturating_sub(before));
@@ -403,6 +426,19 @@ impl<'a> WeightStore<'a> {
         self.packs.iter().filter(|p| p.layout.kind == PackKind::Device).map(|p| p.layout.bytes).max().unwrap_or(0)
     }
 
+    /// The trunk runs for every token, while only a subset of experts is routed.
+    pub(crate) fn expert_budget(&mut self, budget: u64, scratch: u64, slot: usize, active: usize) -> Result<u64, String> {
+        let slot = slot.max(256) as u64;
+        let available = try_available_vram(self.ctx, budget)?.saturating_sub(scratch);
+        let trunk = self.device_bytes();
+        if available.saturating_sub(trunk) >= slot {
+            return Ok(available - trunk);
+        }
+        self.reserve_working_with_demand(budget, scratch.saturating_add(slot))?;
+        let remaining = try_available_vram(self.ctx, budget)?.saturating_sub(scratch);
+        Ok(expert_allowance(remaining, trunk, slot, active))
+    }
+
     /// Reserve the active pack before expert pools or resident tiers consume the remaining VRAM.
     /// When all packs currently fit, no working buffer is needed and the caller must reserve
     /// `total_bytes()` while sizing other VRAM consumers.
@@ -411,8 +447,7 @@ impl<'a> WeightStore<'a> {
     }
 
     /// Reserve an active pack when this store plus other fixed VRAM consumers do not all fit.
-    /// MoE runners pass their full routed-expert arena demand so a large expert pool cannot
-    /// indirectly force the trunk to remain resident beyond the shared budget.
+    /// MoE runners include scratch and the minimum expert arena in this demand.
     pub fn reserve_working_with_demand(&mut self, vram_budget_bytes: u64, other_vram_demand: u64) -> Result<bool, String> {
         if self.sealed {
             return Err("weight placement was already finalized".into());
@@ -449,8 +484,18 @@ impl<'a> WeightStore<'a> {
         let result = (|| {
             if self.working.is_none() {
                 let available = try_available_vram(self.ctx, vram_budget_bytes)?;
+                // Finalization has exclusive use of the remaining budget. Place a
+                // unique large pack first, then size the active buffer from the rest.
+                if self.device_bytes() > available && self.packs.iter().all(|p| p.location.tier().is_none()) {
+                    let sizes = self.packs.iter().enumerate()
+                        .filter(|(_, p)| p.layout.kind == PackKind::Device)
+                        .map(|(idx, p)| (idx, p.layout.bytes));
+                    if let Some(idx) = resident_outlier(sizes, available) {
+                        self.make_resident(idx)?;
+                    }
+                }
                 let demand = device_demand(self.packs.iter().map(|p| (p.layout.kind, p.layout.bytes, p.location.tier())));
-                if demand.retained_nonresident || demand.unplaced_bytes > available {
+                if demand.retained_nonresident || demand.unplaced_bytes > try_available_vram(self.ctx, vram_budget_bytes)? {
                     self.reserve_working(vram_budget_bytes)?;
                 }
             }
@@ -458,6 +503,14 @@ impl<'a> WeightStore<'a> {
         })();
         mark_finalize_result(&mut self.sealed, &mut self.current, result.is_ok());
         result
+    }
+
+    fn make_resident(&mut self, idx: usize) -> Result<(), String> {
+        let pack = &mut self.packs[idx];
+        let buf = self.ctx.alloc(pack.layout.bytes)?;
+        upload_layout(self.ctx, &pack.layout, &self.readers, &mut self.staging, &mut self.scratch, buf.ptr)?;
+        pack.location = PackLocation::Vram(buf);
+        Ok(())
     }
 
     fn finalize_inner(&mut self, vram_budget_bytes: u64, ram_cap_bytes: u64) -> Result<PlacementReport, String> {
@@ -476,9 +529,15 @@ impl<'a> WeightStore<'a> {
                 if bytes as u64 > available {
                     continue;
                 }
-                let buf = self.ctx.alloc(bytes)?;
-                upload_layout(self.ctx, &self.packs[idx].layout, &self.readers, &mut self.staging, &mut self.scratch, buf.ptr)?;
-                self.packs[idx].location = PackLocation::Vram(buf);
+                // WDDM can charge more than the payload (allocation granularity
+                // and driver state). Account for the observed cost as we go.
+                if self.working.is_some() || kind == PackKind::Host {
+                    available = available.min(try_available_vram(self.ctx, vram_budget_bytes)?);
+                }
+                if bytes as u64 > available {
+                    continue;
+                }
+                self.make_resident(idx)?;
                 available = available.saturating_sub(bytes as u64);
             }
         }
@@ -575,7 +634,7 @@ impl<'a> WeightStore<'a> {
     }
 
     /// Resolve a pack immediately before use and return its stable resident or active base.
-    /// Compute is synchronized before the single working buffer is overwritten.
+    /// Uploads share the compute stream with consumers of the single working buffer.
     pub fn resolve_pack(&mut self, key: PackKey) -> Result<CuDevicePtr, String> {
         ensure_sealed(self.sealed, "resolve_pack")?;
         let pack = self.packs.get(key.0).ok_or_else(|| format!("invalid weight pack key {}", key.0))?;
@@ -596,17 +655,13 @@ impl<'a> WeightStore<'a> {
             return Ok(dst);
         }
         self.stats.misses = self.stats.misses.saturating_add(1);
-        self.ctx.sync_compute()?;
         match self.packs[key.0].location.tier() {
             Some(PackTier::PinnedRam) => {
-                let bytes = self.packs[key.0].layout.bytes;
-                let ctx = self.ctx;
-                let Pack { location, .. } = &self.packs[key.0];
-                let PackLocation::PinnedRam(src) = location else { unreachable!() };
-                for off in (0..bytes).step_by(STAGING_BYTES) {
-                    let take = (bytes - off).min(STAGING_BYTES);
-                    ctx.upload_sync(dst + off as u64, &src.as_slice()[off..off + take])?;
-                }
+                let PackLocation::PinnedRam(src) = &self.packs[key.0].location else { unreachable!() };
+                // Immutable, store-owned pinned memory lives until the drop guard drains
+                // compute. Queue the overwrite between the old and new consumers.
+                let bytes = src.as_slice();
+                self.ctx.upload_async(dst, bytes.as_ptr(), bytes.len(), self.ctx.compute_stream)?;
                 self.stats.ram_loads = self.stats.ram_loads.saturating_add(1);
             }
             Some(PackTier::Ssd) => {
@@ -720,11 +775,25 @@ fn align_usize(value: usize) -> Result<usize, String> {
 }
 
 fn upload_layout(ctx: &CudaContext, layout: &PackLayout, readers: &[Arc<DirectFileReader>], staging: &mut PinnedBuf<'_>, scratch: &mut FillScratch, dst: CuDevicePtr) -> Result<(), String> {
-    for off in (0..layout.bytes).step_by(STAGING_BYTES) {
-        let take = (layout.bytes - off).min(STAGING_BYTES);
-        read_pack_range(layout, readers, off, &mut staging.as_mut_slice()[..take], scratch)?;
-        ctx.upload_sync(dst + off as u64, &staging.as_slice()[..take])?;
-    }
+    // Split the existing pinned allocation into two lanes. While one lane is
+    // transferring, read the next chunk into the other. Drain even on a read
+    // error so a retry or drop can never race the outstanding upload.
+    let lane = STAGING_BYTES / 2;
+    let (left, right) = staging.as_mut_slice().split_at_mut(lane);
+    let result = (|| {
+        for (i, off) in (0..layout.bytes).step_by(lane).enumerate() {
+            let take = (layout.bytes - off).min(lane);
+            let buf = if i % 2 == 0 { &mut left[..take] } else { &mut right[..take] };
+            read_pack_range(layout, readers, off, buf, scratch)?;
+            if i > 0 {
+                ctx.sync_compute()?;
+            }
+            ctx.upload_async(dst + off as u64, buf.as_ptr(), take, ctx.compute_stream)?;
+        }
+        Ok::<_, String>(())
+    })();
+    ctx.sync_compute()?;
+    result?;
     Ok(())
 }
 
@@ -746,7 +815,7 @@ fn read_pack_range(layout: &PackLayout, readers: &[Arc<DirectFileReader>], offse
     if end > layout.bytes {
         return Err(format!("pack '{}' read range is out of bounds", layout.name));
     }
-    out.fill(0);
+    let mut filled = 0;
     for segment in &layout.segments {
         let seg_end = segment.offset + segment.len;
         let start = offset.max(segment.offset);
@@ -754,6 +823,8 @@ fn read_pack_range(layout: &PackLayout, readers: &[Arc<DirectFileReader>], offse
         if start >= stop {
             continue;
         }
+        out[filled..start - offset].fill(0);
+        filled = stop - offset;
         let reader = &readers[segment.info.shard_idx];
         match segment.data {
             PackData::Raw => {
@@ -761,11 +832,15 @@ fn read_pack_range(layout: &PackLayout, readers: &[Arc<DirectFileReader>], offse
                 let dst = &mut out[start - offset..stop - offset];
                 reader.read_exact_at(source, dst)?;
             }
+            PackData::F32 { qt: QuantType::F32, .. } => {
+                reader.read_exact_at(segment.info.file_offset + (start - segment.offset) as u64, &mut out[start - offset..stop - offset])?;
+            }
             PackData::F32 { qt, cols } => {
                 read_f32_segment_range(segment, qt, cols, start, stop, offset, out, scratch, reader)?;
             }
         }
     }
+    out[filled..].fill(0);
     Ok(())
 }
 
@@ -867,6 +942,23 @@ fn plan_tiers(sizes: &[usize], mut vram_available: usize, mut ram_available: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outlier_must_leave_space_for_the_largest_spill() {
+        let choose = |sizes: &[usize], budget| resident_outlier(sizes.iter().copied().enumerate(), budget);
+        assert_eq!(choose(&[190, 881, 200, 200], 1081), Some(1));
+        assert_eq!(choose(&[190, 881, 200, 200], 1080), None);
+        assert_eq!(choose(&[200, 200, 190], 401), None);
+        assert_eq!(choose(&[], 0), None);
+    }
+
+    #[test]
+    fn expert_pool_leaves_room_for_per_token_weights() {
+        assert_eq!(expert_allowance(900, 400, 10, 8), 500);
+        assert_eq!(expert_allowance(300, 400, 10, 8), 80);
+        assert_eq!(expert_allowance(45, 400, 10, 8), 45);
+        assert_eq!(expert_allowance(5, 400, 10, 8), 5);
+    }
 
     fn tensor(name: &str, dims: &[usize], byte_len: u64) -> TensorInfo {
         TensorInfo { name: name.into(), dims: dims.to_vec(), raw_type: 0, quant: Some(QuantType::F32), shard_idx: 0, file_offset: 4096, byte_len }

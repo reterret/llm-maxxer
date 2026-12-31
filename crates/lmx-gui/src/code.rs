@@ -1,7 +1,7 @@
 //! Native pure-Rust code detector, language classifier, syntax highlighter,
 //! and inline-code prose renderer for LLM Maxxer Desktop & Canvas.
 
-use crate::theme::{CYAN, LIME, RUST, TEXT_DIM, TEXT_SEC, VIOLET};
+use crate::theme::{CYAN, ACCENT, RUST, TEXT_DIM, TEXT_SEC, VIOLET};
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{Color32, FontId};
 
@@ -435,7 +435,7 @@ pub fn lang_display_name(lang: &str) -> &'static str {
 pub fn lang_accent(lang: &str) -> Color32 {
     match lang {
         "rust" | "cuda" | "ptx" => RUST,
-        "python" | "bash" | "toml" => LIME,
+        "python" | "bash" | "toml" => ACCENT,
         "javascript" | "typescript" | "sql" | "go" => CYAN,
         "html" | "css" | "json" | "yaml" => VIOLET,
         _ => TEXT_SEC,

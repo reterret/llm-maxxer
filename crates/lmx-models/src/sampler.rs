@@ -50,12 +50,14 @@ impl Default for SamplerConfig {
 pub struct Sampler {
     cfg: SamplerConfig,
     rng: u64,
+    candidates: Vec<(u32, f32)>,
+    probabilities: Vec<f32>,
 }
 
 impl Sampler {
     pub fn new(cfg: SamplerConfig) -> Self {
         let seed = if cfg.seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { cfg.seed };
-        Self { cfg, rng: seed }
+        Self { cfg, rng: seed, candidates: Vec::new(), probabilities: Vec::new() }
     }
 
     fn next_f32(&mut self) -> f32 {
@@ -96,30 +98,51 @@ impl Sampler {
         }
 
         let inv_t = 1.0 / self.cfg.temperature;
-        let mut cands: Vec<(u32, f32)> = logits
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i as u32, v * inv_t))
-            .collect();
-
-        let top_k = if self.cfg.top_k > 0 {
-            self.cfg.top_k.min(cands.len())
-        } else {
-            cands.len()
+        let k = match self.cfg.top_k {
+            0 => logits.len(),
+            k => k.min(logits.len()),
         };
-        if top_k < cands.len() {
-            cands.select_nth_unstable_by(top_k, |a, b| {
-                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            cands.truncate(top_k);
+        if k == 0 {
+            return 0;
         }
-        cands.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let random = self.next_f32();
+        let cands = &mut self.candidates;
+        cands.clear();
+        if k <= 256 && logits.len() > 4 * k {
+            // Keep a sorted shortlist. After warmup most vocabulary entries
+            // cost one comparison and never reach the candidate buffer.
+            for (id, &logit) in logits.iter().enumerate() {
+                let value = logit * inv_t;
+                if cands.len() == k && value <= cands[k - 1].1 {
+                    continue;
+                }
+                let slot = cands.partition_point(|&(_, v)| v >= value);
+                if slot < k {
+                    if cands.len() == k {
+                        cands.pop();
+                    }
+                    cands.insert(slot, (id as u32, value));
+                }
+            }
+        } else {
+            cands.extend(logits.iter().enumerate().map(|(i, &v)| (i as u32, v * inv_t)));
+            let descending = |a: &(u32, f32), b: &(u32, f32)| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0))
+            };
+            if k < cands.len() {
+                cands.select_nth_unstable_by(k, descending);
+                cands.truncate(k);
+            }
+            cands.sort_unstable_by(descending);
+        }
 
         let max_l = cands[0].1;
-        let mut probs: Vec<f32> = cands.iter().map(|&(_, l)| (l - max_l).exp()).collect();
+        let probs = &mut self.probabilities;
+        probs.clear();
+        probs.extend(cands.iter().map(|&(_, l)| (l - max_l).exp()));
         let sum: f32 = probs.iter().sum();
         if sum > 0.0 {
-            for p in &mut probs {
+            for p in probs.iter_mut() {
                 *p /= sum;
             }
         }
@@ -134,7 +157,7 @@ impl Sampler {
         if self.cfg.top_p < 1.0 && probs.len() > 1 {
             let mut cum = 0.0f32;
             let mut keep = 0usize;
-            for &p in &probs {
+            for &p in probs.iter() {
                 cum += p;
                 keep += 1;
                 if cum >= self.cfg.top_p {
@@ -146,7 +169,7 @@ impl Sampler {
         }
 
         let norm: f32 = probs.iter().sum();
-        let mut r = self.next_f32() * norm;
+        let mut r = random * norm;
         for (i, &p) in probs.iter().enumerate() {
             r -= p;
             if r <= 0.0 {
@@ -160,6 +183,23 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortlist_matches_full_ranking_with_ties_and_reuse() {
+        for k in [1, 40, 256, 257, 0] {
+            let mut sampler = Sampler::new(SamplerConfig {
+                temperature: 0.6, top_k: k, min_p: 0.0, top_p: 1.0, ..Default::default()
+            });
+            for shift in [0, 17, 81] {
+                let mut logits: Vec<_> = (0..8192).map(|i| ((i * 437 + shift) % 781) as f32 - 400.0).collect();
+                sampler.sample(&mut logits, &[]);
+                let mut ids: Vec<_> = (0..logits.len()).collect();
+                ids.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+                if k > 0 { ids.truncate(k); }
+                assert_eq!(sampler.candidates.iter().map(|x| x.0 as usize).collect::<Vec<_>>(), ids);
+            }
+        }
+    }
 
     #[test]
     fn repeat_pairs_preserve_duplicates_window_and_vocab_bounds() {

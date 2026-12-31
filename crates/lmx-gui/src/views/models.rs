@@ -10,8 +10,8 @@ impl LmxApp {
     pub(crate) fn ui_models(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().id_salt("models_page").auto_shrink([false, false]).show(ui, |ui| {
             column(ui, 1000.0, |ui| {
-                let sub = "Inspect GGUF headers and simulate VRAM / RAM / Direct-NVMe placement without using any VRAM.";
-                page_header(ui, "Models & 3-Tier Inspector", sub, |ui| {
+                let sub = "Preview memory use and configure a checkpoint before loading it.";
+                page_header(ui, "Model library", sub, |ui| {
                     if primary_button(ui, "Browse GGUF", 112.0).clicked() {
                         self.browse_gguf();
                     }
@@ -31,12 +31,12 @@ impl LmxApp {
                         }
                         self.ui_context_controls(&mut cols[0], 5);
                         let c = &mut cols[1];
-                        ui_slider_u64(c, "m_vram", "VRAM Budget", &mut self.vram_budget_mb, 2048..=24_576, 256, " MiB", LIME);
-                        ui_slider_u64(c, "m_ram", "Hard Host RAM Cap", &mut self.ram_cap_mb, 256..=4096, 64, " MiB", CYAN);
+                        ui_slider_u64(c, "m_vram", "VRAM budget", &mut self.vram_budget_mb, 2048..=24_576, 256, " MiB", ACCENT);
+                        ui_slider_u64(c, "m_ram", "Host RAM cap", &mut self.ram_cap_mb, 256..=4096, 64, " MiB", ACCENT);
                         c.add_space(4.0);
-                        ui_toggle(c, &mut self.direct_io, "Direct-NVMe Unbuffered I/O");
+                        ui_toggle(c, &mut self.direct_io, "Direct NVMe reads");
                         bar(c, 28.0, |ui| {
-                            ui.label(RichText::new("CUDA Device").font(body_font(12.5)).color(TEXT_SEC));
+                            ui.label(RichText::new("CUDA device").font(body_font(12.5)).color(TEXT_SEC));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add(egui::DragValue::new(&mut self.device).range(0..=7));
                             });
@@ -49,7 +49,7 @@ impl LmxApp {
                 }
                 self.ui_model_details(ui);
 
-                section_title(ui, "Discovered local checkpoints");
+                section_title(ui, "Local models");
                 ui.add_space(4.0);
                 self.ui_model_list(ui);
                 ui.add_space(24.0);
@@ -68,7 +68,7 @@ impl LmxApp {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if loaded {
-                            pill(ui, "LOADED", LIME, LIME_SOFT);
+                            pill(ui, "LOADED", ACCENT, ACCENT_SOFT);
                         } else if ui.add_enabled_ui(!self.loading && !self.generating, |ui| primary_button(ui, "Load", 68.0)).inner.clicked() {
                             action = Some((true, m.path.clone()));
                         }
@@ -102,7 +102,7 @@ impl LmxApp {
         let kv = rep.kv_bytes_for_ctx(self.max_ctx, self.kv_quant);
         let need = rep.est_gpu_bytes(self.max_ctx, self.kv_quant);
         let plan = MemoryTierPlan::compute(rep.gpu_trunk_bytes(), rep.expert_total_bytes, rep.expert_slot_bytes, rep.total_experts, TierConfig { vram_budget_bytes: self.vram_budget_mb * MIB, ram_cap_bytes: self.ram_cap_mb * MIB, kv_reserve_bytes: kv, workspace_reserve_bytes: 220 * MIB });
-        let (state, fg, bg) = if plan.full_vram() { ("FULL VRAM (IDEALIZED EST.)", LIME, LIME_SOFT) } else { ("TIERED WEIGHT STREAM (EST.)", CYAN, CYAN_SOFT) };
+        let (state, fg, bg) = if plan.full_vram() { ("Full VRAM est.", ACCENT, ACCENT_SOFT) } else { ("Streaming est.", CYAN, CYAN_SOFT) };
         surface_card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -154,7 +154,7 @@ impl LmxApp {
                     legend(ui, CYAN, &format!("Trunk pinned RAM {}", format_bytes(plan.trunk_ram_bytes)));
                 }
                 if rep.expert_count > 0 {
-                    legend(ui, LIME, &format!("VRAM {} experts ({})", plan.vram_expert_slots, format_bytes(plan.vram_expert_bytes)));
+                    legend(ui, ACCENT, &format!("VRAM {} experts ({})", plan.vram_expert_slots, format_bytes(plan.vram_expert_bytes)));
                     legend(ui, CYAN, &format!("RAM {} experts ({})", plan.ram_expert_slots, format_bytes(plan.ram_expert_bytes)));
                 }
                 if nvme > 0 {
@@ -165,7 +165,7 @@ impl LmxApp {
             section_title(ui, "Quantization histogram");
             let most = rep.quant_hist.iter().map(|q| q.2).max().unwrap_or(1).max(1) as f32;
             for (name, count, bytes) in rep.quant_hist.iter().take(6) {
-                draw_progress_bar(ui, &format!("{name} · {count} tensors"), &format_bytes(*bytes), *bytes as f32 / most, LIME);
+                draw_progress_bar(ui, &format!("{name} · {count} tensors"), &format_bytes(*bytes), *bytes as f32 / most, ACCENT);
             }
         });
         ui.add_space(16.0);
