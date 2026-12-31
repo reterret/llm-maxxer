@@ -39,43 +39,32 @@ impl LmxApp {
                                     .on_hover_text(path.display().to_string());
                                 ui.add_space(6.0);
                             }
-                            section_title(ui, "Context");
-                            ui.add_space(3.0);
-                            self.ui_context_controls(ui, 5);
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(9.0);
-                            section_title(ui, "Memory limits");
-                            ui.add_space(3.0);
-                            ui_slider_u64(ui, "s_vram", "VRAM budget", &mut self.vram_budget_mb, 2048..=24_576, 256, " MiB", ACCENT);
-                            ui_slider_u64(ui, "s_ram", "Host RAM cap", &mut self.ram_cap_mb, 256..=4096, 64, " MiB", ACCENT);
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(9.0);
-                            section_title(ui, "Runtime");
-                            ui.add_space(4.0);
-                            ui_toggle(ui, &mut self.direct_io, "Direct NVMe reads");
-                            ui.add_space(3.0);
-                            ui_toggle(ui, &mut self.use_chat_template, "Chat template");
-                            ui.add_space(5.0);
+                            group(ui, "Context", |ui| self.ui_context_controls(ui, 5));
+                            group(ui, "Memory limits", |ui| self.ui_memory_controls(ui));
+                            group(ui, "Runtime", |ui| {
+                                ui_toggle(ui, &mut self.direct_io, "Direct NVMe reads");
+                                ui.add_space(3.0);
+                                ui_toggle(ui, &mut self.use_chat_template, "Chat template");
+                            });
                             self.ui_load_button(ui);
                         }
                         1 => {
-                            section_title(ui, "Generation");
-                            ui.add_space(4.0);
-                            ui_slider_usize(ui, "s_np", "Max tokens", &mut self.n_predict, 16..=16_384, 64, "", ACCENT);
-                            ui_slider_f32(ui, "s_temp", "Temperature", &mut self.temperature, 0.0..=1.5, 0.05, |v| format!("{v:.2}"), ACCENT);
-                            ui.add_enabled_ui(self.temperature > 1e-6, |ui| {
-                                ui_slider_usize(ui, "s_topk", "Top K", &mut self.top_k, 1..=120, 1, "", ACCENT);
-                                ui_slider_f32(ui, "s_topp", "Top P", &mut self.top_p, 0.1..=1.0, 0.05, |v| format!("{v:.2}"), ACCENT);
+                            group(ui, "Style", |ui| self.ui_style_presets(ui));
+                            group(ui, "Generation", |ui| {
+                                ui_slider_usize(ui, "s_np", "Max tokens", &mut self.n_predict, 16..=16_384, 64, "", ACCENT);
+                                ui_slider_f32(ui, "s_temp", "Temperature", &mut self.temperature, 0.0..=1.5, 0.05, |v| format!("{v:.2}"), ACCENT);
+                                ui.add_enabled_ui(self.temperature > 1e-6, |ui| {
+                                    ui_slider_usize(ui, "s_topk", "Top K", &mut self.top_k, 1..=120, 1, "", ACCENT);
+                                    ui_slider_f32(ui, "s_topp", "Top P", &mut self.top_p, 0.1..=1.0, 0.05, |v| format!("{v:.2}"), ACCENT);
+                                });
+                                ui_slider_f32(ui, "s_rep", "Repeat penalty", &mut self.repeat_penalty, 1.0..=1.4, 0.02, |v| format!("{v:.2}"), ACCENT);
                             });
-                            ui_slider_f32(ui, "s_rep", "Repeat penalty", &mut self.repeat_penalty, 1.0..=1.4, 0.02, |v| format!("{v:.2}"), ACCENT);
                             let hint = if self.temperature <= 1e-6 {
                                 "Greedy decoding picks the highest scoring token. Increase temperature to enable Top K and Top P."
                             } else {
                                 "Higher temperatures make replies more varied. Lower values favor likely tokens."
                             };
-                            ui.label(RichText::new(hint).font(body_font(12.5)).color(TEXT_DIM));
+                            ui.label(RichText::new(hint).font(body_font(12.0)).color(TEXT_DIM));
                         }
                         _ => self.ui_telemetry(ui),
                     }
@@ -86,6 +75,38 @@ impl LmxApp {
                     ui.add_space(12.0);
                 });
             });
+    }
+
+    /// One-click sampler settings.
+    fn ui_style_presets(&mut self, ui: &mut egui::Ui) {
+        const PRESETS: [(&str, f32, usize, f32); 3] = [("Precise", 0.0, 40, 0.95), ("Balanced", 0.7, 40, 0.95), ("Creative", 1.0, 80, 0.95)];
+        let current = PRESETS.iter().position(|&(_, t, k, p)| {
+            (self.temperature - t).abs() < 1e-3 && (t == 0.0 || (self.top_k == k && (self.top_p - p).abs() < 1e-3))
+        });
+        if let Some(i) = segmented(ui, &PRESETS.map(|p| p.0), current, ui.available_width()) {
+            let (_, t, k, p) = PRESETS[i];
+            (self.temperature, self.top_k, self.top_p) = (t, k, p);
+        }
+    }
+
+    /// VRAM budget (automatic unless set by hand) and the host RAM cap.
+    pub(crate) fn ui_memory_controls(&mut self, ui: &mut egui::Ui) {
+        let auto = self.vram_budget_mb == 0;
+        let resolved = self.vram_budget_bytes() >> 20;
+        row(ui, "VRAM budget", &if auto { format!("Auto · {resolved} MiB") } else { format!("{resolved} MiB") }, TEXT);
+        if let Some(i) = segmented(ui, &["Auto", "Manual"], Some(!auto as usize), ui.available_width()) {
+            self.vram_budget_mb = match (i, auto) {
+                (0, _) => 0,
+                (_, true) => resolved / 256 * 256,
+                _ => self.vram_budget_mb,
+            };
+        }
+        if self.vram_budget_mb != 0 {
+            let top = self.gpu_total.map_or(24_576, |t| (t >> 20).max(2304));
+            ui_slider_u64(ui, "s_vram", "Manual limit", &mut self.vram_budget_mb, 2048..=top, 256, " MiB", ACCENT);
+        }
+        ui.add_space(4.0);
+        ui_slider_u64(ui, "s_ram", "Host RAM cap", &mut self.ram_cap_mb, 256..=4096, 64, " MiB", ACCENT);
     }
 
     fn ui_telemetry(&mut self, ui: &mut egui::Ui) {

@@ -2,9 +2,7 @@ use super::*;
 use crate::util::format_ctx;
 use crate::{LmxApp, Tab};
 use eframe::egui::Margin;
-use lmx_core::planner::{format_bytes, MemoryTierPlan, TierConfig};
-
-const MIB: u64 = 1024 * 1024;
+use lmx_core::planner::format_bytes;
 
 impl LmxApp {
     pub(crate) fn ui_models(&mut self, ui: &mut egui::Ui) {
@@ -31,8 +29,7 @@ impl LmxApp {
                         }
                         self.ui_context_controls(&mut cols[0], 5);
                         let c = &mut cols[1];
-                        ui_slider_u64(c, "m_vram", "VRAM budget", &mut self.vram_budget_mb, 2048..=24_576, 256, " MiB", ACCENT);
-                        ui_slider_u64(c, "m_ram", "Host RAM cap", &mut self.ram_cap_mb, 256..=4096, 64, " MiB", ACCENT);
+                        self.ui_memory_controls(c);
                         c.add_space(4.0);
                         ui_toggle(c, &mut self.direct_io, "Direct NVMe reads");
                         bar(c, 28.0, |ui| {
@@ -75,6 +72,10 @@ impl LmxApp {
                         if secondary_button(ui, "Inspect", 76.0).clicked() {
                             action = Some((false, m.path.clone()));
                         }
+                        if let Some(r) = self.reports.get(&m.path) {
+                            let (label, fg, bg) = fit_tag(self.tier_plan(r, self.max_ctx).full_vram());
+                            pill(ui, label, fg, bg);
+                        }
                         ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0;
                             ui.add(egui::Label::new(RichText::new(&m.display_name).font(semibold(13.5)).color(TEXT)).truncate());
@@ -101,7 +102,7 @@ impl LmxApp {
         };
         let kv = rep.kv_bytes_for_ctx(self.max_ctx, self.kv_quant);
         let need = rep.est_gpu_bytes(self.max_ctx, self.kv_quant);
-        let plan = MemoryTierPlan::compute(rep.gpu_trunk_bytes(), rep.expert_total_bytes, rep.expert_slot_bytes, rep.total_experts, TierConfig { vram_budget_bytes: self.vram_budget_mb * MIB, ram_cap_bytes: self.ram_cap_mb * MIB, kv_reserve_bytes: kv, workspace_reserve_bytes: 220 * MIB });
+        let plan = self.tier_plan(&rep, self.max_ctx);
         let (state, fg, bg) = if plan.full_vram() { ("Full VRAM est.", ACCENT, ACCENT_SOFT) } else { ("Streaming est.", CYAN, CYAN_SOFT) };
         surface_card().show(ui, |ui| {
             ui.set_width(ui.available_width());

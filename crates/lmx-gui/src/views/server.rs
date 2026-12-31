@@ -1,5 +1,6 @@
 use super::*;
 use crate::worker::WorkerCmd;
+use crate::code::highlight_code_layout;
 use crate::LmxApp;
 
 impl LmxApp {
@@ -48,6 +49,29 @@ impl LmxApp {
                 });
 
                 ui.add_space(10.0);
+                surface_card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Endpoints").font(semibold(13.0)).color(TEXT));
+                    for (method, path, note) in [
+                        ("POST", "/v1/chat/completions", "Chat replies, with optional streaming"),
+                        ("GET", "/v1/models", "The loaded model"),
+                        ("GET", "/stats", "Memory use and the last generation"),
+                        ("GET", "/health", "Liveness check"),
+                    ] {
+                        bar(ui, 22.0, |ui| {
+                            let color = if method == "POST" { RUST } else { CYAN };
+                            ui.allocate_ui_with_layout(Vec2::new(40.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_min_width(40.0);
+                                ui.label(RichText::new(method).font(mono_font(11.0)).color(color));
+                            });
+                            ui.label(RichText::new(path).font(mono_font(12.0)).color(TEXT));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(note).font(body_font(12.0)).color(TEXT_DIM)).truncate());
+                            });
+                        });
+                    }
+                });
+                ui.add_space(10.0);
                 let (host, port) = (&self.srv_host, self.srv_port);
                 let curl = format!(
                     "curl http://{host}:{port}/v1/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n  -d '{{\"messages\":[{{\"role\":\"user\",\"content\":\"What is the capital of France?\"}}],\"max_tokens\":128}}'"
@@ -55,7 +79,7 @@ impl LmxApp {
                 let python = format!(
                     "from openai import OpenAI\nclient = OpenAI(base_url=\"http://{host}:{port}/v1\", api_key=\"local\")\nr = client.chat.completions.create(model=\"local\", messages=[{{\"role\":\"user\",\"content\":\"Hello!\"}}])\nprint(r.choices[0].message.content)"
                 );
-                for (title, code) in [("cURL", curl), ("Python OpenAI SDK", python)] {
+                for (title, lang, code) in [("cURL", "bash", curl), ("Python OpenAI SDK", "python", python)] {
                     surface_card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         bar(ui, 30.0, |ui| {
@@ -67,7 +91,9 @@ impl LmxApp {
                             });
                         });
                         ui.add_space(2.0);
-                        ui.add(egui::Label::new(RichText::new(code).font(mono_font(12.0)).color(CYAN)).selectable(true).wrap());
+                        let mut job = highlight_code_layout(&code, lang, mono_font(12.0));
+                        job.wrap.max_width = ui.available_width();
+                        ui.add(egui::Label::new(job).selectable(true).wrap());
                     });
                     ui.add_space(8.0);
                 }

@@ -224,7 +224,7 @@ tbody tr:hover { background: #ffffff03 }
 .comparison td:last-child { width: 31% }
 .delta { display: flex; align-items: center; justify-content: space-between; color: var(--mint); font-weight: 560 }
 .delta .track { width: calc(100% - 65px); margin: 0; height: 7px }
-.comparison tr:last-child .delta { color: var(--muted) }
+.more .comparison tr:last-child .delta { color: var(--muted) }
 .more { border-block-end: 1px solid var(--line) }
 .more:first-of-type { margin-top: 26px; border-top: 1px solid var(--line) }
 .more summary { padding: 18px 0; font-weight: 530; list-style: none }

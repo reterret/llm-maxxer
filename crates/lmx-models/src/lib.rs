@@ -10,5 +10,5 @@ pub mod weight_stream;
 
 pub use bailingmoe3::BailingMoe3Runner;
 pub use dense::BatchLogits;
-pub use engine::{Engine, GenStats, RunOptions};
+pub use engine::{resolve_vram_budget_mb, Engine, GenStats, RunOptions};
 pub use sampler::{repeat_penalty_pairs, Sampler, SamplerConfig, REPEAT_PENALTY_WINDOW};

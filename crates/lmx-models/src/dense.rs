@@ -414,10 +414,15 @@ impl<'a> DenseRunner<'a> {
         self.weights.reset_stats();
     }
 
-    fn check_vram_after_graph(&self, graph: &str) -> Result<(), String> {
+    fn vram_used(&self) -> Result<u64, String> {
         let (free, total) = self.ctx.try_mem_info()?;
-        let used = total.saturating_sub(free);
-        if used > self.vram_budget_bytes {
+        Ok(total.saturating_sub(free))
+    }
+
+    fn check_vram_after_graph(&self, graph: &str, used_before: u64) -> Result<(), String> {
+        let used = self.vram_used()?;
+        // Memory other applications took before the capture is not the graph's doing.
+        if used > self.vram_budget_bytes && used.saturating_sub(used_before) > 128 * 1024 * 1024 {
             return Err(format!("{graph} capture raises actual VRAM to {used} bytes, above the {}-byte budget", self.vram_budget_bytes));
         }
         Ok(())
@@ -581,16 +586,18 @@ impl<'a> DenseRunner<'a> {
             if compute_logits {
                 if self.graph_decode.is_none() {
                     let ctx = self.ctx;
+                    let used_before = self.vram_used()?;
                     let g = ctx.capture_graph(|| self.emit_forward(true))?;
-                    self.check_vram_after_graph("Dense decode graph")?;
+                    self.check_vram_after_graph("Dense decode graph", used_before)?;
                     self.graph_decode = Some(g);
                 }
                 self.ctx.launch_graph(self.graph_decode.as_ref().unwrap())?;
             } else {
                 if self.graph_prefill.is_none() {
                     let ctx = self.ctx;
+                    let used_before = self.vram_used()?;
                     let g = ctx.capture_graph(|| self.emit_forward(false))?;
-                    self.check_vram_after_graph("Dense prefill graph")?;
+                    self.check_vram_after_graph("Dense prefill graph", used_before)?;
                     self.graph_prefill = Some(g);
                 }
                 self.ctx.launch_graph(self.graph_prefill.as_ref().unwrap())?;

@@ -21,7 +21,11 @@ See [runtime weight streaming](docs/weight-streaming.md) for VRAM/pinned-RAM/dir
 
 ## Inference changes on the RTX 5070
 
-The desktop, CLI and API use the same engine. The egui inspector groups controls under **Model**, **Sampling** and **Stats**. Use **Ctrl+N** (**Cmd+N** on macOS) to start a chat.
+The desktop, CLI and API use the same engine.
+
+- **Long replies keep their speed.** Single-token Flash-Decoding (`head_dim = 128`) now splits each head's KV walk across 32 warps instead of 4, so decode no longer falls steadily as the cache fills.
+- **The VRAM budget is automatic.** The default (`--vram-mb 0`) is the card's memory minus 384 MiB. The old fixed default of 10,600 MiB made Muse Glimmer 1.5 30B stream weights from SSD on every token.
+- **Desktop app.** Icon rail, chat list grouped by date with search, status bar with memory meters, model picker, and a command palette (**Ctrl+K**). **Ctrl+N** new chat, **Ctrl+B** chat list, **Ctrl+I** inspector, **Ctrl+J** canvas, **Ctrl+1–4** pages (**Cmd** on macOS).
 
 - Dense and Muse greedy decoding can verify up to 32 positions per batch when memory permits. Drafts grow after successful matches. Use `--no-spec` for single-token decoding. Batched reductions can change output.
 - Recurrent runners reuse state only when the next prompt extends the entire cached token sequence. Edits, shorter prompts and identical prompts reset recurrent state.
@@ -29,6 +33,19 @@ The desktop, CLI and API use the same engine. The egui inspector groups controls
 - Prompt encoding updates only adjacent merge candidates. Temperature sampling reuses buffers and keeps a shortlist for small top-k values. Tied scores favor lower token IDs, so a fixed seed can produce different text from older builds.
 
 ### Before and after
+
+One release run each on an RTX 5070 (Windows), compared with `940d798`: F16 KV, 4,096 context, temperature 0.8, repeat penalty 1.0, each build at its default VRAM budget. Reproduce with `cargo run --release -p lmx-models --example decode_profile -- model.gguf 1536 4096 0.8`.
+
+| Workload | Decode tok/s before → after | Prefill tok/s before → after |
+| --- | ---: | ---: |
+| Nanbeige 4.3 3B Q4_K_M, 1,536 tokens, whole reply | 64.6 → 99.6 | 624 → 658 |
+| same run, first 128 tokens | 95.8 → 102.9 | |
+| same run, last 128 tokens | 48.0 → 95.4 | |
+| Muse Glimmer 1.5 30B IQ3_S_RCO (32 tokens before, 384 after) | 0.9 → 49.5 | 15.5 → 173 |
+
+Muse read 36,961 MiB from SSD in the old 32-token run and 2.6 MiB in the new 384-token run. It needs about 11.4 GiB of VRAM here, so other GPU-heavy programs can push it back to streaming. Muse single-token decode is limited by memory bandwidth, and sampled replies do not use speculative decoding.
+
+### Earlier comparison
 
 Median tokens/s over three release runs per configuration, compared with `2ad0781` on Windows with an RTX 5070, F16 KV, direct reads and a 512 MiB host cap. Each pair used the same prompt and settings. Prefill excludes tokenization. Model loading is excluded.
 
@@ -117,7 +134,7 @@ cargo build --release --workspace
 ./target/release/llm-maxxer bench --file path/to/model.gguf
 
 # Check 3-tier placement plan
-./target/release/llm-maxxer inspect model.gguf --vram-mb 10600 --ram-cap-mb 512
+./target/release/llm-maxxer inspect model.gguf --ram-cap-mb 512   # --vram-mb 0 (default) is automatic
 
 # Run generation
 ./target/release/llm-maxxer run -m model.gguf -p "Hello" --n-predict 64 --ram-cap-mb 512

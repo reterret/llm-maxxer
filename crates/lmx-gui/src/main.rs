@@ -25,6 +25,7 @@ use crate::theme::{apply_theme, enable_dark_titlebar, make_window_icon, CANVAS_B
 use crate::util::{discover_local_models, DiscoveredModel, InspectReport, UniversalThinkSplitter};
 use crate::worker::{LoadedModelInfo, WorkerCmd, WorkerEvent, WorkerHandle};
 use eframe::egui::{self, text::LayoutJob, Margin};
+use lmx_core::planner::{MemoryTierPlan, TierConfig};
 use lmx_core::KvQuant;
 use lmx_io::ChatMessage;
 use lmx_models::{GenStats, RunOptions, SamplerConfig};
@@ -39,12 +40,6 @@ enum Tab {
     Models,
     Server,
     Diagnostics,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidebarList {
-    Chats,
-    Models,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,12 +105,24 @@ struct CanvasJob {
 struct ScanResult {
     models: Vec<DiscoveredModel>,
     reports: HashMap<PathBuf, InspectReport>,
+    /// Total memory of the selected GPU, when CUDA could be queried.
+    vram_total: Option<u64>,
+}
+
+/// The open command palette.
+#[derive(Default)]
+struct Palette {
+    query: String,
+    selected: usize,
 }
 
 struct LmxApp {
     worker: WorkerHandle,
     tab: Tab,
-    sidebar_list: SidebarList,
+    show_chats: bool,
+    chat_filter: String,
+    palette: Option<Palette>,
+    gpu_total: Option<u64>,
     show_inspector: bool,
     inspector_tab: usize,
     show_canvas: bool,
@@ -210,13 +217,16 @@ impl LmxApp {
         let mut app = Self {
             worker: WorkerHandle::spawn(ctx.clone()),
             tab: Tab::Chat,
-            sidebar_list: SidebarList::Chats,
+            show_chats: true,
+            chat_filter: String::new(),
+            palette: None,
+            gpu_total: None,
             show_inspector: true,
             inspector_tab: 0,
             show_canvas: false,
             dark_caption_applied: false,
             device: 0,
-            vram_budget_mb: 10_600,
+            vram_budget_mb: 0,
             ram_cap_mb: 512,
             max_ctx: 2048,
             ctx_user_override: false,
@@ -294,13 +304,15 @@ impl LmxApp {
         self.scan_rx = Some(rx);
         self.scanning = true;
         let ctx = ctx.clone();
+        let device = self.device;
         std::thread::spawn(move || {
             let models = discover_local_models();
             let reports = std::thread::scope(|s| {
                 let jobs: Vec<_> = models.iter().map(|m| s.spawn(|| InspectReport::load(&m.path).ok())).collect();
                 jobs.into_iter().filter_map(|j| j.join().ok().flatten()).map(|r| (r.path.clone(), r)).collect()
             });
-            let _ = tx.send(ScanResult { models, reports });
+            let vram_total = lmx_cuda::CudaContext::new(device).ok().and_then(|c| c.try_mem_info().ok()).map(|m| m.1);
+            let _ = tx.send(ScanResult { models, reports, vram_total });
             ctx.request_repaint();
         });
     }
@@ -313,6 +325,7 @@ impl LmxApp {
             Ok(scan) => {
                 self.discovered = scan.models;
                 self.reports = scan.reports;
+                self.gpu_total = scan.vram_total.or(self.gpu_total);
                 if self.selected_path.is_none() {
                     if let Some(m) = self.discovered.first() {
                         self.inspect_path(m.path.clone());
@@ -448,6 +461,28 @@ impl LmxApp {
                 }
             }
         }
+    }
+
+    /// The VRAM budget the engine will use, resolving "0 = automatic".
+    fn vram_budget_bytes(&self) -> u64 {
+        const UNKNOWN_GPU: u64 = 12 << 30;
+        lmx_models::resolve_vram_budget_mb(self.vram_budget_mb, self.gpu_total.unwrap_or(UNKNOWN_GPU)) << 20
+    }
+
+    /// Byte-tier placement of a checkpoint under the current settings.
+    fn tier_plan(&self, rep: &InspectReport, ctx_len: usize) -> MemoryTierPlan {
+        MemoryTierPlan::compute(
+            rep.gpu_trunk_bytes(),
+            rep.expert_total_bytes,
+            rep.expert_slot_bytes,
+            rep.total_experts,
+            TierConfig {
+                vram_budget_bytes: self.vram_budget_bytes(),
+                ram_cap_bytes: self.ram_cap_mb << 20,
+                kv_reserve_bytes: rep.kv_bytes_for_ctx(ctx_len, self.kv_quant),
+                workspace_reserve_bytes: 220 << 20,
+            },
+        )
     }
 
     fn inspect_path(&mut self, path: PathBuf) {
@@ -813,11 +848,9 @@ impl LmxApp {
             self.last_error = Some(format!("Could not save chat history: {e}"));
         }
 
+        self.shortcuts(ctx);
         // Side and bottom panels first; the central panel takes what is left.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) && !self.generating {
-            self.start_new_chat();
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("main_composer")));
-        }
+        self.ui_statusbar(ctx);
         self.ui_sidebar(ctx);
         self.ui_topbar(ctx);
         self.ui_canvas(ctx);
@@ -831,6 +864,38 @@ impl LmxApp {
                 Tab::Server => self.ui_server(ui),
                 Tab::Diagnostics => self.ui_diagnostics(ui),
             });
+        self.ui_palette(ctx);
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let hit = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
+        if hit(Key::K) {
+            self.palette = self.palette.is_none().then(Palette::default);
+        }
+        if hit(Key::N) && !self.generating {
+            self.new_chat_focused(ctx);
+        }
+        if hit(Key::B) {
+            self.show_chats = !self.show_chats;
+        }
+        if hit(Key::I) {
+            self.toggle_inspector(ctx);
+        }
+        if hit(Key::J) {
+            self.tab = Tab::Chat;
+            self.toggle_canvas();
+        }
+        for (key, tab) in [(Key::Num1, Tab::Chat), (Key::Num2, Tab::Models), (Key::Num3, Tab::Server), (Key::Num4, Tab::Diagnostics)] {
+            if hit(key) {
+                self.tab = tab;
+            }
+        }
+    }
+
+    fn new_chat_focused(&mut self, ctx: &egui::Context) {
+        self.start_new_chat();
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("main_composer")));
     }
 }
 

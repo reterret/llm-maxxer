@@ -186,6 +186,8 @@ fn push_inline(job: &mut LayoutJob, text: &str, style: &TextFormat) {
             "`" => {
                 f.font_id = mono_font(size - 1.5);
                 f.background = SURFACE_HI;
+                // The mono face sits higher than the prose face; a shorter line box, bottom aligned, evens the baselines.
+                f.line_height = f.line_height.map(|h| h - 2.0);
                 push(job, &inner[..c], &f);
             }
             "**" => {
@@ -230,17 +232,32 @@ pub fn draw_block(ui: &mut egui::Ui, block: &Block, table_id: egui::Id) {
             ui.add_space(*gap);
         }
         Block::Table(rows) => {
-            ui.add_space(12.0);
-            egui::ScrollArea::horizontal().id_salt(table_id).show(ui, |ui| {
-                egui::Grid::new(table_id.with("grid")).spacing(Vec2::new(24.0, 6.0)).show(ui, |ui| {
-                    for row in rows {
-                        for cell in row {
-                            ui.add(egui::Label::new(cell.clone()).selectable(true));
-                        }
-                        ui.end_row();
-                    }
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(14, 9))
+                .show(ui, |ui| {
+                    egui::ScrollArea::horizontal().id_salt(table_id).show(ui, |ui| {
+                        // Painted after the rows, once the header's height is known.
+                        let rule = ui.painter().add(egui::Shape::Noop);
+                        let grid = egui::Grid::new(table_id.with("grid")).spacing(Vec2::new(28.0, 9.0)).show(ui, |ui| {
+                            let mut head_bottom = 0.0;
+                            for (n, row) in rows.iter().enumerate() {
+                                for cell in row {
+                                    let r = ui.add(egui::Label::new(cell.clone()).selectable(true));
+                                    if n == 0 {
+                                        head_bottom = f32::max(head_bottom, r.rect.bottom());
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                            head_bottom
+                        });
+                        let y = grid.inner + 4.5;
+                        ui.painter().set(rule, egui::Shape::hline(grid.response.rect.x_range(), y, Stroke::new(1.0_f32, BORDER_HI)));
+                    });
                 });
-            });
             ui.add_space(10.0);
         }
         Block::Rule => {

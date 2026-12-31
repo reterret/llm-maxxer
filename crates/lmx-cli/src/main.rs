@@ -48,7 +48,7 @@ OPTIONS:
   --ctx <N>                Max context length (default: 8192)
   --kv <TYPE>              KV cache quant: f16 | q8_0 | q4_0 (default: f16)
   --no-spec                Disable adaptive Prompt Lookup speculative decoding
-  --vram-mb <N>            VRAM budget in MiB (default: 10600)
+  --vram-mb <N>            VRAM budget in MiB (default: auto, the card minus 384)
   --ram-cap-mb <N>         Hard host RAM pool ceiling in MiB (default: 512)
   --chat                   Apply model chat template in `run`
   --no-direct-io           Disable FILE_FLAG_NO_BUFFERING / O_DIRECT
@@ -185,6 +185,9 @@ fn cmd_bench(device: i32, nvme_file: Option<String>, as_json: bool) -> Result<()
 }
 
 fn cmd_inspect(path: &str, vram_mb: u64, ram_cap_mb: u64) -> Result<(), String> {
+    // Inspection also works without a GPU, planning for a 12 GB card then.
+    let total_vram = CudaContext::new(0).and_then(|c| c.try_mem_info()).map(|m| m.1).unwrap_or(12 << 30);
+    let vram_mb = lmx_models::resolve_vram_budget_mb(vram_mb, total_vram);
     let g = GgufFile::open(path)?;
     let (trunk, exp_tot, n_exp, slot_b) = g.split_trunk_and_experts();
     let plan = MemoryTierPlan::compute(
@@ -232,6 +235,64 @@ fn cmd_inspect(path: &str, vram_mb: u64, ram_cap_mb: u64) -> Result<(), String> 
     println!("  -> Expert NVMe: {} experts ({})", plan.nvme_only_experts, format_bytes(plan.nvme_only_bytes));
     println!("  Mode          : {}", if plan.full_vram() { "FULL VRAM (idealized estimate)" } else { "TIERED VRAM + PINNED RAM + DIRECT-NVME STREAM (idealized estimate)" });
     println!("Inspector RSS : {}", display_byte_probe(try_current_rss_bytes()));
+    Ok(())
+}
+
+/// The head_dim=128 flash kernels split positions across warps, so they need sequences long
+/// enough to fill every warp, run the unrolled loop and leave a remainder. f16 is checked
+/// against the CPU; quantized decode is checked against the 4-warp prefill kernel.
+fn flash_long_context_oracles(
+    ctx: &CudaContext,
+    k: &GpuKernels,
+    check_close: &dyn Fn(&str, &[f32], &[f32], f32) -> Result<(), String>,
+) -> Result<(), String> {
+    let (nh, nk, hd, max_c) = (8usize, 2usize, 128usize, 1024usize);
+    let sc = 1.0 / (hd as f32).sqrt();
+    let kv = |p: usize, i: usize, step: f32| ((i * 3 + p * 17) as f32 * step).sin();
+    let q: Vec<f32> = (0..nh * hd).map(|i| (i as f32 * 0.09).sin() * 1.7).collect();
+    let dq = ctx.upload_vec_f32(&q)?;
+    let out = ctx.alloc(nh * hd * 4)?;
+    for kvq in [KvQuant::F16, KvQuant::Q8_0, KvQuant::Q4_0] {
+        let bytes = if kvq == KvQuant::F16 { max_c * nk * hd * 2 } else { kvq.cache_bytes(max_c, nk, hd) };
+        let (kc, vc) = (ctx.alloc(bytes)?, ctx.alloc(bytes)?);
+        let (mut kh, mut vh) = (Vec::new(), Vec::new());
+        for p in 0..1000 {
+            let kk: Vec<f32> = (0..nk * hd).map(|i| kv(p, i, 0.013)).collect();
+            let vv: Vec<f32> = (0..nk * hd).map(|i| kv(p, i, 0.019)).collect();
+            let (dk, dv) = (ctx.upload_vec_f32(&kk)?, ctx.upload_vec_f32(&vv)?);
+            k.kv_store_q(kvq, kc.ptr, vc.ptr, dk.ptr, dv.ptr, nk, hd, max_c, p)?;
+            ctx.sync_compute()?;
+            kh.push(kk.iter().map(|&x| f16_to_f32(f32_to_f16(x))).collect::<Vec<f32>>());
+            vh.push(vv.iter().map(|&x| f16_to_f32(f32_to_f16(x))).collect::<Vec<f32>>());
+        }
+        for (seq, window) in [(1usize, 0usize), (17, 0), (63, 0), (64, 0), (65, 0), (333, 0), (1000, 0), (1000, 300)] {
+            let want = if kvq == KvQuant::F16 {
+                let first = if window > 0 && seq > window { seq - window } else { 0 };
+                let mut want = vec![0.0f32; nh * hd];
+                for h in 0..nh {
+                    let kvh = h / (nh / nk) * hd;
+                    let mut score: Vec<f32> = (first..seq)
+                        .map(|p| (0..hd).map(|d| q[h * hd + d] * kh[p][kvh + d]).sum::<f32>() * sc)
+                        .collect();
+                    softmax_inplace(&mut score);
+                    for d in 0..hd {
+                        want[h * hd + d] = (first..seq).map(|p| score[p - first] * vh[p][kvh + d]).sum();
+                    }
+                }
+                want
+            } else {
+                k.attn_prefill_batch_q(kvq, out.ptr, dq.ptr, kc.ptr, vc.ptr, nh, nk, hd, seq - 1, 1, sc, window)?;
+                ctx.download_vec_f32(&out, nh * hd)?
+            };
+            k.attn_decode_q(kvq, out.ptr, dq.ptr, kc.ptr, vc.ptr, nh, nk, hd, seq, sc, window)?;
+            let by_len = ctx.download_vec_f32(&out, nh * hd)?;
+            check_close(&format!("flash_decode_{kvq:?}_s{seq}_w{window}"), &by_len, &want, 5e-3)?;
+            let pos = ctx.upload_bytes(&((seq - 1) as u32).to_le_bytes())?;
+            k.attn_decode_dpos_q(kvq, out.ptr, dq.ptr, kc.ptr, vc.ptr, nh, nk, hd, pos.ptr, sc, window)?;
+            let by_pos = ctx.download_vec_f32(&out, nh * hd)?;
+            check_close(&format!("flash_dpos_{kvq:?}_s{seq}_w{window}"), &by_pos, &want, 5e-3)?;
+        }
+    }
     Ok(())
 }
 
@@ -569,6 +630,8 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
             }
         }
         check_close("attn_mqa_256", &ctx.download_vec_f32(&dao, nh * hd)?, &want_ao, 5e-3)?;
+
+        flash_long_context_oracles(&ctx, &k, &check_close)?;
 
         // Quantized KV cache oracles (Q8_0 & Q4_0, both seq_len and dpos, with GQA + SWA window!)
         for kvq in [KvQuant::Q8_0, KvQuant::Q4_0] {
@@ -1332,7 +1395,7 @@ fn run_main() -> Result<(), String> {
     let cmd = args[0].as_str();
     let rest = &args[1..];
     let device: i32 = flag_val(rest, &["--device"]).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let vram_mb: u64 = flag_val(rest, &["--vram-mb"]).and_then(|v| v.parse().ok()).unwrap_or(10_600);
+    let vram_mb: u64 = flag_val(rest, &["--vram-mb"]).and_then(|v| v.parse().ok()).unwrap_or(0);
     let ram_cap_mb: u64 = flag_val(rest, &["--ram-cap-mb"]).and_then(|v| v.parse().ok()).unwrap_or(512);
     let max_ctx: usize = flag_val(rest, &["--ctx"]).and_then(|v| v.parse().ok()).unwrap_or(8192);
     let kv_quant: KvQuant = match flag_val(rest, &["--kv", "--kv-quant"]) {

@@ -10,27 +10,27 @@ use eframe::egui::{
 use std::sync::Arc;
 
 // Layered neutral obsidian elevation (zero harsh wireframe white borders)
-pub const SIDEBAR_BG: Color32 = Color32::from_rgb(16, 19, 25);
-pub const CANVAS_BG: Color32 = Color32::from_rgb(12, 15, 20);
-pub const SURFACE: Color32 = Color32::from_rgb(23, 28, 36);
-pub const SURFACE_HI: Color32 = Color32::from_rgb(33, 40, 51);
-pub const SURFACE_IN: Color32 = Color32::from_rgb(12, 16, 22);
+pub const SIDEBAR_BG: Color32 = Color32::from_rgb(13, 15, 18);
+pub const CANVAS_BG: Color32 = Color32::from_rgb(17, 19, 23);
+pub const SURFACE: Color32 = Color32::from_rgb(23, 26, 31);
+pub const SURFACE_HI: Color32 = Color32::from_rgb(33, 37, 44);
+pub const SURFACE_IN: Color32 = Color32::from_rgb(12, 14, 17);
 
-pub const BORDER: Color32 = Color32::from_rgb(39, 46, 57);
-pub const BORDER_HI: Color32 = Color32::from_rgb(60, 72, 86);
-pub const TRACK_BG: Color32 = Color32::from_rgb(34, 40, 52);
+pub const BORDER: Color32 = Color32::from_rgb(38, 42, 50);
+pub const BORDER_HI: Color32 = Color32::from_rgb(56, 62, 73);
+pub const TRACK_BG: Color32 = Color32::from_rgb(36, 41, 49);
 
-pub const TEXT: Color32 = Color32::from_rgb(241, 245, 250);
-pub const TEXT_SEC: Color32 = Color32::from_rgb(175, 186, 201);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(137, 152, 173);
+pub const TEXT: Color32 = Color32::from_rgb(236, 239, 243);
+pub const TEXT_SEC: Color32 = Color32::from_rgb(170, 178, 190);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(124, 133, 147);
 
-pub const ACCENT: Color32 = Color32::from_rgb(95, 227, 196);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(22, 51, 49);
-pub const ACCENT_BORDER: Color32 = Color32::from_rgb(54, 124, 111);
-pub const ACCENT_INK: Color32 = Color32::from_rgb(6, 33, 30);
+pub const ACCENT: Color32 = Color32::from_rgb(84, 214, 182);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(20, 46, 41);
+pub const ACCENT_BORDER: Color32 = Color32::from_rgb(47, 112, 98);
+pub const ACCENT_INK: Color32 = Color32::from_rgb(5, 30, 24);
 
-pub const CYAN: Color32 = Color32::from_rgb(119, 183, 251);
-pub const CYAN_SOFT: Color32 = Color32::from_rgb(26, 41, 63);
+pub const CYAN: Color32 = Color32::from_rgb(122, 175, 245);
+pub const CYAN_SOFT: Color32 = Color32::from_rgb(24, 37, 58);
 
 pub const RUST: Color32 = Color32::from_rgb(250, 179, 104);
 pub const RUST_SOFT: Color32 = Color32::from_rgb(44, 24, 16);
@@ -65,18 +65,18 @@ pub fn enable_dark_titlebar() {
             cb_attribute: u32,
         ) -> i32;
     }
-    let title: Vec<u16> = "LLM Maxxer — Big models. Tiny RAM. Pure Rust.\0".encode_utf16().collect();
+    let title: Vec<u16> = "LLM Maxxer\0".encode_utf16().collect();
     unsafe {
         let hwnd = FindWindowW(core::ptr::null(), title.as_ptr());
         if !hwnd.is_null() {
             let dark: i32 = 1;
             // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
             let _ = DwmSetWindowAttribute(hwnd, 20, (&dark as *const i32).cast(), 4);
-            // DWMWA_CAPTION_COLOR = 35 -> BGR 0x00100C0A (#0A0C10)
-            let caption: u32 = 0x0010_0C0A;
+            // DWMWA_CAPTION_COLOR = 35, BGR of SIDEBAR_BG.
+            let caption: u32 = 0x0012_0F0D;
             let _ = DwmSetWindowAttribute(hwnd, 35, (&caption as *const u32).cast(), 4);
-            // DWMWA_BORDER_COLOR = 34 -> BGR 0x00241E1A (#1A1E24)
-            let border: u32 = 0x0024_1E1A;
+            // DWMWA_BORDER_COLOR = 34, BGR of BORDER.
+            let border: u32 = 0x0032_2A26;
             let _ = DwmSetWindowAttribute(hwnd, 34, (&border as *const u32).cast(), 4);
         }
     }
@@ -200,8 +200,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     v.widgets.hovered.corner_radius = CornerRadius::same(8);
 
     // Active
-    v.widgets.active.bg_fill = Color32::from_rgb(35, 43, 58);
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(35, 43, 58);
+    v.widgets.active.bg_fill = SURFACE_HI;
+    v.widgets.active.weak_bg_fill = SURFACE_HI;
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_BORDER);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, ACCENT);
     v.widgets.active.corner_radius = CornerRadius::same(8);
@@ -226,6 +226,10 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.text_styles.insert(egui::TextStyle::Button, semibold(12.8));
     style.text_styles.insert(egui::TextStyle::Small, body_font(11.5));
     style.text_styles.insert(egui::TextStyle::Monospace, mono_font(12.0));
+
+    style.spacing.interact_size.y = 26.0;
+    style.spacing.menu_margin = Margin::same(8);
+    style.interaction.tooltip_delay = 0.35;
 
     ctx.set_style_of(egui::Theme::Dark, style.clone());
     ctx.set_style(style);
@@ -339,7 +343,6 @@ pub enum Icon {
     Server,
     Diag,
     Folder,
-    Refresh,
     Panel,
     Send,
     Stop,
@@ -352,6 +355,9 @@ pub enum Icon {
     Close,
     Down,
     Check,
+    Search,
+    Chip,
+    Bolt,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -399,20 +405,28 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([Pos2::new(b.min.x, b.min.y), Pos2::new(b.min.x + r * 0.72, b.min.y)], st);
             painter.line_segment([Pos2::new(b.min.x + r * 0.08, b.min.y - r * 0.28), Pos2::new(b.min.x + r * 0.65, b.min.y - r * 0.28)], st);
         }
-        Icon::Refresh => {
-            let segs = 14;
-            let mut pts = Vec::with_capacity(segs);
-            for i in 0..segs {
-                let a = -0.3 + (i as f32 / (segs - 1) as f32) * 5.1;
-                pts.push(Pos2::new(c.x + a.cos() * r * 0.8, c.y + a.sin() * r * 0.8));
-            }
-            painter.add(egui::Shape::line(pts, st));
-            painter.circle_filled(Pos2::new(c.x + r * 0.76, c.y - r * 0.24), 1.8, color);
-        }
         Icon::Panel => {
             let b = Rect::from_center_size(c, Vec2::new(r * 1.9, r * 1.55));
             painter.rect_stroke(b, CornerRadius::same(3), st, StrokeKind::Middle);
             painter.line_segment([Pos2::new(b.max.x - r * 0.6, b.min.y), Pos2::new(b.max.x - r * 0.6, b.max.y)], st);
+        }
+        Icon::Search => {
+            painter.circle_stroke(c - Vec2::splat(r * 0.18), r * 0.62, st);
+            painter.line_segment([c + Vec2::splat(r * 0.27), c + Vec2::splat(r * 0.8)], st);
+        }
+        Icon::Chip => {
+            painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(r * 1.3)), CornerRadius::same(2), st, StrokeKind::Middle);
+            painter.rect_filled(Rect::from_center_size(c, Vec2::splat(r * 0.45)), CornerRadius::same(1), color);
+            for k in [-0.35, 0.35] {
+                for side in [-1.0f32, 1.0] {
+                    painter.line_segment([c + Vec2::new(k * r, side * r * 0.65), c + Vec2::new(k * r, side * r * 0.98)], st);
+                    painter.line_segment([c + Vec2::new(side * r * 0.65, k * r), c + Vec2::new(side * r * 0.98, k * r)], st);
+                }
+            }
+        }
+        Icon::Bolt => {
+            let pts = [(0.15, -0.95), (-0.55, 0.12), (-0.02, 0.12), (-0.18, 0.95), (0.58, -0.18), (0.04, -0.18)];
+            painter.add(egui::Shape::closed_line(pts.iter().map(|&(x, y)| c + Vec2::new(x, y) * r).collect(), st));
         }
         Icon::Down => {
             painter.line_segment([Pos2::new(c.x - r * 0.55, c.y - r * 0.28), Pos2::new(c.x, c.y + r * 0.28)], st);
@@ -473,18 +487,49 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
     }
 }
 
-pub fn nav_row(ui: &mut egui::Ui, icon: Icon, label: &str, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+/// Icon tile in the left rail, with an accent bar on the active page.
+pub fn rail_button(ui: &mut egui::Ui, icon: Icon, active: bool, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
+    let t = ui.ctx().animate_bool_responsive(resp.id, active);
+    let tile = Rect::from_center_size(rect.center(), Vec2::splat(38.0));
     let p = ui.painter();
     if active || resp.hovered() {
-        p.rect_filled(rect, 8, if active { ACCENT_SOFT } else { SURFACE_HI });
+        p.rect_filled(tile, CornerRadius::same(10), if active { ACCENT_SOFT } else { SURFACE_HI });
+    }
+    if t > 0.01 {
+        let bar = Rect::from_center_size(Pos2::new(rect.left() + 1.5, rect.center().y), Vec2::new(3.0, 22.0 * t));
+        p.rect_filled(bar, CornerRadius::same(2), ACCENT);
     }
     let fg = if active { ACCENT } else if resp.hovered() { TEXT } else { TEXT_SEC };
-    let center = Pos2::new(rect.left() + 22.0, rect.center().y);
-    paint_icon(p, Rect::from_center_size(center, Vec2::splat(18.0)), icon, fg);
-    p.text(center + Vec2::X * 22.0, egui::Align2::LEFT_CENTER, label,
-        if active { semibold(14.0) } else { body_font(14.0) }, fg);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    paint_icon(p, Rect::from_center_size(rect.center(), Vec2::splat(20.0)), icon, fg);
+    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Keyboard shortcut drawn as a small key cap.
+pub fn kbd(p: &egui::Painter, right_center: Pos2, label: &str) -> Rect {
+    let g = p.layout_no_wrap(label.to_owned(), body_font(10.5), TEXT_DIM);
+    let rect = Rect::from_min_max(
+        Pos2::new(right_center.x - g.size().x - 12.0, right_center.y - 9.0),
+        Pos2::new(right_center.x, right_center.y + 9.0),
+    );
+    p.rect(rect, CornerRadius::same(5), SURFACE_IN, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+    p.galley(rect.center() - g.size() * 0.5, g, TEXT_DIM);
+    rect
+}
+
+/// A titled group of related settings.
+pub fn group<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    section_title(ui, title);
+    ui.add_space(2.0);
+    let r = surface_card()
+        .inner_margin(Margin::same(13))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner;
+    ui.add_space(10.0);
+    r
 }
 
 /// Square borderless icon button.

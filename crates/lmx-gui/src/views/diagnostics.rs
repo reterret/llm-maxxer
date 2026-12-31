@@ -36,13 +36,23 @@ impl LmxApp {
                     error_card(ui, e);
                 }
                 if self.doctor.is_none() && self.bench.is_none() && self.oracles.is_empty() && !self.diag_busy {
-                    surface_card().show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(20.0);
-                            let hint = "Choose a check above to see results for this device.";
-                            ui.label(RichText::new(hint).font(body_font(13.5)).color(TEXT_SEC));
-                            ui.add_space(20.0);
-                        });
+                    ui.columns(3, |cols| {
+                        let cards = [
+                            (Icon::Chip, "Check GPU", "Driver, memory, compute capability and how long the PTX kernels take to compile."),
+                            (Icon::Check, "Test kernels", "Runs every hand-written kernel against a CPU reference and reports the largest error."),
+                            (Icon::Bolt, "Benchmarks", "Measures GPU memory, matrix multiply, PCIe and drive read bandwidth."),
+                        ];
+                        for (c, (icon, title, text)) in cols.iter_mut().zip(cards) {
+                            surface_card().show(c, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.set_min_height(108.0);
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), eframe::egui::Sense::hover());
+                                paint_icon(ui.painter(), r, icon, ACCENT);
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(title).font(semibold(14.0)).color(TEXT));
+                                ui.label(RichText::new(text).font(body_font(12.5)).color(TEXT_SEC));
+                            });
+                        }
                     });
                 }
                 if let Some(d) = &self.doctor {

@@ -20,6 +20,7 @@ use std::time::Instant;
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub max_ctx: usize,
+    /// Ceiling on total GPU memory in use, counting other applications. 0 = automatic.
     pub vram_budget_mb: u64,
     pub ram_cap_mb: u64,
     pub direct_io: bool,
@@ -31,12 +32,25 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             max_ctx: 8192,
-            vram_budget_mb: 10_600,
+            vram_budget_mb: 0,
             ram_cap_mb: 512,
             direct_io: true,
             kv_quant: KvQuant::F16,
             speculative: true,
         }
+    }
+}
+
+/// Left free below the card's capacity by the automatic budget, for the desktop compositor.
+const AUTO_VRAM_MARGIN_MB: u64 = 384;
+
+/// Resolves a VRAM budget of 0 (automatic) against the card's capacity. A fixed default made
+/// models that nearly fill the card stream weights from disk on every token.
+pub fn resolve_vram_budget_mb(requested_mb: u64, total_vram_bytes: u64) -> u64 {
+    if requested_mb > 0 {
+        requested_mb
+    } else {
+        (total_vram_bytes / (1024 * 1024)).saturating_sub(AUTO_VRAM_MARGIN_MB)
     }
 }
 
@@ -125,6 +139,8 @@ impl<'a> Engine<'a> {
             readers.push(r);
         }
 
+        let mut opts = opts;
+        opts.vram_budget_mb = resolve_vram_budget_mb(opts.vram_budget_mb, ctx.try_mem_info()?.1);
         let vram_budget = opts.vram_budget_mb.saturating_mul(1024 * 1024);
         let ram_cap = opts.ram_cap_mb.saturating_mul(1024 * 1024);
         let arch = gguf.arch().to_string();

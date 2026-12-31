@@ -7603,7 +7603,7 @@ impl<'a> GpuKernels<'a> {
         } else {
             self.k_attn_decode_dpos_f16
         };
-        self.ctx.launch(f, (nh, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+        self.ctx.launch(f, (nh, 1, 1), flash_decode_block(hdim == 128 && (q & 15) == 0 && (out & 15) == 0), 0, self.ctx.compute_stream, &mut args)
     }
 
     pub fn gemm_reg_stats(&self) -> String {
@@ -7740,7 +7740,7 @@ impl<'a> GpuKernels<'a> {
         } else {
             self.k_attn_decode_f16
         };
-        self.ctx.launch(f, (nh, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+        self.ctx.launch(f, (nh, 1, 1), flash_decode_block(hdim == 128 && (q & 15) == 0 && (out & 15) == 0), 0, self.ctx.compute_stream, &mut args)
     }
 
     pub fn kv_store_q(
@@ -7862,7 +7862,7 @@ impl<'a> GpuKernels<'a> {
             &scale as *const _ as *mut c_void,
             &wu as *const _ as *mut c_void,
         ];
-        self.ctx.launch(func, (nh, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+        self.ctx.launch(func, (nh, 1, 1), flash_decode_block(hdim == 128 && (q & 15) == 0 && (out & 15) == 0), 0, self.ctx.compute_stream, &mut args)
     }
 
     pub fn attn_decode_dpos_q(
@@ -7906,7 +7906,7 @@ impl<'a> GpuKernels<'a> {
             &scale as *const _ as *mut c_void,
             &wu as *const _ as *mut c_void,
         ];
-        self.ctx.launch(func, (nh, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+        self.ctx.launch(func, (nh, 1, 1), flash_decode_block(hdim == 128 && (q & 15) == 0 && (out & 15) == 0), 0, self.ctx.compute_stream, &mut args)
     }
 
     pub fn is_dp4a_supported(qt: QuantType, cols: usize) -> bool {
@@ -10373,4 +10373,10 @@ DONE:
 }}
 "#
     )
+}
+
+/// Block shape for single-token attention: the flash kernels run many warps per head, the
+/// generic fallbacks expect one 128-thread block.
+fn flash_decode_block(flash: bool) -> (u32, u32, u32) {
+    (if flash { crate::ptx_batch::FLASH_DECODE_WARPS * 32 } else { 128 }, 1, 1)
 }

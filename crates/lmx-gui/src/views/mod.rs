@@ -5,8 +5,10 @@ mod chat;
 mod diagnostics;
 mod inspector;
 mod models;
+mod palette;
 mod server;
 mod sidebar;
+mod statusbar;
 mod topbar;
 
 pub(crate) use crate::theme::*;
@@ -83,4 +85,43 @@ pub fn error_card(ui: &mut egui::Ui, text: &str) {
         ui.label(RichText::new(text).font(body_font(13.0)).color(Color32::from_rgb(255, 195, 206)));
     });
     ui.add_space(12.0);
+}
+
+/// One line of text, cut with an ellipsis at `max_w`, centred on `left_center`.
+pub fn truncated(p: &egui::Painter, left_center: egui::Pos2, text: &str, font: egui::FontId, color: Color32, max_w: f32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(1.0));
+    let g = p.layout_job(job);
+    p.galley(egui::pos2(left_center.x, left_center.y - g.size().y * 0.5), g, color);
+}
+
+/// A rounded text box with a magnifier.
+pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, id: egui::Id) -> egui::Response {
+    let focused = ui.memory(|m| m.has_focus(id));
+    egui::Frame::new()
+        .fill(SURFACE_IN)
+        .stroke(egui::Stroke::new(1.0_f32, if focused { ACCENT_BORDER } else { BORDER }))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(9, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
+                paint_icon(ui.painter(), r, Icon::Search, TEXT_DIM);
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .id(id)
+                        .frame(false)
+                        .font(body_font(13.0))
+                        .hint_text(RichText::new(hint).color(TEXT_DIM))
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .inner
+        })
+        .inner
+}
+
+/// Label and colours saying whether a checkpoint fits the VRAM budget.
+pub fn fit_tag(full_vram: bool) -> (&'static str, Color32, Color32) {
+    if full_vram { ("Fits in VRAM", ACCENT, ACCENT_SOFT) } else { ("Streams", CYAN, CYAN_SOFT) }
 }

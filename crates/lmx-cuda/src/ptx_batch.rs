@@ -6,6 +6,14 @@
 
 pub const MAX_BATCH_Q8: usize = 64;
 
+/// Warps per single-token decode CTA. A head scans the whole cache, so its latency (and the
+/// slowdown as a reply grows) is set by how many positions are in flight at once.
+pub const FLASH_DECODE_WARPS: u32 = 32;
+/// Warps per prefill CTA, which already runs one CTA per head *and* token.
+pub const FLASH_PREFILL_WARPS: u32 = 4;
+/// Positions each warp loads before it consumes the first one (f16 cache only).
+const FLASH_UNROLL: u32 = 4;
+
 pub fn build_ptx_batch_all() -> String {
     let mut s = String::with_capacity(128 * 1024);
     s.push_str(&build_ptx_batch_ops());
@@ -14,8 +22,8 @@ pub fn build_ptx_batch_all() -> String {
     s
 }
 
-/// Barrier-free register-only Flash-Decoding for `head_dim = 128` (4 warps split KV positions,
-/// 0 barriers inside POS_LOOP, 1 single barrier at FINISH, vectorized `v2.u32` f16 loads!).
+/// Barrier-free register-only Flash-Decoding for `head_dim = 128`: warps split the KV positions,
+/// with no barrier inside the position loops and a single one before the per-warp results merge.
 fn build_ptx_flash_attn_hd128() -> String {
     let mut s = String::with_capacity(28 * 1024);
     for (name, kv_mode, kind) in [
@@ -140,21 +148,27 @@ fn ptx_flash_attn_hd128(name: &str, kv_mode: u32, kind: u32) -> String {
         ld.global.nc.u8 %r16, [%rd10+3]; shr.u32 %r16, %r16, %r18; and.b32 %r16, %r16, 15; cvt.rn.f32.u32 %fv3, %r16; sub.f32 %fv3, %fv3, 0f41000000; mul.f32 %fv3, %fv3, %fd;"#,
         ),
     };
+    let warps = if kind == 2 { FLASH_PREFILL_WARPS } else { FLASH_DECODE_WARPS };
+    let unrolled = if kv_mode == 0 { flash_unrolled_f16(warps) } else { String::new() };
+    let merge = flash_merge(warps);
+    let acc_len = warps * 128;
     format!(
         r#"
 .visible .entry {name}(
 {params}
 ) {{
-    // 1 CTA = 128 threads (4 warps) per (q_head, b). 4 elems/lane in registers, 0 barriers in loop, 1 barrier total!
-    .shared .align 16 .f32 s_acc[512];
-    .shared .align 4 .f32 s_m[4];
-    .shared .align 4 .f32 s_l[4];
+    // 1 CTA = {warps} warps per (q_head, b). 4 elems/lane in registers, 0 barriers in loop, 1 barrier total.
+    .shared .align 16 .f32 s_acc[{acc_len}];
+    .shared .align 4 .f32 s_m[{warps}];
+    .shared .align 4 .f32 s_l[{warps}];
     .reg .pred %p<5>;
     .reg .u32 %r<20>;
     .reg .s32 %s<4>;
     .reg .u64 %rd<13>;
     .reg .f32 %f<8>, %fq<4>, %fa<4>, %fk<4>, %fv<4>, %fm, %fl, %fd, %fsc, %fs, %fr, %fmn, %falpha, %fw;
     .reg .b16 %h<4>;
+    .reg .u32 %uk<8>, %uv<8>;
+    .reg .u64 %uka<4>, %uva<4>;
 
     ld.param.u64 %rd0, [p_out];
     ld.param.u64 %rd1, [p_q];
@@ -167,9 +181,9 @@ fn ptx_flash_attn_hd128(name: &str, kv_mode: u32, kind: u32) -> String {
     mul.f32 %fsc, %fsc, 0f3FB8AA3B; // scale * log2(e)
 
     mov.u32 %r5, %ctaid.x;        // q_head
-    mov.u32 %r6, %tid.x;          // 0..127
+    mov.u32 %r6, %tid.x;
     and.b32 %r7, %r6, 31;         // lane 0..31
-    shr.u32 %r8, %r6, 5;          // warp 0..3
+    shr.u32 %r8, %r6, 5;          // warp
 {seq_and_row}
 
     div.u32 %r9, %r0, %r1;
@@ -204,9 +218,9 @@ POS_READY:
     cvt.u64.u32 %rd6, %r13;
     add.u64 %rd7, %rd2, %rd6; add.u64 %rd7, %rd7, %rd4;
     add.u64 %rd8, %rd3, %rd6; add.u64 %rd8, %rd8, %rd4;
-    shl.b32 %r19, %r10, 2;        // 4 * tok_stride_bytes
+    mul.lo.u32 %r19, %r10, {warps};   // warps * tok_stride_bytes
     cvt.u64.u32 %rd12, %r19;
-
+{unrolled}
 POS_LOOP:
     setp.ge.u32 %p0, %r12, %r3;
     @%p0 bra FINISH;
@@ -233,7 +247,7 @@ POS_LOOP:
     mul.f32 %fa3, %fa3, %falpha; fma.rn.f32 %fa3, %fw, %fv3, %fa3;
     add.u64 %rd7, %rd7, %rd12;
     add.u64 %rd8, %rd8, %rd12;
-    add.u32 %r12, %r12, 4;
+    add.u32 %r12, %r12, {warps};
     bra POS_LOOP;
 
 FINISH:
@@ -249,30 +263,7 @@ MERGE_SYNC:
     bar.sync 0;
     setp.eq.u32 %p0, %r8, 0;
     @!%p0 bra DONE;
-    mov.u32 %r14, s_m;
-    ld.shared.f32 %f0, [%r14]; ld.shared.f32 %f1, [%r14+4]; ld.shared.f32 %f2, [%r14+8]; ld.shared.f32 %f3, [%r14+12];
-    mov.u32 %r14, s_l;
-    ld.shared.f32 %f4, [%r14]; ld.shared.f32 %f5, [%r14+4]; ld.shared.f32 %f6, [%r14+8]; ld.shared.f32 %f7, [%r14+12];
-    max.f32 %fmn, %f0, %f1; max.f32 %fmn, %fmn, %f2; max.f32 %fmn, %fmn, %f3;
-    setp.gt.f32 %p1, %f4, 0f00000000; mov.f32 %fk0, 0f00000000; @%p1 sub.f32 %fk0, %f0, %fmn; @%p1 ex2.approx.ftz.f32 %fk0, %fk0;
-    setp.gt.f32 %p2, %f5, 0f00000000; mov.f32 %fk1, 0f00000000; @%p2 sub.f32 %fk1, %f1, %fmn; @%p2 ex2.approx.ftz.f32 %fk1, %fk1;
-    setp.gt.f32 %p3, %f6, 0f00000000; mov.f32 %fk2, 0f00000000; @%p3 sub.f32 %fk2, %f2, %fmn; @%p3 ex2.approx.ftz.f32 %fk2, %fk2;
-    setp.gt.f32 %p4, %f7, 0f00000000; mov.f32 %fk3, 0f00000000; @%p4 sub.f32 %fk3, %f3, %fmn; @%p4 ex2.approx.ftz.f32 %fk3, %fk3;
-    mul.f32 %fl, %f4, %fk0;
-    fma.rn.f32 %fl, %f5, %fk1, %fl;
-    fma.rn.f32 %fl, %f6, %fk2, %fl;
-    fma.rn.f32 %fl, %f7, %fk3, %fl;
-    rcp.approx.ftz.f32 %fl, %fl;
-    // Merge 4 warps' accumulators (warp 0 lane r7 reads offset r7*16 + w*512)
-    mov.u32 %r13, s_acc; shl.b32 %r14, %r7, 4; add.u32 %r13, %r13, %r14;
-    ld.shared.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%r13];
-    mul.f32 %fa0, %fa0, %fk0; mul.f32 %fa1, %fa1, %fk0; mul.f32 %fa2, %fa2, %fk0; mul.f32 %fa3, %fa3, %fk0;
-    ld.shared.v4.f32 {{%fv0, %fv1, %fv2, %fv3}}, [%r13+512];
-    fma.rn.f32 %fa0, %fv0, %fk1, %fa0; fma.rn.f32 %fa1, %fv1, %fk1, %fa1; fma.rn.f32 %fa2, %fv2, %fk1, %fa2; fma.rn.f32 %fa3, %fv3, %fk1, %fa3;
-    ld.shared.v4.f32 {{%fv0, %fv1, %fv2, %fv3}}, [%r13+1024];
-    fma.rn.f32 %fa0, %fv0, %fk2, %fa0; fma.rn.f32 %fa1, %fv1, %fk2, %fa1; fma.rn.f32 %fa2, %fv2, %fk2, %fa2; fma.rn.f32 %fa3, %fv3, %fk2, %fa3;
-    ld.shared.v4.f32 {{%fv0, %fv1, %fv2, %fv3}}, [%r13+1536];
-    fma.rn.f32 %fa0, %fv0, %fk3, %fa0; fma.rn.f32 %fa1, %fv1, %fk3, %fa1; fma.rn.f32 %fa2, %fv2, %fk3, %fa2; fma.rn.f32 %fa3, %fv3, %fk3, %fa3;
+{merge}
     mul.f32 %fa0, %fa0, %fl; mul.f32 %fa1, %fa1, %fl; mul.f32 %fa2, %fa2, %fl; mul.f32 %fa3, %fa3, %fl;
     shl.b32 %r12, %r11, 9; add.u32 %r12, %r12, %r14;
     cvt.u64.u32 %rd6, %r12; add.u64 %rd9, %rd0, %rd6;
@@ -282,6 +273,77 @@ DONE:
 }}
 "#
     )
+}
+
+/// `FLASH_UNROLL` positions per iteration with every load issued up front, so their latencies
+/// overlap. Positions left over fall through to the single-step loop.
+fn flash_unrolled_f16(warps: u32) -> String {
+    let mut s = String::from("POS_UNROLLED:\n");
+    s += &format!(
+        "    add.u32 %r19, %r12, {};\n    setp.ge.u32 %p0, %r19, %r3;\n    @%p0 bra POS_LOOP;\n",
+        (FLASH_UNROLL - 1) * warps
+    );
+    s += "    mov.u64 %uka0, %rd7;\n    mov.u64 %uva0, %rd8;\n";
+    for u in 1..FLASH_UNROLL {
+        let p = u - 1;
+        s += &format!("    add.u64 %uka{u}, %uka{p}, %rd12;\n    add.u64 %uva{u}, %uva{p}, %rd12;\n");
+    }
+    for u in 0..FLASH_UNROLL {
+        let (a, b) = (2 * u, 2 * u + 1);
+        s += &format!("    ld.global.nc.v2.u32 {{%uk{a}, %uk{b}}}, [%uka{u}];\n");
+        s += &format!("    ld.global.nc.v2.u32 {{%uv{a}, %uv{b}}}, [%uva{u}];\n");
+    }
+    for u in 0..FLASH_UNROLL {
+        let (a, b) = (2 * u, 2 * u + 1);
+        s += &format!("    mov.b32 {{%h0, %h1}}, %uk{a};\n    mov.b32 {{%h2, %h3}}, %uk{b};\n");
+        for i in 0..4 {
+            s += &format!("    cvt.f32.f16 %fk{i}, %h{i};\n");
+        }
+        s += "    mul.f32 %fs, %fq0, %fk0;\n";
+        for i in 1..4 {
+            s += &format!("    fma.rn.f32 %fs, %fq{i}, %fk{i}, %fs;\n");
+        }
+        for d in [16, 8, 4, 2, 1] {
+            s += &format!("    shfl.sync.bfly.b32 %fr, %fs, {d}, 31, 0xffffffff;\n    add.f32 %fs, %fs, %fr;\n");
+        }
+        s += "    mul.f32 %fs, %fs, %fsc;\n    max.f32 %fmn, %fm, %fs;\n";
+        s += "    sub.f32 %falpha, %fm, %fmn;\n    ex2.approx.ftz.f32 %falpha, %falpha;\n";
+        s += "    sub.f32 %fw, %fs, %fmn;\n    ex2.approx.ftz.f32 %fw, %fw;\n";
+        s += "    fma.rn.f32 %fl, %fl, %falpha, %fw;\n    mov.f32 %fm, %fmn;\n";
+        s += &format!("    mov.b32 {{%h0, %h1}}, %uv{a};\n    mov.b32 {{%h2, %h3}}, %uv{b};\n");
+        for i in 0..4 {
+            s += &format!("    cvt.f32.f16 %fv{i}, %h{i};\n");
+            s += &format!("    mul.f32 %fa{i}, %fa{i}, %falpha;\n    fma.rn.f32 %fa{i}, %fw, %fv{i}, %fa{i};\n");
+        }
+    }
+    s += &format!("    add.u64 %rd7, %uka{}, %rd12;\n", FLASH_UNROLL - 1);
+    s += &format!("    add.u64 %rd8, %uva{}, %rd12;\n", FLASH_UNROLL - 1);
+    s += &format!("    add.u32 %r12, %r12, {};\n    bra POS_UNROLLED;\n", FLASH_UNROLL * warps);
+    s
+}
+
+/// Warp 0 combines the per-warp partial softmaxes. Warps that saw no position are skipped.
+fn flash_merge(warps: u32) -> String {
+    let mut s = String::from("    mov.f32 %fmn, 0fFF800000;\n");
+    for w in 0..warps {
+        s += &format!("    ld.shared.f32 %fs, [s_m+{}];\n    max.f32 %fmn, %fmn, %fs;\n", 4 * w);
+    }
+    s += "    mov.f32 %fl, 0f00000000;\n    mov.u32 %r13, s_acc;\n    shl.b32 %r14, %r7, 4;\n    add.u32 %r13, %r13, %r14;\n";
+    for i in 0..4 {
+        s += &format!("    mov.f32 %fa{i}, 0f00000000;\n");
+    }
+    for w in 0..warps {
+        s += &format!("    ld.shared.f32 %fr, [s_l+{}];\n    setp.gt.f32 %p1, %fr, 0f00000000;\n    @!%p1 bra MERGE_{w};\n", 4 * w);
+        s += &format!("    ld.shared.f32 %fs, [s_m+{}];\n    sub.f32 %fw, %fs, %fmn;\n    ex2.approx.ftz.f32 %fw, %fw;\n", 4 * w);
+        s += "    fma.rn.f32 %fl, %fr, %fw, %fl;\n";
+        s += &format!("    ld.shared.v4.f32 {{%fv0, %fv1, %fv2, %fv3}}, [%r13+{}];\n", 512 * w);
+        for i in 0..4 {
+            s += &format!("    fma.rn.f32 %fa{i}, %fv{i}, %fw, %fa{i};\n");
+        }
+        s += &format!("MERGE_{w}:\n");
+    }
+    s += "    rcp.approx.ftz.f32 %fl, %fl;";
+    s
 }
 
 fn swar_sign(v: &str, nib: &str, tmp: &str, mask: &str) -> String {

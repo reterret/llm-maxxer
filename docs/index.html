@@ -71,7 +71,7 @@
         </div>
         <a class="link" href="#quickstart">Build the desktop app <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
       </div>
-      <p class="lead">The Rust desktop app uses egui for chat, model inspection and GPU diagnostics. Select a recorded RTX 5070 run below to compare speed and memory use.</p>
+      <p class="lead">The Rust desktop app is built with egui: searchable chats, a Ctrl+K command palette, live memory meters, automatic VRAM budgeting, model inspection and GPU diagnostics. Select a recorded RTX 5070 run below to compare speed and memory use.</p>
       <div class="window">
         <aside class="library">
           <div><img src="assets/llm-maxxer.svg" alt="" width="25" height="21">LLM Maxxer</div>
@@ -157,12 +157,12 @@
           </select>
           <div class="presets" role="group" aria-label="GPU presets">
             <button data-vram="8" data-ram="512">8 GiB</button>
-            <button data-vram="10.6" data-ram="512">RTX 5070</button>
+            <button data-vram="11.6" data-ram="512">RTX 5070</button>
             <button data-vram="16" data-ram="1024">16 GiB</button>
             <button data-vram="24" data-ram="2048">24 GiB</button>
           </div>
           <label for="sim-vram">VRAM budget <output id="sim-vram-val"></output></label>
-          <input id="sim-vram" type="range" min="4" max="24" step="0.2" value="10.6">
+          <input id="sim-vram" type="range" min="4" max="24" step="0.2" value="11.6">
           <label for="sim-ram">Host RAM cap <output id="sim-ram-val"></output></label>
           <input id="sim-ram" type="range" min="256" max="4096" step="128" value="512">
         </div>
@@ -187,7 +187,38 @@
         </div>
         <a class="link" href="https://github.com/reterret/llm-maxxer#before-and-after">See test settings <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
       </div>
-      <p class="lead">Median tokens per second across three release runs on Windows. Each pair uses the same prompt, F16 KV cache, direct reads and a 512 MiB host budget.</p>
+      <p class="lead">Long replies now keep their speed, and Muse Glimmer 1.5 30B runs fully from GPU memory. Tokens per second on an RTX 5070 with F16 KV, 4,096 context and temperature 0.8.</p>
+      <div class="comparison">
+        <table>
+          <thead><tr><th>Workload</th><th>Before</th><th>After</th><th>Change</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>Muse Glimmer 1.5 · 30B</strong><span>Decode · was streaming from SSD</span></td>
+              <td>0.9</td><td>49.5</td>
+              <td><div class="delta"><div class="track"><span style="width:100%"></span></div>55×</div></td>
+            </tr>
+            <tr>
+              <td><strong>Muse Glimmer 1.5 · 30B</strong><span>Prompt processing</span></td>
+              <td>15.5</td><td>173</td>
+              <td><div class="delta"><div class="track"><span style="width:100%"></span></div>11×</div></td>
+            </tr>
+            <tr>
+              <td><strong>Nanbeige 4.3 · 3B</strong><span>1,536-token reply</span></td>
+              <td>64.6</td><td>99.6</td>
+              <td><div class="delta"><div class="track"><span style="width:54%"></span></div>+54%</div></td>
+            </tr>
+            <tr>
+              <td><strong>Nanbeige 4.3 · 3B</strong><span>Last 128 tokens of that reply</span></td>
+              <td>48.0</td><td>95.4</td>
+              <td><div class="delta"><div class="track"><span style="width:99%"></span></div>+99%</div></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">One release run per build on Windows, compared with <a href="https://github.com/reterret/llm-maxxer/commit/940d798">940d798</a>, each at its default VRAM budget. The old Muse run generated 32 tokens, the new one 384.</p>
+      <details class="more">
+        <summary>Earlier runs and memory usage</summary>
+        <p class="lead">Previous release: median of three runs per configuration.</p>
       <div class="comparison">
         <table>
           <thead><tr><th>Workload</th><th>Before</th><th>After</th><th>Change</th></tr></thead>
@@ -226,8 +257,6 @@
         </table>
       </div>
       <p class="note">Baseline <a href="https://github.com/reterret/llm-maxxer/commit/2ad0781">2ad0781</a> compared with <a href="https://github.com/reterret/llm-maxxer/commit/9941818">9941818</a>. Repetitive prompts favor greedy prompt lookup decoding. The Qwen3 tests used a synthetic fixture. Model loading is excluded.</p>
-      <details class="more">
-        <summary>Earlier runs and memory usage</summary>
         <div class="scroll" role="region" aria-label="Historical measurements" tabindex="0">
           <table>
           <thead>
