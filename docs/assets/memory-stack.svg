@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 640 540">
+  <title>Three memory tiers</title>
+  <defs>
+    <linearGradient id="edge">
+      <stop stop-color="#354950"/><stop offset=".04" stop-color="#18242c"/><stop offset=".46" stop-color="#111a23"/>
+      <stop offset=".49" stop-color="#2a3942"/><stop offset=".5" stop-color="#476168"/>
+      <stop offset=".52" stop-color="#23343e"/><stop offset=".75" stop-color="#18232e"/><stop offset="1" stop-color="#0f161f"/>
+    </linearGradient>
+    <linearGradient id="surface" x1="0" x2="1" y1=".2" y2=".7">
+      <stop stop-color="#1e303a"/><stop offset=".55" stop-color="#111a22"/><stop offset="1" stop-color="#26373e"/>
+    </linearGradient>
+    <linearGradient id="silicon" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#42646a"/><stop offset=".3" stop-color="#1f3237"/><stop offset=".8" stop-color="#0c1e24"/><stop offset="1" stop-color="#2c5054"/>
+    </linearGradient>
+    <pattern id="mesh" width="13" height="13" patternUnits="userSpaceOnUse">
+      <path d="M0 13V0H13" fill="none" stroke="currentColor" stroke-opacity=".2"/>
+      <circle cx="1" cy="1" r=".9" fill="#bccfd9" opacity=".4"/>
+    </pattern>
+    <pattern id="pins" width="5" height="14" patternUnits="userSpaceOnUse">
+      <path d="M1 0v14" stroke="#a7d3d3" stroke-width="2"/>
+    </pattern>
+    <pattern id="backplane" width="90" height="47" patternUnits="userSpaceOnUse">
+      <path d="M0 0L90 47M0 47L90 0" fill="none" stroke="#7cd8e9" stroke-opacity=".16" stroke-width=".7"/>
+      <circle cx="45" cy="23.5" r="1.4" fill="#a0ebf4" opacity=".5"/>
+    </pattern>
+    <radialGradient id="fade"><stop offset=".3" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+    <mask id="vignette"><ellipse cx="298" cy="293" rx="375" ry="291" fill="url(#fade)"/></mask>
+    <filter id="glow" x="-50%" y="-100%" width="200%" height="300%">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+    <filter id="bloom" x="-75%" y="-100%" width="250%" height="300%">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+    <g id="traces" stroke="currentColor" fill="none" stroke-width="1.2">
+      <path d="M-57-53v-21l-21-21v-15m27 57v-23l-16-16v-9m22 48v-26l-15-15v-26m22 67v-29l-9-9v-15m15 53v-30l-7-7v-27m14 64v-32l-6-6v-12m12 50v-53l-8-8v-9m15 70v-40m7 40v-57m7 57v-30l13-13v-17m-6 60v-27l16-16m-9 43v-23l25-25v-12m-19 60v-20l28-28h20m-21 48v-17l14-14h25m-32 31v-14l7-7h18m-19 21v-11l4-4h38l14-14"/>
+      <g fill="currentColor">
+        <circle cx="-78" cy="-110" r="1.8"/><circle cx="-60" cy="-120" r="2"/><circle cx="-39" cy="-117" r="1.6"/>
+        <circle cx="-12" cy="-93" r="2"/><circle cx="-5" cy="-110" r="1.5"/><circle cx="15" cy="-113" r="2"/>
+        <circle cx="55" cy="-101" r="1.8"/><circle cx="61" cy="-84" r="1.8"/><circle cx="102" cy="-82" r="1.6"/>
+      </g>
+    </g>
+    <g id="rail">
+      <rect x="-59" y="-75" width="118" height="14" fill="url(#pins)"/>
+      <path d="M-118-115h24v3h-24zm0 6h17v3h-17zm0 6h10v3h-10z" fill="currentColor" opacity=".85"/>
+      <path d="M-70-132h140" stroke="currentColor" stroke-width="3" stroke-dasharray="1 4" opacity=".8"/>
+      <circle cx="123" cy="-123" r="5" fill="#0c131a" stroke="#72979e"/>
+      <circle cx="123" cy="-123" r="1.6" fill="currentColor"/>
+    </g>
+    <g id="board">
+      <rect x="-143" y="-143" width="286" height="286" rx="17" fill="url(#surface)" stroke="currentColor" stroke-width="1.3"/>
+      <rect x="-138" y="-138" width="276" height="276" rx="14" fill="url(#mesh)" stroke="currentColor" stroke-opacity=".45"/>
+      <g opacity=".54">
+        <use xlink:href="#traces"/><use xlink:href="#traces" transform="rotate(90)"/>
+        <use xlink:href="#traces" transform="rotate(180)"/><use xlink:href="#traces" transform="rotate(270)"/>
+      </g>
+      <use xlink:href="#rail"/><use xlink:href="#rail" transform="rotate(90)"/>
+      <use xlink:href="#rail" transform="rotate(180)"/><use xlink:href="#rail" transform="rotate(270)"/>
+    </g>
+    <path id="rim" d="M-195 0Q-195 4-189 7L-13 99Q0 106 13 99L189 7Q195 4 195 0" fill="none"/>
+    <g id="plate">
+      <use xlink:href="#rim" y="19" stroke="currentColor" stroke-width="14" opacity=".42" filter="url(#bloom)"/>
+      <path d="M-195 0v22q0 4 6 7l176 92q13 7 26 0l176-92q6-3 6-7V0Z" fill="url(#edge)" stroke="currentColor" stroke-opacity=".55"/>
+      <use xlink:href="#rim" y="16" stroke="#050a10" stroke-width="8"/>
+      <use xlink:href="#rim" y="16" stroke="currentColor" stroke-width="7" filter="url(#glow)"/>
+      <use xlink:href="#rim" y="16" stroke="currentColor" stroke-width="2.6"/>
+      <use xlink:href="#rim" y="5" stroke="#cfedf5" stroke-opacity=".3"/>
+      <use xlink:href="#board" transform="matrix(.707 .37 -.707 .37 0 0)"/>
+      <path d="M-167 23l62 32M-70 74l33 17M148 33l18-9" stroke="#070b10" stroke-width="5" stroke-dasharray="2 2.8"/>
+      <path d="M44 88l25-13M74 72l10-5M89 64l5-3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    </g>
+    <g id="die">
+      <rect x="-65" y="-65" width="130" height="130" rx="10" fill="#122329" stroke="#98adaf" stroke-width="2"/>
+      <rect x="-60" y="-60" width="120" height="120" rx="8" fill="url(#silicon)" stroke="#5cecd6" stroke-width="1"/>
+      <rect x="-54" y="-54" width="108" height="108" rx="5" fill="none" stroke="#689c9d" stroke-opacity=".4"/>
+    </g>
+    <path id="brand" d="M0 82 17 29h21L21 82ZM30 82 56 2h21L51 82ZM60 82 79 22h21L81 82Z" fill="#7effdf"/>
+    <g id="link">
+      <path d="M-156 43v105M-142 50v105M-128 57v105M-25 116v105M0 128v105M25 116v105M128 57v105M142 50v105M156 43v105" fill="none" stroke="currentColor" opacity=".5" stroke-dasharray="2 5"/>
+      <path d="M-142 84v27M-128 125v17M0 165v16M25 133v19M128 79v27M156 92v16" stroke="currentColor" stroke-width="1.7"/>
+    </g>
+    <g id="module">
+      <rect width="53" height="36" x="-26" y="-18" rx="4" stroke="currentColor" fill="#0e1620" stroke-opacity=".75"/>
+      <path d="M-20-10h40m-40 5h40m-40 5h40m-40 5h40m-40 5h40" stroke="currentColor" opacity=".38"/>
+    </g>
+    <g id="memory">
+      <use xlink:href="#module" x="32" y="96"/><use xlink:href="#module" x="-32" y="96"/>
+      <use xlink:href="#module" x="-96" y="0" transform="rotate(-90 -96 0)"/>
+      <use xlink:href="#module" x="-96" y="64" transform="rotate(-90 -96 64)"/>
+      <use xlink:href="#module" x="96" y="0" transform="rotate(90 96 0)"/>
+      <use xlink:href="#module" x="96" y="64" transform="rotate(90 96 64)"/>
+    </g>
+    <g id="label">
+      <path d="M0 0h33l28-15h37" stroke="currentColor" stroke-opacity=".78" fill="none"/>
+      <circle r="5" fill="currentColor" opacity=".25"/><circle r="2.5" fill="currentColor"/>
+      <circle cx="98" cy="-15" r="2.5" fill="currentColor"/>
+    </g>
+  </defs>
+  <path d="M0 0h640v540H0z" fill="url(#backplane)" mask="url(#vignette)"/>
+  <g transform="translate(268 152)">
+    <ellipse rx="163" ry="57" cy="270" fill="#7384ff" opacity=".13" filter="url(#bloom)"/>
+    <g transform="translate(0 210)" color="#ac94ff">
+      <use xlink:href="#plate"/>
+      <use xlink:href="#memory" transform="matrix(.707 .37 -.707 .37 0 0)"/>
+    </g>
+    <g transform="translate(0 105)" color="#71baff">
+      <use xlink:href="#link"/>
+      <use xlink:href="#plate"/>
+      <use xlink:href="#memory" transform="matrix(.707 .37 -.707 .37 0 0)"/>
+    </g>
+    <g color="#60f4cf">
+      <use xlink:href="#link"/>
+      <use xlink:href="#plate"/>
+      <ellipse rx="108" ry="54" fill="currentColor" opacity=".24" filter="url(#bloom)"/>
+      <use xlink:href="#die" transform="matrix(.707 .37 -.707 .37 0 -3)"/>
+      <use xlink:href="#die" transform="matrix(.707 .37 -.707 .37 0 -10)"/>
+      <g transform="matrix(.54 .28 -.54 .28 0 -10) translate(-50 -42)">
+        <use xlink:href="#brand" filter="url(#glow)" opacity=".65"/>
+        <use xlink:href="#brand"/>
+      </g>
+    </g>
+  </g>
+  <g font-family="Consolas,monospace" font-size="16" letter-spacing=".7" font-weight="bold">
+    <g transform="translate(431 153)" color="#70f0d0"><use xlink:href="#label"/><text x="107" y="-9" fill="currentColor">VRAM</text></g>
+    <g transform="translate(431 258)" color="#86bfff"><use xlink:href="#label"/><text x="107" y="-9" fill="currentColor">HOST RAM</text></g>
+    <g transform="translate(431 363)" color="#bba7ff"><use xlink:href="#label"/><text x="107" y="-9" fill="currentColor">NVMe SSD</text></g>
+  </g>
+</svg>

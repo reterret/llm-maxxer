@@ -1,639 +1,235 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" id="top">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>LLM Maxxer — Big models. Tiny RAM. Pure Rust.</title>
-  <meta name="description" content="Pure-Rust local dense and MoE LLM inference engine and native desktop app tuned for RTX 5070 (Blackwell sm_120) with unbuffered Direct-NVMe SSD streaming and tiny host RAM. Public domain under The Unlicense." />
-  <meta property="og:title" content="LLM Maxxer — Big models. Tiny RAM. Pure Rust." />
-  <meta property="og:description" content="Run 95B-A7B MoE models on a 12 GB RTX 5070 inside 273 MiB RAM. Native Rust CLI, OpenAI API server, and pure-Rust desktop app." />
-  <meta property="og:type" content="website" />
-  <meta name="theme-color" content="#05070c" />
-  <link rel="icon" type="image/svg+xml" href="assets/llm-maxxer.svg" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LLM Maxxer — Local LLM inference in Rust</title>
+  <meta name="description" content="Run dense and mixture-of-experts GGUF models locally with a Rust engine that streams weights across GPU memory, host RAM and NVMe storage.">
+  <meta property="og:title" content="LLM Maxxer — Big models. Tiny RAM.">
+  <meta property="og:description" content="Explore the native desktop app, estimate memory use and compare RTX 5070 benchmarks.">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#090e13">
+  <link rel="icon" type="image/svg+xml" href="assets/llm-maxxer.svg">
+  <link rel="preload" href="assets/inter.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
 </head>
 <body>
-  <div class="aurora" aria-hidden="true">
-    <span class="orb orb-1"></span>
-    <span class="orb orb-2"></span>
-    <span class="orb orb-3"></span>
-  </div>
-  <div class="grid-bg" aria-hidden="true"></div>
-
+  <a href="#main" class="skip">Skip to content</a>
   <header id="site-header">
     <div class="wrap nav">
-      <a class="brand" href="#top" aria-label="LLM Maxxer home">
-        <img src="assets/llm-maxxer.svg" alt="LLM Maxxer logo" width="34" height="34" />
-        <span class="brand-word">LLM <span class="accent">Maxxer</span></span>
-      </a>
-
-      <nav class="nav-links" aria-label="Primary navigation">
-        <a href="#desktop">Desktop App</a>
-        <a href="#updates">What&rsquo;s New</a>
-        <a href="#architecture">3-Tier Engine</a>
+      <a class="brand" href="#top"><img src="assets/llm-maxxer.svg" width="38" height="32" alt="">LLM Maxxer</a>
+      <nav id="links" aria-label="Main">
+        <a href="#desktop">Desktop</a>
+        <a href="#architecture">Engine</a>
         <a href="#simulator">Simulator</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#models">Models</a>
         <a href="#quickstart">Quickstart</a>
       </nav>
-
-      <div class="nav-actions">
-        <a class="btn btn-sm btn-primary" href="https://github.com/reterret/llm-maxxer" target="_blank" rel="noopener">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-          GitHub
-        </a>
-        <button id="menu-toggle" class="icon-btn" type="button" aria-label="Toggle menu" aria-expanded="false">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
-        </button>
+      <div class="actions">
+        <a class="btn github" href="https://github.com/reterret/llm-maxxer"><svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg> GitHub <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+        <button id="menu-toggle" aria-label="Toggle navigation" aria-controls="links" aria-expanded="false"><svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 12h18M3 19h18"/></svg></button>
       </div>
-    </div>
-    <div id="mobile-nav" class="mobile-nav" hidden>
-      <a href="#desktop">Desktop App</a>
-      <a href="#updates">What&rsquo;s New</a>
-      <a href="#architecture">3-Tier Engine</a>
-      <a href="#simulator">Tier Simulator</a>
-      <a href="#benchmarks">Benchmarks</a>
-      <a href="#models">Models</a>
-      <a href="#quickstart">Quickstart</a>
     </div>
   </header>
 
-  <main id="top">
-    <!-- HERO -->
-    <section class="hero wrap">
-      <div class="neural-orbit" aria-hidden="true">
-        <div class="orbit-glow"></div>
-        <svg class="neural-mesh" viewBox="0 0 640 640" fill="none">
-          <defs>
-            <linearGradient id="neural-g1" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stop-color="#8CFF00" stop-opacity="0.45"/>
-              <stop offset="50%" stop-color="#22D3EE" stop-opacity="0.32"/>
-              <stop offset="100%" stop-color="#0082FB" stop-opacity="0.45"/>
-            </linearGradient>
-            <linearGradient id="neural-g2" x1="100%" y1="0%" x2="0%" y2="100%">
-              <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.38"/>
-              <stop offset="55%" stop-color="#FF6B2B" stop-opacity="0.34"/>
-              <stop offset="100%" stop-color="#8CFF00" stop-opacity="0.28"/>
-            </linearGradient>
-          </defs>
-          <circle cx="320" cy="320" r="290" stroke="url(#neural-g1)" stroke-width="1" stroke-dasharray="6 10"/>
-          <circle cx="320" cy="320" r="218" stroke="url(#neural-g2)" stroke-width="1" stroke-dasharray="3 8"/>
-          <circle cx="320" cy="320" r="144" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
-          <!-- Neural synapse chords across the orbital field -->
-          <path d="M320 30 Q435 190 610 320" stroke="url(#neural-g1)" stroke-width="1"/>
-          <path d="M610 320 Q435 450 320 610" stroke="url(#neural-g2)" stroke-width="1"/>
-          <path d="M320 610 Q205 450 30 320" stroke="url(#neural-g1)" stroke-width="1"/>
-          <path d="M30 320 Q205 190 320 30" stroke="url(#neural-g2)" stroke-width="1"/>
-          <line x1="320" y1="30" x2="320" y2="610" stroke="rgba(255,255,255,0.05)" stroke-width="1"/>
-          <line x1="30" y1="320" x2="610" y2="320" stroke="rgba(255,255,255,0.05)" stroke-width="1"/>
-          <path d="M115 115 Q320 265 525 115" stroke="rgba(34,211,238,0.18)" stroke-width="1"/>
-          <path d="M115 525 Q320 375 525 525" stroke="rgba(255,107,43,0.18)" stroke-width="1"/>
-          <!-- Synaptic nodes -->
-          <circle cx="474" cy="166" r="3" fill="#22D3EE" opacity="0.75"/>
-          <circle cx="474" cy="474" r="3" fill="#FF6B2B" opacity="0.75"/>
-          <circle cx="166" cy="474" r="3" fill="#0082FB" opacity="0.8"/>
-          <circle cx="166" cy="166" r="3" fill="#8CFF00" opacity="0.75"/>
-          <circle cx="320" cy="102" r="2.5" fill="#8CFF00" opacity="0.55"/>
-          <circle cx="538" cy="320" r="2.5" fill="#22D3EE" opacity="0.55"/>
-          <circle cx="320" cy="538" r="2.5" fill="#FF6B2B" opacity="0.55"/>
-          <circle cx="102" cy="320" r="2.5" fill="#0082FB" opacity="0.55"/>
-        </svg>
-
-        <div class="orbit-ring-counter"></div>
-
-        <div class="orbit-track">
-          <div class="orbit-node node-qwen">
-            <div class="orbit-badge">
-              <img src="assets/qwen.svg" alt="" width="28" height="28" />
-            </div>
+  <main id="main">
+    <div class="hero">
+      <div class="wrap intro">
+        <div class="pitch">
+          <div class="eyebrow"><i></i> Local inference engine</div>
+          <h1>Big models.<br><span>Tiny RAM.</span></h1>
+          <p>Run large language models on a single GPU. Stream weights directly from NVMe to keep host memory low.</p>
+          <div class="actions">
+            <a class="btn primary" href="#quickstart">Get started <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+            <a class="btn" href="#benchmarks"><svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16M6 15V9m6 6V4m6 11v-4"/></svg> Benchmarks</a>
           </div>
-          <div class="orbit-node node-deepseek">
-            <div class="orbit-badge">
-              <img src="assets/deepseek.svg" alt="" width="28" height="28" />
-            </div>
-          </div>
-          <div class="orbit-node node-mistral">
-            <div class="orbit-badge">
-              <img src="assets/mistral.svg" alt="" width="28" height="28" />
-            </div>
-          </div>
-          <div class="orbit-node node-meta">
-            <div class="orbit-badge">
-              <img src="assets/meta.svg" alt="" width="28" height="28" />
-            </div>
-          </div>
-          <div class="orbit-node node-ling">
-            <div class="orbit-badge">
-              <img class="ling-logo" src="assets/ling.png" alt="" width="28" height="28" />
-            </div>
-          </div>
+          <div class="facts">Pure Rust <b>·</b> Native desktop <b>·</b> OpenAI-compatible API</div>
         </div>
-      </div>
-
-      <div class="pill-row reveal">
-        <span class="pill lime"><span class="dot pulse"></span>134 Clean-Room sm_120 PTX Kernels</span>
-        <span class="pill cyan"><span class="dot"></span>CLI + OpenAI API + Native Desktop App</span>
-        <span class="pill rust"><span class="dot"></span>Public Domain &bull; The Unlicense</span>
-      </div>
-
-      <h1 class="reveal">Big models.<br /><span class="grad">Tiny RAM. Pure Rust.</span></h1>
-      <p class="tagline-sub reveal">
-        Run dense, looped, and <strong>95B-A7B hybrid MoE</strong> models on a <strong>12&nbsp;GB RTX&nbsp;5070</strong> &mdash;
-        even past VRAM capacity &mdash; via unbuffered Direct-NVMe SSD streaming inside a hard host RAM ceiling.
-        Zero <code>nvcc</code>, zero Python, zero Electron.
-      </p>
-
-      <div class="hero-cta reveal">
-        <a class="btn btn-primary btn-lg" href="#desktop">
-          Launch Desktop App
-          <span aria-hidden="true">&rarr;</span>
+        <a class="diagram" href="#architecture" aria-label="Explore the three memory tiers">
+          <img src="assets/memory-stack.svg" fetchpriority="high" width="640" height="540" alt="Three stacked circuit boards for GPU VRAM, host RAM and NVMe storage">
         </a>
-        <a class="btn btn-lg" href="#quickstart">Build CLI in 10s</a>
-        <a class="btn btn-lg btn-ghost" href="#benchmarks">RTX 5070 Numbers</a>
       </div>
-
-      <!-- INTERACTIVE DESKTOP APP PREVIEW WINDOW -->
-      <div class="app-stage reveal" aria-label="LLM Maxxer Desktop interactive UI preview">
-        <div class="app-glow" aria-hidden="true"></div>
-        <div class="app-window">
-          <div class="win-chrome">
-            <div class="win-dots" aria-hidden="true">
-              <span class="d-r"></span><span class="d-y"></span><span class="d-g"></span>
-            </div>
-            <div class="win-title">
-              <img src="assets/llm-maxxer.svg" alt="" width="16" height="16" />
-              <span>LLM Maxxer Desktop &mdash; Big models. Tiny RAM. Pure Rust.</span>
-            </div>
-            <div class="win-switch" role="tablist" aria-label="Preview measured RTX 5070 run">
-              <button class="win-tab active" data-preview="m5nano148" role="tab" aria-selected="true" type="button">Mistral 5 Nano 148</button>
-              <button class="win-tab" data-preview="muse" role="tab" aria-selected="false" type="button">Muse Glimmer 1.5</button>
-              <button class="win-tab" data-preview="m5nano256" role="tab" aria-selected="false" type="button">256 SSD Stream</button>
-              <button class="win-tab" data-preview="nanbeige" role="tab" aria-selected="false" type="button">Nanbeige 4.3 3B</button>
-            </div>
-          </div>
-
-          <div class="win-body">
-            <!-- Left Sidebar -->
-            <aside class="win-side">
-              <div class="win-nav-item active">Chat Studio</div>
-              <div class="win-nav-item">Models &amp; Inspector</div>
-              <div class="win-nav-item">OpenAI API Server</div>
-              <div class="win-nav-item">Diagnostics &amp; Bench</div>
-              <div class="win-side-sep"></div>
-              <div class="win-mini-label">LOCAL GGUFS</div>
-              <div class="win-model-chip active" id="pv-chip-m5nano148" data-preview="m5nano148">
-                <strong>Mistral-5-Nano-148</strong>
-                <span>8.97 GiB &bull; nemochonk</span>
-              </div>
-              <div class="win-model-chip" id="pv-chip-muse" data-preview="muse">
-                <strong>Muse-Glimmer-1.5</strong>
-                <span>9.91 GiB &bull; 52L IQ3_S</span>
-              </div>
-              <div class="win-model-chip" id="pv-chip-m5nano256" data-preview="m5nano256">
-                <strong>Mistral-5-Nano-256</strong>
-                <span>13.50 GiB &bull; SSD stream</span>
-              </div>
-              <div class="win-model-chip" id="pv-chip-nanbeige" data-preview="nanbeige">
-                <strong>Nanbeige-4.3-3B</strong>
-                <span>2.39 GiB &bull; looped 2&times;</span>
-              </div>
-              <div class="win-rss-box">
-                <div class="win-kv"><span>Host RSS / Cap</span><strong id="pv-rss-side">273 / 512 MiB</strong></div>
-                <div class="win-bar"><span id="pv-rss-bar" style="width:53.4%;background:var(--cyan)"></span></div>
-              </div>
-            </aside>
-
-            <!-- Center Chat -->
-            <div class="win-chat">
-              <div class="win-top-pills">
-                <span id="pv-mode-pill" class="badge-chip lime">FULL VRAM</span>
-                <span id="pv-model-title" class="win-model-name">Mistral 5 Nano 95B-A7B (pruned148)</span>
-                <span class="badge-chip rust">DIRECT-NVME</span>
-              </div>
-
-              <div class="win-msg win-user">
-                <div class="win-msg-role cyan">YOU</div>
-                <div>What is the capital of France?</div>
-              </div>
-
-              <div class="win-msg win-asst">
-                <div class="win-msg-head">
-                  <span class="win-msg-role lime">LLM MAXXER</span>
-                  <span id="pv-msg-meta" class="mono dim">38.38 tok/s &bull; RSS 273.4 MiB &bull; NVMe 0.38 MiB</span>
-                </div>
-                <button class="win-think-toggle" id="pv-think-btn" type="button" aria-expanded="true">
-                  <span class="chev">&#9662;</span> Reasoning block (<span id="pv-think-tag">[THINK]</span>)
-                </button>
-                <div class="win-think-body" id="pv-think-body">
-                  The user is asking a straightforward factual question: the capital of France. That is Paris. Respond clearly and concisely.
-                </div>
-                <div class="win-answer" id="pv-answer">The capital of France is <strong>Paris</strong>.</div>
-              </div>
-
-              <div class="win-composer">
-                <span class="dim">Ask anything&hellip; (Enter to send, Shift+Enter newline)</span>
-                <span class="win-send">Send</span>
-              </div>
-            </div>
-
-            <!-- Right Telemetry Drawer -->
-            <aside class="win-tele">
-              <div class="win-mini-label lime">LIVE TELEMETRY</div>
-              <div class="win-tps-row">
-                <span id="pv-tps" class="mono">41.1</span>
-                <span class="dim">tok/s</span>
-              </div>
-              <svg class="win-spark" viewBox="0 0 180 42" preserveAspectRatio="none" aria-hidden="true">
-                <defs>
-                  <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#8CFF00" stop-opacity="0.34"/>
-                    <stop offset="100%" stop-color="#8CFF00" stop-opacity="0"/>
-                  </linearGradient>
-                </defs>
-                <path id="pv-spark-area" d="M0,34 L22,26 L44,18 L66,14 L88,16 L110,12 L132,14 L154,11 L180,12 L180,42 L0,42 Z" fill="url(#sparkFill)" />
-                <polyline id="pv-spark-line" points="0,34 22,26 44,18 66,14 88,16 110,12 132,14 154,11 180,12" fill="none" stroke="#8CFF00" stroke-width="2" />
-              </svg>
-              <div class="win-kv"><span>Prefill</span><strong id="pv-prefill">42.8 tok/s</strong></div>
-              <div class="win-kv"><span>VRAM Used</span><strong id="pv-vram">10,842 / 12,226 MiB</strong></div>
-              <div class="win-bar"><span id="pv-vram-bar" style="width:88.7%;background:var(--lime)"></span></div>
-              <div class="win-kv"><span>Host Peak</span><strong id="pv-peak" class="cyan">289.9 MiB</strong></div>
-              <div class="win-kv"><span>Experts</span><strong id="pv-experts">3,996 / 3,996</strong></div>
-              <div class="win-kv"><span>NVMe Read</span><strong id="pv-nvme" class="rust">0.38 MiB</strong></div>
-            </aside>
-          </div>
-        </div>
-        <p class="stage-caption">Interactive UI preview of <code>llm-maxxer-desktop</code> (pure-Rust <code>eframe</code>/<code>egui</code>). Switch tabs to inspect real measured RTX 5070 run telemetry.</p>
+    </div>
+    <div class="families">
+      <div class="wrap">
+        <span>Model families</span>
+        <a href="#models"><img src="assets/mistral.svg" width="32" height="32" alt="">Mistral AI</a>
+        <a href="#models"><img src="assets/deepseek.svg" width="32" height="32" alt="">DeepSeek</a>
+        <a href="#models"><img src="assets/qwen.svg" width="32" height="32" alt="">Qwen</a>
+        <a href="#models"><img src="assets/meta.svg" width="32" height="32" alt="">Meta</a>
+        <a href="#models"><img src="assets/ling.png" width="32" height="32" alt="">Ling</a>
       </div>
+    </div>
 
-      <!-- KPI STRIP -->
-      <div class="metrics reveal">
-        <div class="metric">
-          <div class="val lime"><span data-count="41.1" data-dec="1">41.1</span> tok/s</div>
-          <div class="lbl">Mistral 5 Nano 95B-A7B (<code>pruned148</code>, full VRAM)</div>
-        </div>
-        <div class="metric">
-          <div class="val cyan"><span data-count="15.2" data-dec="1">15.2</span> tok/s</div>
-          <div class="lbl">Mistral 5 Nano 13.5&nbsp;GiB SSD stream (exceeds VRAM)</div>
-        </div>
-        <div class="metric">
-          <div class="val rust"><span data-count="273" data-dec="0">273</span> MiB</div>
-          <div class="lbl">Host RSS running 95B-A7B inside 512&nbsp;MiB cap</div>
-        </div>
-        <div class="metric">
-          <div class="val"><span data-count="90.7" data-dec="1">90.7</span>%</div>
-          <div class="lbl">Dynamic VRAM expert hit rate on 13.5&nbsp;GiB model</div>
-        </div>
-      </div>
-
-      <!-- MODEL FAMILY LOGOS -->
-      <div class="logos-panel reveal">
-        <div class="logos-label">Engineered for frontier open-weight model families</div>
-        <div class="logos-grid">
-          <div class="logo-card logo-qwen">
-            <div class="logo-icon-wrap">
-              <img src="assets/qwen.svg" alt="Qwen logo" width="28" height="28" />
-            </div>
-            <div class="logo-meta">
-              <div class="name">Qwen</div>
-              <div class="sub">Qwen4 35B A3B &bull; Qwen3 MoE &bull; Engram PLE</div>
-              <span class="mini-status cyan">Spec + Kernel Verified*</span>
-            </div>
-          </div>
-
-          <div class="logo-card logo-deepseek">
-            <div class="logo-icon-wrap">
-              <img src="assets/deepseek.svg" alt="DeepSeek logo" width="28" height="28" />
-            </div>
-            <div class="logo-meta">
-              <div class="name">DeepSeek</div>
-              <div class="sub">Sigmoid + Bias MoE Routing &bull; Shared Experts</div>
-              <span class="mini-status cyan">Arch + Unit Verified*</span>
-            </div>
-          </div>
-
-          <div class="logo-card logo-mistral">
-            <div class="logo-icon-wrap">
-              <img src="assets/mistral.svg" alt="Mistral logo" width="28" height="28" />
-            </div>
-            <div class="logo-meta">
-              <div class="name">Mistral</div>
-              <div class="sub">Mistral 5 Nano 95B-A7B &bull; GDP + MQA</div>
-              <span class="mini-status lime">Live RTX 5070 Verified</span>
-            </div>
-          </div>
-
-          <div class="logo-card logo-meta-brand">
-            <div class="logo-icon-wrap">
-              <img src="assets/meta.svg" alt="Meta logo" width="28" height="28" />
-            </div>
-            <div class="logo-meta">
-              <div class="name">Meta</div>
-              <div class="sub">Muse Glimmer 1.5 30B &bull; 52L IQ3_S</div>
-              <span class="mini-status lime">Live RTX 5070 Verified</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- LATEST ENGINE CHANGES -->
-    <section id="updates" class="wrap">
-      <div class="sec-head reveal">
-        <div class="sec-kicker">Latest engine update</div>
-        <h2>What changed</h2>
-        <p>Real tiered weight streaming, source-derived Ling support, and fail-closed memory handling&mdash;with the verification limits stated explicitly.</p>
-      </div>
-      <div class="tiers reveal">
-        <article class="card cyan">
-          <span class="badge">Memory streaming</span>
-          <h3>VRAM + RAM + direct NVMe</h3>
-          <p>Large trunk and output packs now tier across stable VRAM, pinned host RAM, and direct SSD reads. Host-side weights and scratch are bounded, and failed memory probes no longer become misleading zero usage.</p>
-        </article>
-        <article class="card">
-          <span class="badge">Ling 3.3 Flash</span>
-          <h3>Experimental text-only runner</h3>
-          <p>Adds KDA, absorbed MLA, MoE, and sparse CSA at 2052+ tokens with strict converter-schema checks. <strong>No Ling model, GGUF, checkpoint, or weights were downloaded or tested.</strong></p>
-        </article>
-        <article class="card rust">
-          <span class="badge">RTX 5070 verification</span>
-          <h3>116 driver checks + 19 Ling oracles</h3>
-          <p>78 Rust tests passed with 2 ignored, 134 PTX kernels JIT-compiled, and synthetic GenericMoe output matched byte-for-byte across full-VRAM, forced-RAM, and forced-SSD modes.</p>
-        </article>
-      </div>
-      <p class="note reveal">Details and remaining limits: <a href="https://github.com/reterret/llm-maxxer/blob/main/docs/weight-streaming.md" target="_blank" rel="noopener">weight streaming</a> &middot; <a href="https://github.com/reterret/llm-maxxer/blob/main/docs/ling-3.3-bailingmoe3.md" target="_blank" rel="noopener">Ling support</a>. Real Ling placement, numerical parity, long-context performance, and Dense/Muse/Nemo/Qwen4 runtime fixture verification are not claimed.</p>
-    </section>
-
-    <!-- DESKTOP APP SPOTLIGHT -->
     <section id="desktop" class="wrap">
-      <div class="split reveal">
+      <div class="heading">
         <div>
-          <div class="sec-kicker left">Native Pure-Rust Desktop App</div>
-          <h2>Four studios. One tiny binary.<br /><span class="grad-sub">Zero Electron. Zero WebView2.</span></h2>
-          <p class="lead">
-            <strong>LLM Maxxer Desktop</strong> (<code>crates/lmx-gui</code>) runs natively on <code>eframe</code> / <code>egui</code> with the pure-Rust <code>glow</code> renderer. It links straight into the same inference crates as the CLI &mdash; no background Python daemon, no browser runtime eating 600&nbsp;MB before a model even loads.
-          </p>
-
-          <div class="feature-list">
-            <div class="feat">
-              <span class="feat-dot lime"></span>
-              <div>
-                <strong>Chat Studio &amp; Collapsible Reasoning</strong>
-                <p>Live streaming tokens, auto-split <code>&lt;think&gt;</code> and Mistral <code>[THINK]</code> accordions, instant mid-stream Stop button, and tok/s sparkline.</p>
-              </div>
-            </div>
-            <div class="feat">
-              <span class="feat-dot cyan"></span>
-              <div>
-                <strong>Models &amp; 3-Tier Inspector</strong>
-                <p>Auto-discovers local GGUF checkpoints, opens native file pickers, plots quant histograms, and simulates VRAM/RAM/NVMe placement without allocating VRAM.</p>
-              </div>
-            </div>
-            <div class="feat">
-              <span class="feat-dot rust"></span>
-              <div>
-                <strong>OpenAI API Server &amp; Diagnostics</strong>
-                <p>One-click <code>/v1/chat/completions</code> server toggle with live request counter, copyable <code>curl</code> / Python snippets, kernel oracle checklist, and bandwidth bars.</p>
-              </div>
-            </div>
-          </div>
+          <div class="kicker">Native desktop</div>
+          <h2>Chat with your local models.</h2>
         </div>
-
-        <div class="desktop-card">
-          <div class="code-chrome">
-            <span class="mono dim">Launch LLM Maxxer Desktop</span>
-            <button class="copy-btn" type="button">Copy</button>
-          </div>
-          <pre><span class="c"># Build &amp; launch the native pure-Rust desktop app</span>
-git clone https://github.com/reterret/llm-maxxer.git
-cd llm-maxxer
-cargo run --release -p lmx-gui
-
-<span class="c"># Or build just the standalone binary</span>
-cargo build --release -p lmx-gui
-./target/release/llm-maxxer-desktop</pre>
-          <div class="desktop-badges">
-            <div><span class="mono lime">eframe/egui</span><small>60+ fps native UI</small></div>
-            <div><span class="mono cyan">glow + Win32</span><small>No WebView2 / Node</small></div>
-            <div><span class="mono rust">Single Thread</span><small>Dedicated GPU worker</small></div>
-          </div>
-        </div>
+        <a class="link" href="#quickstart">Build the desktop app <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
       </div>
+      <p class="lead">The Rust desktop app uses egui for chat, model inspection and GPU diagnostics. Select a recorded RTX 5070 run below to compare speed and memory use.</p>
+      <div class="window">
+        <aside class="library">
+          <div><img src="assets/llm-maxxer.svg" alt="" width="25" height="21">LLM Maxxer</div>
+          <small>Recorded runs</small>
+          <div class="selectors" role="group" aria-label="Select a recorded model run">
+            <button data-preview="m5nano148" aria-pressed="true">Mistral 5 Nano<span>pruned148 · 8.97 GiB</span></button>
+            <button data-preview="m5nano256" aria-pressed="false">Mistral 5 Nano<span>pruned256 · 13.50 GiB</span></button>
+            <button data-preview="muse" aria-pressed="false">Muse Glimmer 1.5<span>30B · 9.91 GiB</span></button>
+            <button data-preview="nanbeige" aria-pressed="false">Nanbeige 4.3<span>3B · 2.39 GiB</span></button>
+          </div>
+          <div class="memory">
+            <div class="kv">Host RSS <strong id="pv-rss-side"></strong></div>
+            <div class="track"><span id="pv-rss-bar"></span></div>
+          </div>
+        </aside>
+        <div class="conversation">
+          <div class="chat-head"><span id="pv-model-title"></span><span id="pv-mode-pill" class="badge"></span></div>
+          <div class="messages">
+            <p id="pv-question"></p>
+            <div class="reply"><img src="assets/llm-maxxer.svg" width="22" height="18" alt=""> LLM Maxxer</div>
+            <p id="pv-answer"></p>
+            <details open>
+              <summary>Run details</summary>
+              <p id="pv-details"></p>
+            </details>
+          </div>
+          <div class="caption">Example conversation <span>Desktop preview</span></div>
+        </div>
+        <aside class="telemetry" aria-live="polite">
+          <small>Decode speed</small>
+          <div class="rate"><strong id="pv-tps"></strong> tok/s</div>
+          <svg viewBox="0 0 180 42" aria-hidden="true">
+            <defs><linearGradient id="spark" x2="0" y2="1"><stop stop-color="#5fe3c4" stop-opacity=".28"/><stop offset="1" stop-color="#5fe3c4" stop-opacity="0"/></linearGradient></defs>
+            <path id="pv-spark-area" fill="url(#spark)"/>
+            <polyline id="pv-spark-line" fill="none" stroke="#5fe3c4" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+          <div class="kv">Prefill <strong id="pv-prefill"></strong></div>
+          <div class="kv">VRAM <strong id="pv-vram"></strong></div>
+          <div class="track"><span id="pv-vram-bar"></span></div>
+          <div class="kv">Peak RSS <strong id="pv-peak"></strong></div>
+          <div class="kv">Experts <strong id="pv-experts"></strong></div>
+          <div class="kv">NVMe reads <strong id="pv-nvme"></strong></div>
+        </aside>
+      </div>
+      <p class="note">Preview based on earlier builds. The sparkline illustrates throughput. Chat text is an example.</p>
     </section>
 
-    <!-- 3-TIER ARCHITECTURE & DATAFLOW -->
     <section id="architecture" class="wrap">
-      <div class="sec-head reveal">
-        <div class="sec-kicker">Architecture</div>
-        <h2>Three memory tiers. Zero RAM bloat.</h2>
-        <p>LLM Maxxer loads <code>nvcuda.dll</code> / <code>libcuda.so.1</code> directly, JIT-compiles 134 clean-room <code>sm_120</code> PTX kernels (INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ, Flash-Decoding <code>hd128</code>, SWAR <code>dp4a</code> &amp; CUDA Graphs) in milliseconds, and bypasses the OS page cache with unbuffered Direct-NVMe reads.</p>
-      </div>
-
-      <!-- Animated dataflow diagram -->
-      <div class="flow-card reveal" aria-label="3-tier streaming dataflow diagram">
-        <div class="flow-node nvme-node">
-          <span class="flow-tag rust">TIER 3 &bull; NVME SSD</span>
-          <strong>DirectFileReader</strong>
-          <span class="mono">1.21 GB/s unbuffered</span>
-          <small>4 MiB aligned bounce buffer</small>
-        </div>
-        <div class="flow-link" aria-hidden="true">
-          <span class="flow-track"></span>
-          <span class="flow-packet p-rust"></span>
-          <span class="flow-label mono">O_DIRECT / NO_BUFFERING</span>
-        </div>
-        <div class="flow-node ram-node">
-          <span class="flow-tag cyan">TIER 2 &bull; HOST RAM</span>
-          <strong>BoundedRamPool</strong>
-          <span class="mono">&le; 512 MiB cap</span>
-          <small>Live RSS-aware eviction</small>
-        </div>
-        <div class="flow-link" aria-hidden="true">
-          <span class="flow-track"></span>
-          <span class="flow-packet p-cyan"></span>
-          <span class="flow-label mono">PCIe H2D &bull; 13.99 GB/s</span>
-        </div>
-        <div class="flow-node vram-node">
-          <span class="flow-tag lime">TIER 1 &bull; RTX 5070 GDDR7</span>
-          <strong>VramExpertPool</strong>
-          <span class="mono">90.7% hit rate</span>
-          <small>Tight-packed trunk + Zipf pool</small>
-        </div>
-        <div class="flow-link" aria-hidden="true">
-          <span class="flow-track"></span>
-          <span class="flow-packet p-lime"></span>
-          <span class="flow-label mono">582.7 GB/s copy v4</span>
-        </div>
-        <div class="flow-node ptx-node">
-          <span class="flow-tag violet">BLACKWELL sm_120</span>
-          <strong>134 PTX Kernels</strong>
-          <span class="mono">12.4 ms cached</span>
-          <small>Zero nvcc &bull; all oracles</small>
-        </div>
-      </div>
-
-      <div class="tiers reveal">
-        <article class="card">
-          <span class="badge">Tier 1 &bull; GDDR7</span>
-          <h3>Tight-Packed Trunk &amp; Zipf Pool</h3>
-          <p>Always-active dense weights, hyper-connections, Gated DeltaNet state, and FP16 KV cache stay pinned in GDDR7. When every MoE layer fits, layers pack tightly with zero padding. When spilling, oversized heterogeneous layers (e.g. <code>Q2_K</code>) pin while uniform <code>IQ2_XXS</code> experts share a single dynamic <code>VramExpertPool</code>.</p>
+      <div class="kicker">The engine</div>
+      <h2>Where the weights go.</h2>
+      <p class="lead">The engine keeps frequently used weights close to the GPU. When a model outgrows VRAM, it fetches the remaining weights as each layer needs them.</p>
+      <div class="tiers">
+        <article><svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></svg>
+          <small>01 / VRAM</small><h3>GPU memory</h3>
+          <p>Shared matrices get priority over extra expert slots. The GPU cache keeps frequently routed experts ready for reuse.</p>
         </article>
-
-        <article class="card cyan">
-          <span class="badge">Tier 2 &bull; Hard-Capped RAM</span>
-          <h3>RSS-Aware Bounded Pool</h3>
-          <p>Most offload engines silently swallow 16&ndash;64&nbsp;GB of system RAM through mmap page caching. LLM Maxxer probes live process RSS at load time and enforces <code>--ram-cap-mb</code> strictly across its <code>BoundedRamPool</code>, keeping host memory flat even on 16&nbsp;GB machines.</p>
+        <article><svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h20v11H2zm4 4v3m4-3v3m4-3v3m4-3v3M4 17v2m4-2v2m8-2v2m4-2v2"/></svg>
+          <small>02 / Host RAM</small><h3>Bounded cache</h3>
+          <p>Set a host memory budget. The engine measures process memory, reserves headroom and uses pinned RAM for transfers.</p>
         </article>
-
-        <article class="card rust">
-          <span class="badge">Tier 3 &bull; Direct-NVMe</span>
-          <h3>Unbuffered SSD Streaming</h3>
-          <p><code>DirectFileReader</code> opens GGUF shards with <code>FILE_FLAG_NO_BUFFERING</code> / <code>O_DIRECT</code> and a 4&nbsp;MiB aligned bounce buffer. Cold routed experts, token embeddings, and Qwen4 Engram PLE rows stream straight off SSD with zero OS cache pollution.</p>
+        <article><svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12 6 4h12l3 8v7H3zm0 0h18M6 15.5h.5m3 0h.5"/></svg>
+          <small>03 / NVMe SSD</small><h3>Direct reads</h3>
+          <p>Unbuffered reads bypass the OS page cache on supported drives. While one chunk uploads, the next fills the other half of a 4 MiB buffer.</p>
         </article>
       </div>
+      <a class="link" href="https://github.com/reterret/llm-maxxer/blob/main/docs/weight-streaming.md">Read the streaming notes <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
     </section>
 
-    <!-- INTERACTIVE SIMULATOR -->
     <section id="simulator" class="wrap">
-      <div class="sec-head reveal">
-        <div class="sec-kicker">Interactive Planner</div>
-        <h2>3-Tier Placement Simulator</h2>
-        <p>Dial in your GPU VRAM and host RAM ceiling to see exactly how LLM Maxxer splits trunk weights, hot expert slots, bounded RAM, and Direct-NVMe overflow.</p>
+      <div class="kicker">Memory simulator</div>
+      <h2>Will it fit your GPU?</h2>
+      <p class="lead">Choose a model and adjust the memory limits to estimate how much of the checkpoint will need to stream from storage.</p>
+      <div class="planner">
+        <div class="controls">
+          <label for="sim-model">Model profile</label>
+          <select id="sim-model">
+            <option value="m5nano148">Mistral 5 Nano · pruned148</option>
+            <option value="m5nano256" selected>Mistral 5 Nano · pruned256</option>
+            <option value="muse">Muse Glimmer 1.5 · 30B</option>
+            <option value="nanbeige">Nanbeige 4.3 · 3B</option>
+            <option value="qwen4">Qwen4 · 35B A3B</option>
+            <option value="deepseek">DeepSeek MoE · Q4_K_M</option>
+          </select>
+          <div class="presets" role="group" aria-label="GPU presets">
+            <button data-vram="8" data-ram="512">8 GiB</button>
+            <button data-vram="10.6" data-ram="512">RTX 5070</button>
+            <button data-vram="16" data-ram="1024">16 GiB</button>
+            <button data-vram="24" data-ram="2048">24 GiB</button>
+          </div>
+          <label for="sim-vram">VRAM budget <output id="sim-vram-val"></output></label>
+          <input id="sim-vram" type="range" min="4" max="24" step="0.2" value="10.6">
+          <label for="sim-ram">Host RAM cap <output id="sim-ram-val"></output></label>
+          <input id="sim-ram" type="range" min="256" max="4096" step="128" value="512">
+        </div>
+        <div class="result" aria-live="polite">
+          <div><span class="badge" id="sim-mode-badge"></span><span id="sim-disk-total"></span></div>
+          <div class="tier-bar" aria-hidden="true"><span id="seg-trunk"></span><span id="seg-vram"></span><span id="seg-ram"></span><span id="seg-nvme"></span></div>
+          <div class="kv">Trunk on GPU<strong id="leg-trunk"></strong></div>
+          <div class="kv">Experts on GPU<strong id="leg-vram"></strong></div>
+          <div class="kv">Host memory<strong id="leg-ram"></strong></div>
+          <div class="kv">NVMe storage<strong id="leg-nvme"></strong></div>
+          <p id="sim-note"></p>
+        </div>
       </div>
-
-      <div class="sim-box reveal">
-        <div class="sim-presets" role="group" aria-label="Hardware presets">
-          <span class="dim mono" style="font-size:0.75rem">PRESETS:</span>
-          <button class="preset-btn" data-vram="8" data-ram="512" type="button">8 GB Laptop</button>
-          <button class="preset-btn active" data-vram="10.6" data-ram="512" type="button">RTX 5070 12 GB</button>
-          <button class="preset-btn" data-vram="16" data-ram="1024" type="button">16 GB Card</button>
-          <button class="preset-btn" data-vram="24" data-ram="2048" type="button">24 GB Workstation</button>
-        </div>
-
-        <div class="sim-controls">
-          <div class="ctrl">
-            <label for="sim-model"><span>Model Profile</span></label>
-            <select id="sim-model">
-              <option value="qwen4">Qwen4 35B A3B Uncensored (UD-Q4_K_M + Engram)</option>
-              <option value="m5nano148" selected>Mistral 5 Nano (pruned148, 8.97 GiB)</option>
-              <option value="muse">Muse Glimmer 1.5 30B Uncensored (IQ3_S, 9.91 GiB)</option>
-              <option value="m5nano256">Mistral 5 Nano (pruned256, 13.50 GiB)</option>
-              <option value="deepseek">DeepSeek MoE (Q4_K_M estimate)</option>
-              <option value="nanbeige">Nanbeige 4.3 3B Uncensored (Dense Looped)</option>
-            </select>
-          </div>
-          <div class="ctrl">
-            <label for="sim-vram"><span>VRAM Budget</span><strong id="sim-vram-val" class="mono lime">10.6 GiB</strong></label>
-            <input id="sim-vram" type="range" min="4" max="24" step="0.2" value="10.6" />
-          </div>
-          <div class="ctrl">
-            <label for="sim-ram"><span>Hard Host RAM Cap</span><strong id="sim-ram-val" class="mono cyan">512 MiB</strong></label>
-            <input id="sim-ram" type="range" min="256" max="4096" step="128" value="512" />
-          </div>
-        </div>
-
-        <div class="sim-status-row">
-          <span id="sim-mode-badge" class="badge-chip lime">FULL VRAM</span>
-          <span id="sim-disk-total" class="mono muted">Total: 9.00 GiB</span>
-        </div>
-
-        <div class="tier-bar" aria-label="Memory tier breakdown">
-          <div id="seg-trunk" class="seg trunk"></div>
-          <div id="seg-vram" class="seg vram"></div>
-          <div id="seg-ram" class="seg ram"></div>
-          <div id="seg-nvme" class="seg nvme"></div>
-        </div>
-
-        <div class="sim-cards">
-          <div class="sim-stat"><span class="sw" style="background:#a855f7"></span><small>Trunk (GPU)</small><strong id="leg-trunk" class="mono">&mdash;</strong></div>
-          <div class="sim-stat"><span class="sw" style="background:var(--lime)"></span><small>VRAM Expert Cache</small><strong id="leg-vram" class="mono">&mdash;</strong></div>
-          <div class="sim-stat"><span class="sw" style="background:var(--cyan)"></span><small>RAM Pool (Capped)</small><strong id="leg-ram" class="mono">&mdash;</strong></div>
-          <div class="sim-stat"><span class="sw" style="background:var(--rust)"></span><small>Direct-NVMe Stream</small><strong id="leg-nvme" class="mono">&mdash;</strong></div>
-        </div>
-        <p id="sim-note" class="note"></p>
-      </div>
+      <p class="note">Illustrative estimates reserve 512 MiB of VRAM and up to 184 MiB of host memory. Actual placement depends on context length, pack sizes, driver allocations and available memory.</p>
     </section>
 
-    <!-- BENCHMARKS -->
     <section id="benchmarks" class="wrap">
-      <div class="sec-head reveal">
-        <div class="sec-kicker">Measured Telemetry</div>
-        <h2>Live RTX 5070 Benchmarks</h2>
-        <p>Every figure below was captured directly from <code>llm-maxxer</code> on an NVIDIA GeForce RTX 5070 (<code>sm_120</code>, 12&nbsp;GiB GDDR7, 15.92&nbsp;GiB RAM, Windows 11, release build). Zero projections or third-party claims.</p>
-      </div>
-
-      <div class="bench-grid reveal">
-        <div class="card">
-          <span class="badge">Throughput &bull; Decode tok/s</span>
-          <h3>End-to-End Decode Speed</h3>
-          <div class="bars bench-bars">
-            <div class="bar-row">
-              <span class="mono">Nanbeige PLD</span>
-              <div class="bar-track"><div class="bar-fill fill-lime" data-width="100%"></div></div>
-              <span class="mono lime">124.5 tok/s</span>
-            </div>
-            <div class="bar-row">
-              <span class="mono">Nanbeige 3B</span>
-              <div class="bar-track"><div class="bar-fill fill-lime" data-width="61.7%"></div></div>
-              <span class="mono">76.9 tok/s</span>
-            </div>
-            <div class="bar-row">
-              <span class="mono">Muse 1.5 PLD</span>
-              <div class="bar-track"><div class="bar-fill fill-cyan" data-width="60.2%"></div></div>
-              <span class="mono">75.0 tok/s*</span>
-            </div>
-            <div class="bar-row">
-              <span class="mono">Muse 1.5 30B</span>
-              <div class="bar-track"><div class="bar-fill fill-cyan" data-width="38.9%"></div></div>
-              <span class="mono">48.4 tok/s&dagger;</span>
-            </div>
-            <div class="bar-row">
-              <span class="mono">M5 Nano 148</span>
-              <div class="bar-track"><div class="bar-fill fill-cyan" data-width="33.0%"></div></div>
-              <span class="mono">41.1 tok/s&ddagger;</span>
-            </div>
-            <div class="bar-row">
-              <span class="mono">M5 Nano 256</span>
-              <div class="bar-track"><div class="bar-fill fill-rust" data-width="12.2%"></div></div>
-              <span class="mono">15.2 tok/s&ddagger;</span>
-            </div>
-          </div>
-          <p class="note">*Adaptive Speculative PLD (53/58 accepted; not guaranteed bit-exact across batch shapes) breaks past the single-token GDDR7 copy roof (<code>582.7 / 10.19 = 57.2 tok/s</code>). &dagger;Single-token <code>Muse Glimmer 1.5</code> short decode hits <code>48.40&ndash;48.66 tok/s</code> (<code>40.90 tok/s</code> @ 430 ctx; <strong>316.9 tok/s</strong> Tensor Core prefill, <strong>7.2&times;</strong> vs 43.9 tok/s baseline); drops under heavy Windows WDDM VRAM pressure. &ddagger;Prior baseline before Tensor Core / Flash-Decoding / PLD upgrade.</p>
+      <div class="heading" id="updates">
+        <div>
+          <div class="kicker">Benchmarks</div>
+          <h2>Decode speed on the RTX 5070.</h2>
         </div>
-
-        <div class="card cyan">
-          <span class="badge">Host Memory &bull; Peak RSS</span>
-          <h3>Tiny RAM Footprint (vs 512 MiB Cap)</h3>
-          <div class="bars bench-bars">
-            <div class="bar-row">
-              <span class="mono">doctor CLI</span>
-              <div class="bar-track"><div class="bar-fill fill-lime" data-width="1%"></div></div>
-              <span class="mono lime">3.3 MiB</span>
-            </div>
-            <div class="bar-row">
-              <span class="mono">Nanbeige 3B</span>
-              <div class="bar-track"><div class="bar-fill fill-lime" data-width="28.6%"></div></div>
-              <span class="mono">146.2 MiB</span>
-            </div>
-            <div class="bar-row">
-              <span class="mono">M5 Nano 148</span>
-              <div class="bar-track"><div class="bar-fill fill-cyan" data-width="56.6%"></div></div>
-              <span class="mono">289.9 MiB</span>
-            </div>
-            <div class="bar-row">
-              <span class="mono">M5 Nano 256</span>
-              <div class="bar-track"><div class="bar-fill fill-rust" data-width="100%"></div></div>
-              <span class="mono">513.9 MiB</span>
-            </div>
-          </div>
-          <p class="note">Bars scaled to 514&nbsp;MiB. Running a <strong>95B-A7B</strong> model inside <strong>~273&ndash;290&nbsp;MiB</strong> host RAM leaves over 98% of a 16&nbsp;GB PC free for everything else.</p>
-        </div>
+        <a class="link" href="https://github.com/reterret/llm-maxxer#before-and-after">See test settings <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
       </div>
-
-      <div class="table-wrap reveal" style="margin:22px 0">
+      <p class="lead">Median tokens per second across three release runs on Windows. Each pair uses the same prompt, F16 KV cache, direct reads and a 512 MiB host budget.</p>
+      <div class="comparison">
         <table>
+          <thead><tr><th>Workload</th><th>Before</th><th>After</th><th>Change</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>Muse Glimmer 1.5 · 30B</strong><span>SSD streaming · temperature 0.6</span></td>
+              <td>0.72</td><td>1.23</td>
+              <td><div class="delta"><div class="track"><span style="width:71%"></span></div>+71%</div></td>
+            </tr>
+            <tr>
+              <td><strong>Nanbeige 4.3 · 3B</strong><span>Paragraph copy · greedy</span></td>
+              <td>247.13</td><td>342.87</td>
+              <td><div class="delta"><div class="track"><span style="width:39%"></span></div>+39%</div></td>
+            </tr>
+            <tr>
+              <td><strong>Nanbeige 4.3 · 3B</strong><span>Numbered list · greedy</span></td>
+              <td>181.75</td><td>237.32</td>
+              <td><div class="delta"><div class="track"><span style="width:31%"></span></div>+31%</div></td>
+            </tr>
+            <tr>
+              <td><strong>Nanbeige 4.3 · 3B</strong><span>Numbered list · temperature 0.6</span></td>
+              <td>97.92</td><td>102.61</td>
+              <td><div class="delta"><div class="track"><span style="width:4.8%"></span></div>+4.8%</div></td>
+            </tr>
+            <tr>
+              <td><strong>Qwen3 MoE · synthetic</strong><span>Partial expert cache</span></td>
+              <td>106.87</td><td>150.50</td>
+              <td><div class="delta"><div class="track"><span style="width:41%"></span></div>+41%</div></td>
+            </tr>
+            <tr>
+              <td><strong>Qwen3 MoE · synthetic</strong><span>Fully resident</span></td>
+              <td>1,305.89</td><td>1,302.61</td>
+              <td><div class="delta"><div class="track"><span style="width:0"></span></div>−0.3%</div></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Baseline <a href="https://github.com/reterret/llm-maxxer/commit/2ad0781">2ad0781</a> compared with <a href="https://github.com/reterret/llm-maxxer/commit/9941818">9941818</a>. Repetitive prompts favor greedy prompt lookup decoding. The Qwen3 tests used a synthetic fixture. Model loading is excluded.</p>
+      <details class="more">
+        <summary>Earlier runs and memory usage</summary>
+        <div class="scroll" role="region" aria-label="Historical measurements" tabindex="0">
+          <table>
           <thead>
             <tr>
               <th>Model</th>
@@ -689,11 +285,11 @@ cargo build --release -p lmx-gui
             </tr>
           </tbody>
         </table>
-      </div>
-
-      <div class="card reveal">
-        <span class="badge">Clean-Room Blackwell PTX &bull; Cold 19968&times;6656 SWAR dp4a (12/12 Quants) &amp; Tensor Core MMQ</span>
-        <h3 style="margin-bottom:18px">Effective Quantized Memory Bandwidth (RTX 5070)</h3>
+        </div>
+        <p class="note">* Alternate decode speed with prompt lookup on a repetitive workload. &ddagger; Mistral runs predate the acceleration changes.</p>
+      </details>
+      <details class="more">
+        <summary>Quantized kernel bandwidth</summary>
         <div class="bars bench-bars">
           <div class="bar-row"><span class="mono">GEMV Q8_0</span><div class="bar-track"><div class="bar-fill" data-width="91.9%"></div></div><span class="mono">617.8 GB/s</span></div>
           <div class="bar-row"><span class="mono">GEMV Q6_K</span><div class="bar-track"><div class="bar-fill" data-width="89.8%"></div></div><span class="mono">603.7 GB/s</span></div>
@@ -709,49 +305,22 @@ cargo build --release -p lmx-gui
           <div class="bar-row"><span class="mono">GEMV IQ2_XXS</span><div class="bar-track"><div class="bar-fill" data-width="84.3%"></div></div><span class="mono">566.6 GB/s</span></div>
           <div class="bar-row"><span class="mono">GEMV IQ3_S</span><div class="bar-track"><div class="bar-fill" data-width="79.9%"></div></div><span class="mono">536.8 GB/s</span></div>
         </div>
-        <p class="note">Scaled against 672.0&nbsp;GB/s theoretical RTX 5070 peak. All 12/12 formats use zero-bank-conflict SWAR <code>dp4a.s32.s32</code> measured on cold <code>19968&times;6656</code> matrices (<code>LMX_BENCH_LARGE=1</code>); batched <code>B=64</code> prefill runs clean-room INT8 Tensor Core <code>mma.sync.m16n8k32</code> MMQ (<code>572.8&ndash;1,122.5 &mu;s</code>, up to <strong>4.67&times;</strong> faster than <code>dp4a</code>). Pinned PCIe H2D DMA: <code>13.99 GB/s</code> (32&nbsp;MiB) &bull; PTX JIT: <code>12.4 ms</code> cached (134 kernels, zero <code>nvcc</code>) &bull; all GPU oracles passed in both TC &amp; <code>dp4a</code> modes.</p>
-      </div>
+        <p class="note">Effective bandwidth on cold 19,968 × 6,656 matrices, scaled to the RTX 5070 theoretical peak of 672 GB/s.</p>
+      </details>
     </section>
 
-    <!-- TABBED LIVE TERMINAL -->
-    <section class="wrap">
-      <div class="sec-head reveal">
-        <div class="sec-kicker">See It Run</div>
-        <h2>Real Captured Terminal Output</h2>
-        <p>Inspect authentic outputs captured directly from <code>llm-maxxer</code> on the RTX 5070 test rig.</p>
-      </div>
-
-      <div class="term-box reveal">
-        <div class="term-head">
-          <div class="win-dots" aria-hidden="true"><span class="d-r"></span><span class="d-y"></span><span class="d-g"></span></div>
-          <div class="term-tabs" role="tablist" aria-label="CLI command output tabs">
-            <button class="term-tab active" data-term="doctor" role="tab" aria-selected="true" type="button">doctor</button>
-            <button class="term-tab" data-term="inspect" role="tab" aria-selected="false" type="button">inspect</button>
-            <button class="term-tab" data-term="run" role="tab" aria-selected="false" type="button">run (pruned256)</button>
-            <button class="term-tab" data-term="serve" role="tab" aria-selected="false" type="button">serve</button>
-          </div>
-          <button class="copy-btn term-copy" type="button">Copy</button>
-        </div>
-        <pre id="term-out" class="term-pre"></pre>
-      </div>
-    </section>
-
-    <!-- COMPATIBILITY MATRIX -->
     <section id="models" class="wrap">
-      <div class="sec-head reveal">
-        <div class="sec-kicker">Compatibility</div>
-        <h2>Native Model Support Matrix</h2>
-        <p>Strict honesty: live RTX 5070 weight runs are clearly separated from architectures verified against upstream specs, GPU kernel oracles, and Rust unit tests.</p>
-      </div>
-
-      <div class="table-wrap reveal">
+      <div class="kicker">Compatibility</div>
+      <h2>Model support.</h2>
+      <p class="lead">Check the architecture in your GGUF file. Hardware measurements cover specific checkpoints. Experimental runners still need testing on real weights.</p>
+      <div class="matrix">
         <table>
           <thead>
             <tr>
               <th>Family / Model</th>
               <th>GGUF Arch</th>
-              <th>Key Features Implemented</th>
-              <th>Verification Status</th>
+              <th>Runner features</th>
+              <th>Test coverage</th>
             </tr>
           </thead>
           <tbody>
@@ -759,95 +328,85 @@ cargo build --release -p lmx-gui
               <td><strong>Mistral 5 Nano (95B-A7B)</strong></td>
               <td class="mono">nemochonk</td>
               <td>3-stream Hyper-Connections, 33 Gated Delta Product (<code>r=3</code>) + 7 MQA (no RoPE), clamped <code>relu_sqr(16)</code>, latent MoE, GPU-resident <code>gdp_gates_f32</code>. <code>BOS [1]</code> matches <code>llama-server</code> 5/5 within 0.02&ndash;0.05 logits.</td>
-              <td><span class="status-tag status-live">Live RTX 5070 Verified</span></td>
+              <td><span class="status-tag status-live">Earlier RTX 5070 run</span></td>
             </tr>
             <tr>
               <td><strong>Muse Glimmer 1.5 30B Uncensored</strong></td>
               <td class="mono">muse-glimmer</td>
               <td>52L dense, QK-norm, SWA 2048 + NoPE full layers, sigmoid attention gate, sandwich post-norms (<code>eps=1e-8</code>), softcap logits, <code>IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS</code>, Direct-NVMe <code>token_embd</code></td>
-              <td><span class="status-tag status-live">Live RTX 5070 Verified</span></td>
+              <td><span class="status-tag status-live">RTX 5070 run</span></td>
             </tr>
             <tr>
               <td><strong>Dense &amp; Looped (Nanbeige 4.3, Llama, Qwen2/3, Mistral)</strong></td>
               <td class="mono">nanbeige, llama, qwen2, qwen3</td>
               <td>Full-VRAM SwiGLU dense runner, GQA, NeoX/interleaved RoPE, multi-loop physical weight reuse (<code>num_loops</code>)</td>
-              <td><span class="status-tag status-live">Live RTX 5070 Verified</span></td>
+              <td><span class="status-tag status-live">Nanbeige on RTX 5070</span></td>
             </tr>
             <tr>
               <td><strong>Qwen4 35B A3B (Official &amp; Uncensored)</strong></td>
               <td class="mono">qwen4exp, qwen35moe</td>
               <td>Low-rank HC (optional <code>output_norm</code>), Gated DeltaNet with sigmoid output gate &amp; <code>1/&radic;d</code> scaling, QSA attention, XOR-hash Direct-NVMe Engram PLE (EOS-safe window), SwiGLU MoE + sigmoid shared expert</td>
-              <td><span class="status-tag status-oracle">Arch + Kernel/Spec Verified*</span></td>
+              <td><span class="status-tag status-oracle">Kernel and spec checks</span></td>
             </tr>
             <tr>
               <td><strong>DeepSeek / Qwen3 / Mixtral MoE</strong></td>
               <td class="mono">deepseek2, qwen3moe, mixtral</td>
-              <td>Sigmoid + score-bias routing, shared experts, leading dense blocks, 3-tier Direct-NVMe streaming (standard GQA; MLA KV compression planned)</td>
-              <td><span class="status-tag status-oracle">Arch + Unit Verified*</span></td>
+              <td>Sigmoid + score-bias routing, shared experts, leading dense blocks, 3-tier Direct-NVMe streaming (standard GQA only)</td>
+              <td><span class="status-tag status-oracle">Unit tests</span></td>
             </tr>
             <tr>
               <td><strong>Ling 3.3 Flash (BailingMoE V3), text only</strong></td>
               <td class="mono">bailingmoe3</td>
               <td>63 KDA + 9 absorbed-MLA layers, 512-expert MoE, sparse CSA at 2052+ tokens, keep/drop masking, and source-implemented trunk/output WeightStore tiering. Vision and MTP are unsupported.</td>
-              <td><span class="status-tag status-oracle">Experimental + Synthetic Only*</span></td>
+              <td><span class="status-tag status-oracle">Experimental · synthetic</span></td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="note">*No local Qwen4 35B A3B or DeepSeek GGUF checkpoint was present on the test machine, so those runners are verified via clean-room spec audit (including <code>qwen4exp.cpp</code> parity fixes), GPU kernel oracles, and Rust unit tests rather than fabricated live tok/s numbers. <strong>No Ling model, GGUF, checkpoint, or weights were downloaded or tested.</strong> Ling support is source-derived with synthetic CPU/RTX checks only; real-artifact compatibility, tier placement, numerical parity, memory use, end-to-end 2052+ behavior, and performance remain unverified. See <a href="https://github.com/reterret/llm-maxxer/blob/main/docs/ling-3.3-bailingmoe3.md">the Ling limitations</a>.</p>
+      <p class="note">Qwen4 and DeepSeek have no local checkpoint benchmarks here. Ling 3.3 Flash is text only. <a href="https://github.com/reterret/llm-maxxer/blob/main/docs/ling-3.3-bailingmoe3.md">Read the Ling limitations</a>.</p>
     </section>
 
-    <!-- QUICKSTART -->
     <section id="quickstart" class="wrap">
-      <div class="sec-head reveal">
-        <div class="sec-kicker">Quickstart</div>
-        <h2>Build, inspect, run, and serve</h2>
-        <p>Only Rust stable and a standard NVIDIA driver are needed &mdash; no CUDA Toolkit, no <code>nvcc</code>, no CMake, no Python, no Electron.</p>
-      </div>
-
-      <div class="code-box reveal">
-        <button class="copy-btn" type="button">Copy</button>
-        <pre><span class="c"># 1. Clone and build both the ~1.2 MB CLI and native desktop app</span>
-git clone https://github.com/reterret/llm-maxxer.git
+      <div class="kicker">Quickstart</div>
+      <h2>Build and run locally.</h2>
+      <p class="lead">Start with Git, stable Rust and an NVIDIA driver for Blackwell <code>sm_120</code>. The driver compiles the kernels, so you can skip the CUDA Toolkit. Bring a supported GGUF model for inference.</p>
+      <div class="setup">
+        <div class="code-box">
+          <div class="code-head"><svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l6 6-6 6m9 0h7"/></svg>Build and launch<button class="copy-btn" type="button" aria-live="polite">Copy</button></div>
+          <pre><code>git clone https://github.com/reterret/llm-maxxer.git
 cd llm-maxxer
 cargo build --release --workspace
-
-<span class="c"># 2. Launch the pure-Rust desktop app (eframe / egui)</span>
-./target/release/llm-maxxer-desktop
-
-<span class="c"># 3. Or run CLI diagnostics &amp; verify all 116 PTX kernel oracle checks</span>
-./target/release/llm-maxxer doctor
-./target/release/llm-maxxer test-kernels
-./target/release/llm-maxxer bench --file path/to/model.gguf
-
-<span class="c"># 4. Inspect 3-tier VRAM / RAM / NVMe placement without allocating VRAM</span>
-./target/release/llm-maxxer inspect model.gguf --vram-mb 10600 --ram-cap-mb 512
-
-<span class="c"># 5. Stream a 13.5 GiB model past 12 GiB VRAM inside a 512 MiB RAM cap</span>
-./target/release/llm-maxxer run -m Mistral-5-Nano-Unbound-pruned256-hybrid.gguf \
-  -p <span class="s">"Hello"</span> --n-predict 64 --ram-cap-mb 512
-
-<span class="c"># 6. Start the OpenAI-compatible HTTP API (/v1/chat/completions, SSE &amp; JSON)</span>
-./target/release/llm-maxxer serve -m model.gguf --port 8080</pre>
+./target/release/llm-maxxer-desktop</code></pre>
+        </div>
+        <div class="code-box">
+          <div class="code-head"><svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l6 6-6 6m9 0h7"/></svg>Check your setup<button class="copy-btn" type="button" aria-live="polite">Copy</button></div>
+          <pre><code>./target/release/llm-maxxer doctor
+./target/release/llm-maxxer test-kernels</code></pre>
+        </div>
       </div>
+      <div class="terminal">
+        <div class="term-tabs" role="group" aria-label="Example terminal output">
+          <button data-term="doctor" aria-pressed="true">doctor</button>
+          <button data-term="inspect" aria-pressed="false">inspect</button>
+          <button data-term="run" aria-pressed="false">run</button>
+          <button data-term="serve" aria-pressed="false">serve</button>
+          <span>Example output</span>
+        </div>
+        <pre id="term-out" aria-live="polite" tabindex="0"></pre>
+      </div>
+      <a class="link" href="https://github.com/reterret/llm-maxxer#readme">Read the full setup guide <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
     </section>
   </main>
-
   <footer>
-    <div class="wrap foot-inner">
-      <div>
-        <div class="foot-brand">
-          <img src="assets/llm-maxxer.svg" alt="" width="24" height="24" />
-          <strong>LLM Maxxer</strong> &mdash; Big models. Tiny RAM. Pure Rust.
-        </div>
-        <p style="margin-top:8px">Released into the public domain under <a href="https://github.com/reterret/llm-maxxer/blob/main/LICENSE" target="_blank" rel="noopener" style="text-decoration:underline;color:var(--lime)">The Unlicense</a>.</p>
+    <div class="wrap">
+      <div class="footer-links">
+        <a class="brand" href="#top"><img src="assets/llm-maxxer.svg" width="38" height="32" alt="">LLM Maxxer</a>
+        <a href="https://github.com/reterret/llm-maxxer/blob/main/LICENSE">The Unlicense</a>
+        <a href="https://github.com/reterret/llm-maxxer/issues">Issues</a>
+        <a href="https://github.com/reterret/llm-maxxer">GitHub <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
       </div>
-      <div style="max-width:520px;line-height:1.55">
-        Qwen, DeepSeek, Mistral, Meta, and Ling logos are trademarks of their respective owners (Alibaba Cloud, DeepSeek, Mistral AI, Meta Platforms, Inclusion AI), displayed solely to denote open-weight model family compatibility. The Ling mark comes from the <a href="https://huggingface.co/inclusionAI/Ling-3.3-flash" target="_blank" rel="noopener" style="text-decoration:underline;color:var(--cyan)">official Ling 3.3 Flash model card</a>. LLM Maxxer is an independent project.
-      </div>
+      <p>Independent project. Model names and logos belong to their respective owners. <a href="https://huggingface.co/inclusionAI/Ling-3.3-flash">Ling artwork</a> · <a href="assets/inter-LICENSE.txt">Inter font license</a></p>
     </div>
   </footer>
-
-  <script src="app.js"></script>
 </body>
 </html>
