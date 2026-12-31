@@ -507,7 +507,7 @@ pub fn run_kernel_oracles(
     let dgg = ctx.upload_vec_f32(&g_g)?;
     let dbg = ctx.upload_vec_f32(&b_g)?;
     let dog = ctx.alloc(gh * gv * 4)?;
-    k.gdn_step_f32(dog.ptr, ds.ptr, dqg.ptr, dkg.ptr, dvg.ptr, dgg.ptr, dbg.ptr, gd, gv, gh)?;
+    k.gdn_step_f32(dog.ptr, ds.ptr, dqg.ptr, dkg.ptr, dvg.ptr, dgg.ptr, dbg.ptr, gd, gv, gh, gh)?;
     let mut want_gdn = vec![0.0f32; gh * gv];
     for hi in 0..gh {
         let dec = g_g[hi].exp();

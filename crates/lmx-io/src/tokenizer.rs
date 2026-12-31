@@ -134,6 +134,7 @@ impl Tokenizer {
             "<|return|>",
             "<|eot|>",
             "<|message_user|>",
+            "<|agnes_eos|>",
         ] {
             if let Some(&id) = token_to_id.get(s) {
                 if !stop_ids.contains(&id) {
@@ -209,6 +210,9 @@ impl Tokenizer {
             }
             s.push_str("<|start|>assistant");
             return s;
+        }
+        if tmpl.contains("Agnes 3.1") || tmpl.contains("AgnesMoe") || self.arch.starts_with("agnes") {
+            return format_agnes(msgs);
         }
         if tmpl.contains("<|im_start|>") || self.arch.starts_with("qwen") || self.arch == "nanbeige" {
             let mut s = String::new();
@@ -487,6 +491,23 @@ mod merge_tests {
     }
 }
 
+/// Agnes 3.1 chat format (matches `tokenizer-compat/chat_template.jinja`).
+/// Emits the reasoning-effort preamble and opens `<think>` without forcing
+/// refusal boilerplate onto uncensored variants or caller system prompts.
+fn format_agnes(msgs: &[ChatMessage]) -> String {
+    let mut s = String::from("<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n");
+    for m in msgs {
+        let role = if m.role == "developer" { "system" } else { m.role.as_str() };
+        s.push_str("<|im_start|>");
+        s.push_str(role);
+        s.push('\n');
+        s.push_str(&m.content);
+        s.push_str("<|im_end|>\n");
+    }
+    s.push_str("<|im_start|>assistant\n<think>");
+    s
+}
+
 /// Neutrino 2's chat format. The model writes its own `<|message_model|>`
 /// header, so the prompt carries no generation prefix.
 fn format_neutrino(msgs: &[ChatMessage]) -> String {
@@ -717,5 +738,18 @@ mod neutrino_tests {
     fn digit_runs_are_grouped_in_threes() {
         assert_eq!(pretokenize("x 12345", true), ["x", " ", "123", "45"]);
         assert_eq!(pretokenize("x 12", false), ["x", " 1", "2"]);
+    }
+
+    #[test]
+    fn agnes_template_adds_effort_and_opens_think() {
+        let msg = |role: &str, content: &str| ChatMessage { role: role.into(), content: content.into() };
+        let prompt = format_agnes(&[msg("developer", "Be concise."), msg("user", "Hi")]);
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n\
+             <|im_start|>system\nBe concise.<|im_end|>\n\
+             <|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
     }
 }

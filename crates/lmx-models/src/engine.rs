@@ -162,7 +162,7 @@ impl<'a> Engine<'a> {
             "inkling2_loop" => Runner::Neutrino(Box::new(NeutrinoRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, vram_budget)?)),
             "nemotron_h_moe" => Runner::NemotronH(Box::new(NemotronHRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, vram_budget)?)),
             "nemochonk" => Runner::Nemo(NemoRunner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
-            "qwen4exp" | "qwen35moe" => Runner::Qwen4(Qwen4Runner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
+            "qwen4exp" | "qwen4_exp" | "qwen35moe" | "agnes_moe" | "agnes_pro" | "agnes" => Runner::Qwen4(Qwen4Runner::load(ctx, kernels, &gguf, readers.clone(), opts.max_ctx, opts.kv_quant, vram_budget, ram_cap)?),
             "bailingmoe3" => Runner::BailingMoe3(BailingMoe3Runner::load(
                 ctx,
                 kernels,
@@ -225,7 +225,14 @@ impl<'a> Engine<'a> {
             Runner::Dense(d) => format!("Dense ({} phys x {} loops = {} logical layers; {})", d.cfg.n_phys, d.cfg.n_loops, d.cfg.n_logical(), d.weight_placement().summary()),
             Runner::MuseGlimmer(m) => format!("Muse Glimmer ({}L, SWA={}, Direct-NVMe={}; {})", m.cfg.n_layer, m.cfg.swa_window, self.unbuffered, m.weight_placement().summary()),
             Runner::Nemo(n) => format!("Mistral 5 Nano Hybrid ({}L, {}/{} experts in VRAM, Direct-NVMe={}; {})", n.cfg.n_layer, n.vram_preload_experts, n.total_moe_experts, self.unbuffered, n.weight_placement().summary()),
-            Runner::Qwen4(q) => format!("Qwen4 Exp Hybrid ({}L, {}/{} experts in VRAM, Direct-NVMe PLE={}; {})", q.cfg.n_layer, q.vram_preload_experts, q.total_moe_experts, self.unbuffered, q.weight_placement().summary()),
+            Runner::Qwen4(q) => {
+                let family = if self.gguf.arch().starts_with("agnes") || self.gguf.model_name().to_ascii_lowercase().contains("agnes") {
+                    "Agnes 3.1 / Qwen4Exp"
+                } else {
+                    "Qwen4 Exp"
+                };
+                format!("{family} Hybrid ({}L, {}/{} experts in VRAM, Direct-NVMe PLE={}; {})", q.cfg.n_layer, q.vram_preload_experts, q.total_moe_experts, self.unbuffered, q.weight_placement().summary())
+            }
             Runner::GenericMoe(m) => format!("{} MoE ({}L, {}/{} routed experts in VRAM, Direct-NVMe={}; {})", m.cfg.arch, m.cfg.n_layer, m.vram_preload_experts, m.total_moe_experts, self.unbuffered, m.weight_placement().summary()),
             Runner::Neutrino(n) => format!("Neutrino 2 looped hybrid ({}L, 48 visits, ctx<={}, KV F16, Direct-NVMe={}; {})", n.layers(), n.max_ctx, self.unbuffered, n.weight_placement().summary()),
             Runner::NemotronH(n) => format!("Nemotron-H hybrid ({}L Mamba-2/attention/MoE, ctx<={}, KV F16, Direct-NVMe={}; {})", n.layers(), n.max_ctx, self.unbuffered, n.weight_placement().summary()),

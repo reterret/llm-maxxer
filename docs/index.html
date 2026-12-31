@@ -57,6 +57,8 @@
             <li><a href="#models"><img src="assets/qwen.svg" width="34" height="34" alt="">Qwen</a></li>
             <li><a href="#models"><img src="assets/meta.svg" width="34" height="34" alt="">Meta</a></li>
             <li><a href="#models"><img src="assets/ling.png" width="34" height="34" alt="">Ling</a></li>
+            <li><a href="#models"><img src="assets/nvidia.svg" width="34" height="34" alt="">NVIDIA</a></li>
+            <li><a href="#models"><img src="assets/agnes.svg" width="34" height="34" alt="">Agnes</a></li>
           </ul>
         </div>
       </div>
@@ -70,6 +72,7 @@
             <button type="button" data-model="muse" aria-pressed="false">Muse Glimmer 30B</button>
             <button type="button" data-model="nanbeige" aria-pressed="false">Nanbeige 3B</button>
             <button type="button" data-model="qwen4" aria-pressed="false">Qwen4 35B A3B</button>
+            <button type="button" data-model="agnes31" aria-pressed="false">Agnes 3.1 Flash</button>
             <button type="button" data-model="deepseek" aria-pressed="false">DeepSeek MoE</button>
           </div>
         </div>
@@ -401,9 +404,15 @@
             </tr>
             <tr>
               <td><strong>Qwen4 35B A3B (Official &amp; Uncensored)</strong></td>
-              <td class="mono">qwen4exp, qwen35moe</td>
+              <td class="mono">qwen4exp, qwen4_exp, qwen35moe</td>
               <td>Low-rank HC (optional <code>output_norm</code>), Gated DeltaNet with sigmoid output gate &amp; <code>1/&radic;d</code> scaling, QSA attention, XOR-hash Direct-NVMe Engram PLE (EOS-safe window), SwiGLU MoE + sigmoid shared expert</td>
               <td><span class="status-tag status-oracle">Kernel and spec checks</span></td>
+            </tr>
+            <tr>
+              <td><strong>Agnes 3.1 Flash &amp; Pro (Official &amp; Uncensored)</strong></td>
+              <td class="mono">qwen4exp, agnes_moe, agnes_pro</td>
+              <td>48L (or 56L Pro) hybrid: 36 Gated DeltaNet (grouped <code>k&lt;v</code> tiled heads, fused <code>attn_qkv_gate</code> &amp; <code>ssm_beta_alpha</code>) + 12 QSA full attention with compressed-key indexer, GPU low-rank HC (<code>output_hc_*</code> &amp; fused <code>down_inject</code>), Direct-NVMe PLE (<code>Q4_0</code>/<code>IQ4_NL</code>), MTP layer skipped, Agnes chat template &amp; <code>&lt;think&gt;</code> reasoning</td>
+              <td><span class="status-tag status-oracle">Header, kernel &amp; synthetic</span></td>
             </tr>
             <tr>
               <td><strong>DeepSeek / Qwen3 / Mixtral MoE</strong></td>
@@ -473,7 +482,7 @@ cargo build --release --workspace
         <a href="https://github.com/reterret/llm-maxxer/issues">Issues</a>
         <a href="https://github.com/reterret/llm-maxxer">GitHub <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
       </div>
-      <p>Independent project. Model names and logos belong to their respective owners. <a href="https://huggingface.co/inclusionAI/Ling-3.3-flash">Ling artwork</a> · <a href="assets/inter-LICENSE.txt">Inter font license</a></p>
+      <p>Independent project. Model names and logos belong to their respective owners. <a href="https://huggingface.co/Agnes-AI/Agnes-3.1-Flash">Agnes artwork</a> · <a href="https://huggingface.co/inclusionAI/Ling-3.3-flash">Ling artwork</a> · <a href="assets/inter-LICENSE.txt">Inter font license</a></p>
     </div>
   </footer>
 </body>

@@ -2351,9 +2351,12 @@ DONE:
     .param .u64 p_beta,
     .param .u32 p_d,
     .param .u32 p_vdim,
+    .param .u32 p_kheads,
     .param .u32 p_heads
 ) {
-    // 1 CTA per head (grid.x = heads), block.x = d (assumes d <= 128).
+    // 1 CTA per v_head (grid.x = heads), block.x = d (assumes d <= 128).
+    // Supports tiled GQA mapping `k_head = v_head % k_heads` (matches llama.cpp
+    // _LinearAttentionVReorderBase). When k_heads == heads, k_head == v_head.
     // State layout per head: S[row_v=0..vdim, col_k=0..d] (row-major: row_v * d + col_k).
     // Single step:
     //   S *= exp(g)
@@ -2365,7 +2368,7 @@ DONE:
     .shared .align 4 .f32 s_k[128];
     .shared .align 4 .f32 s_q[128];
     .reg .pred %p<3>;
-    .reg .u32 %r<10>;
+    .reg .u32 %r<11>;
     .reg .u64 %rd<12>;
     .reg .f32 %f<10>;
     ld.param.u64 %rd0, [p_out];
@@ -2377,15 +2380,17 @@ DONE:
     ld.param.u64 %rd6, [p_beta];
     ld.param.u32 %r0, [p_d];
     ld.param.u32 %r1, [p_vdim];
+    ld.param.u32 %r10, [p_kheads];
     ld.param.u32 %r2, [p_heads];
-    mov.u32 %r3, %ctaid.x; // head
+    mov.u32 %r3, %ctaid.x; // v_head
     mov.u32 %r4, %tid.x;   // row / col index 0..d
     setp.ge.u32 %p0, %r3, %r2;
     @%p0 bra DONE;
-    // Load k[head, tid] and q[head, tid] into shared memory
+    // Load k[k_head, tid] and q[k_head, tid] into shared memory
     setp.lt.u32 %p1, %r4, %r0;
     @!%p1 bra SYNC0;
-    mad.lo.u32 %r5, %r3, %r0, %r4;
+    rem.u32 %r5, %r3, %r10;
+    mad.lo.u32 %r5, %r5, %r0, %r4;
     mul.wide.u32 %rd7, %r5, 4;
     add.u64 %rd8, %rd3, %rd7;
     ld.global.f32 %f0, [%rd8];
@@ -4139,6 +4144,87 @@ DONE:
 const PTX_GEMV_QUANTS: &str = r#"
 // All quantized GEMVs: 1 warp per output row, 4 warps (128 threads) per CTA.
 // Alignment-safe byte/half loads guarantee zero misaligned-address faults on packed GGML blocks.
+
+.visible .entry gemv_iq4_nl(
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u64 p_y,
+    .param .u64 p_lut,
+    .param .u32 p_rows,
+    .param .u32 p_cols
+) {
+    .reg .pred %p<5>;
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<11>;
+    .reg .f32 %f<8>;
+    .reg .b16 %h0;
+    .reg .s32 %s0;
+    ld.param.u64 %rd0, [p_w];
+    ld.param.u64 %rd1, [p_x];
+    ld.param.u64 %rd2, [p_y];
+    ld.param.u64 %rd10, [p_lut];
+    ld.param.u32 %r0, [p_rows];
+    ld.param.u32 %r1, [p_cols];
+    mov.u32 %r2, %tid.x;
+    and.b32 %r3, %r2, 31;  // lane
+    shr.u32 %r4, %r2, 5;   // warp
+    mov.u32 %r5, %ctaid.x;
+    mad.lo.u32 %r5, %r5, 4, %r4;
+    setp.ge.u32 %p0, %r5, %r0;
+    @%p0 bra DONE;
+    shr.u32 %r6, %r1, 5;   // nb = cols / 32
+    mul.lo.u32 %r7, %r6, 18; // row_bytes
+    mul.wide.u32 %rd3, %r5, %r7;
+    add.u64 %rd4, %rd0, %rd3; // row ptr
+    and.b32 %r8, %r3, 15;     // byte idx 0..16
+    shr.u32 %r9, %r3, 4;      // 0 = low nibble (0..16), 1 = high nibble (16..32)
+    shl.b32 %r10, %r9, 2;     // shift 0 or 4
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r11, 0;
+BLK_LOOP:
+    setp.ge.u32 %p1, %r11, %r6;
+    @%p1 bra RED;
+    mul.wide.u32 %rd5, %r11, 18;
+    add.u64 %rd6, %rd4, %rd5;
+    ld.global.u8 %r12, [%rd6];
+    ld.global.u8 %r13, [%rd6+1];
+    shl.b32 %r13, %r13, 8;
+    or.b32 %r12, %r12, %r13;
+    cvt.u16.u32 %h0, %r12;
+    cvt.f32.f16 %f1, %h0;
+    add.u32 %r14, %r8, 2;
+    mul.wide.u32 %rd7, %r14, 1;
+    add.u64 %rd7, %rd6, %rd7;
+    ld.global.u8 %r15, [%rd7];
+    shr.u32 %r15, %r15, %r10;
+    and.b32 %r15, %r15, 15;
+    mul.wide.u32 %rd7, %r15, 1;
+    add.u64 %rd7, %rd10, %rd7;
+    ld.global.s8 %s0, [%rd7];
+    cvt.rn.f32.s32 %f2, %s0;
+    shl.b32 %r14, %r11, 5;
+    add.u32 %r14, %r14, %r3;
+    mul.wide.u32 %rd8, %r14, 4;
+    add.u64 %rd8, %rd1, %rd8;
+    ld.global.f32 %f3, [%rd8];
+    mul.f32 %f2, %f2, %f1;
+    fma.rn.f32 %f0, %f2, %f3, %f0;
+    add.u32 %r11, %r11, 1;
+    bra BLK_LOOP;
+RED:
+    shfl.sync.bfly.b32 %f4, %f0, 16, 31, 0xffffffff; add.f32 %f0, %f0, %f4;
+    shfl.sync.bfly.b32 %f4, %f0, 8, 31, 0xffffffff; add.f32 %f0, %f0, %f4;
+    shfl.sync.bfly.b32 %f4, %f0, 4, 31, 0xffffffff; add.f32 %f0, %f0, %f4;
+    shfl.sync.bfly.b32 %f4, %f0, 2, 31, 0xffffffff; add.f32 %f0, %f0, %f4;
+    shfl.sync.bfly.b32 %f4, %f0, 1, 31, 0xffffffff; add.f32 %f0, %f0, %f4;
+    setp.eq.u32 %p2, %r3, 0;
+    @!%p2 bra DONE;
+    mul.wide.u32 %rd9, %r5, 4;
+    add.u64 %rd9, %rd2, %rd9;
+    st.global.f32 [%rd9], %f0;
+DONE:
+    ret;
+}
 
 .visible .entry gemv_q4_0(
     .param .u64 p_w,
@@ -6921,6 +7007,7 @@ pub struct GpuKernels<'a> {
     k_gemv_f16: KernelFn,
     k_gemv_bf16: KernelFn,
     k_gemv_q4_0: KernelFn,
+    k_gemv_iq4_nl: KernelFn,
     k_gemv_q8_0: KernelFn,
     k_gemv_q2_k: KernelFn,
     k_gemv_q4_k: KernelFn,
@@ -7086,6 +7173,7 @@ impl<'a> GpuKernels<'a> {
             k_gemv_f16: module.func("gemv_f16")?,
             k_gemv_bf16: module.func("gemv_bf16")?,
             k_gemv_q4_0: module.func("gemv_q4_0")?,
+            k_gemv_iq4_nl: module.func("gemv_iq4_nl")?,
             k_gemv_q8_0: module.func("gemv_q8_0")?,
             k_gemv_q2_k: module.func("gemv_q2_k")?,
             k_gemv_q4_k: module.func("gemv_q4_k")?,
@@ -7966,12 +8054,14 @@ impl<'a> GpuKernels<'a> {
         beta: CuDevicePtr,
         d: usize,
         vdim: usize,
-        heads: usize,
+        k_heads: usize,
+        v_heads: usize,
     ) -> Result<(), String> {
         let du = d as u32;
         let vu = vdim as u32;
-        let hu = heads as u32;
-        let mut args: [*mut c_void; 10] = [
+        let ku = k_heads.max(1) as u32;
+        let hu = v_heads as u32;
+        let mut args: [*mut c_void; 11] = [
             &out as *const _ as *mut c_void,
             &state as *const _ as *mut c_void,
             &q as *const _ as *mut c_void,
@@ -7981,6 +8071,7 @@ impl<'a> GpuKernels<'a> {
             &beta as *const _ as *mut c_void,
             &du as *const _ as *mut c_void,
             &vu as *const _ as *mut c_void,
+            &ku as *const _ as *mut c_void,
             &hu as *const _ as *mut c_void,
         ];
         self.ctx.launch(self.k_gdn_step_f32, (hu, 1, 1), (du.max(32), 1, 1), 0, self.ctx.compute_stream, &mut args)
@@ -8677,6 +8768,18 @@ impl<'a> GpuKernels<'a> {
                     &cu as *const _ as *mut c_void,
                 ];
                 return self.ctx.launch(func, grid, (128, 1, 1), 0, self.ctx.compute_stream, &mut args);
+            }
+            QuantType::IQ4_NL => {
+                let gptr = self._iq4nl_vals.ptr;
+                let mut args: [*mut c_void; 6] = [
+                    &w as *const _ as *mut c_void,
+                    &x as *const _ as *mut c_void,
+                    &y as *const _ as *mut c_void,
+                    &gptr as *const _ as *mut c_void,
+                    &ru as *const _ as *mut c_void,
+                    &cu as *const _ as *mut c_void,
+                ];
+                return self.ctx.launch(self.k_gemv_iq4_nl, grid, (128, 1, 1), 0, self.ctx.compute_stream, &mut args);
             }
             QuantType::IQ2_S | QuantType::IQ3_S | QuantType::IQ4_XS => {
                 let (func, gptr) = match qt {

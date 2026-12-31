@@ -6,7 +6,7 @@
   const ctx = canvas.getContext('2d');
   const still = matchMedia('(prefers-reduced-motion: reduce)');
   const TAU = Math.PI * 2;
-  const COLORS = ['#fab368', '#7aaff5', '#b59dff', '#7aaff5', '#54d6b6'];
+  const COLORS = ['#fab368', '#7aaff5', '#b59dff', '#7aaff5', '#54d6b6', '#76b900', '#5e7cff'];
 
   // Neurons sit on three shells; each links to its nearest neighbours.
   const nodes = [];
@@ -105,9 +105,10 @@
       const x = c + Math.cos(a) * c * 0.78;
       const y = c + Math.sin(a) * c * 0.78;
       chip.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
+      const color = COLORS[i % COLORS.length];
       const line = ctx.createLinearGradient(x, y, c, c);
-      line.addColorStop(0, COLORS[i] + 'cc');
-      line.addColorStop(1, COLORS[i] + '11');
+      line.addColorStop(0, color + 'cc');
+      line.addColorStop(1, color + '11');
       ctx.strokeStyle = line;
       ctx.lineWidth = 1.4;
       ctx.beginPath();
@@ -116,7 +117,7 @@
       ctx.stroke();
       for (let s = 0; s < 3; s++) {
         const p = (t * 0.45 + s / 3 + i * 0.21) % 1;
-        dot(x + (c - x) * p, y + (c - y) * p, 3 - p * 1.6, COLORS[i], 12);
+        dot(x + (c - x) * p, y + (c - y) * p, 3 - p * 1.6, color, 12);
       }
     });
   }

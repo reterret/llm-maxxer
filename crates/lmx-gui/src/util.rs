@@ -30,6 +30,7 @@ pub struct InspectReport {
     pub n_kv: usize,
     pub head_dim: usize,
     pub embd_nvme_bytes: u64,
+    pub ple_nvme_bytes: u64,
     pub expert_count: usize,
     pub expert_used: usize,
     pub num_loops: usize,
@@ -44,7 +45,7 @@ impl InspectReport {
     pub fn load(path: &Path) -> Result<Self, String> {
         let g = GgufFile::open(path)?;
         let arch = g.arch().to_string();
-        let (trunk_bytes, expert_total_bytes, total_experts, expert_slot_bytes) = if is_resident_hybrid(&arch) {
+        let (trunk_bytes, mut expert_total_bytes, total_experts, expert_slot_bytes) = if is_resident_hybrid(&arch) {
             // These hybrids keep their experts resident with the trunk; only the embedding table is read from disk.
             (g.total_tensor_bytes, 0, 0, 0)
         } else {
@@ -56,7 +57,19 @@ impl InspectReport {
         let head_dim = g.get_arch_usize("attention.key_length").unwrap_or_else(|| {
             if n_head > 0 { n_embd / n_head } else { 0 }
         });
-        let embd_nvme_bytes = if arch == "muse-glimmer" || is_resident_hybrid(&arch) {
+        let ple_nvme_bytes = if is_qwen4_or_agnes(&arch) {
+            g.tensors
+                .iter()
+                .find(|t| t.name == "per_layer_token_embd.weight")
+                .map(|t| t.byte_len)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if ple_nvme_bytes > 0 {
+            expert_total_bytes = expert_total_bytes.saturating_sub(ple_nvme_bytes);
+        }
+        let embd_nvme_bytes = if arch == "muse-glimmer" || is_resident_hybrid(&arch) || is_qwen4_or_agnes(&arch) {
             g.tensors
                 .iter()
                 .find(|t| t.name == "token_embd.weight")
@@ -64,6 +77,12 @@ impl InspectReport {
                 .unwrap_or(0)
         } else {
             0
+        };
+        let raw_layers = g.get_arch_usize("block_count").unwrap_or(0);
+        let n_layers = if is_qwen4_or_agnes(&arch) {
+            raw_layers.saturating_sub(g.get_arch_usize("nextn_predict_layers").unwrap_or(0))
+        } else {
+            raw_layers
         };
         Ok(Self {
             path: path.to_path_buf(),
@@ -73,11 +92,12 @@ impl InspectReport {
             shards: g.shard_paths.len(),
             tensor_count: g.tensors.len(),
             total_tensor_bytes: g.total_tensor_bytes,
-            n_layers: g.get_arch_usize("block_count").unwrap_or(0),
+            n_layers,
             n_embd,
             n_kv,
             head_dim,
             embd_nvme_bytes,
+            ple_nvme_bytes,
             expert_count: g.get_arch_usize("expert_count").unwrap_or(0),
             expert_used: g.get_arch_usize("expert_used_count").unwrap_or(0),
             num_loops: g.get_arch_usize("num_loops").unwrap_or(1),
@@ -152,6 +172,11 @@ impl InspectReport {
 /// Architectures whose runner keeps every weight in VRAM and always caches K/V as F16.
 pub fn is_resident_hybrid(arch: &str) -> bool {
     matches!(arch, "inkling2_loop" | "nemotron_h_moe")
+}
+
+/// Qwen4Exp / Agnes 3.1 hybrid MoE + Engram PLE family.
+pub fn is_qwen4_or_agnes(arch: &str) -> bool {
+    matches!(arch, "qwen4exp" | "qwen4_exp" | "qwen35moe" | "agnes_moe" | "agnes_pro" | "agnes")
 }
 
 pub fn format_ctx(ctx: usize) -> String {
@@ -326,6 +351,7 @@ pub struct UniversalThinkSplitter {
 const TAG_PAIRS: &[(&str, &str)] = &[
     ("<think>", "</think>"),
     ("[THINK]", "[/THINK]"),
+    ("<|agnes_think_start|>", "<|agnes_think_end|>"),
     ("<|thought|>", "</|thought|>"),
     ("<|content_thinking|>", "<|end_message|>"),
     ("<|start|>assistant to=self<|message|>", "<|eom|>"),
@@ -491,6 +517,7 @@ mod tests {
             n_kv: 2,
             head_dim: 256,
             embd_nvme_bytes: 422 * 1024 * 1024,
+            ple_nvme_bytes: 0,
             expert_count: 0,
             expert_used: 0,
             num_loops: 1,
@@ -526,5 +553,43 @@ mod tests {
         let (r2, a2) = sp.finish();
         assert_eq!(reasoning + &r2, "add them");
         assert_eq!(answer + &a2, "4");
+    }
+
+    #[test]
+    fn splits_agnes_think_tags_and_separates_ple_nvme_bytes() {
+        let mut sp = UniversalThinkSplitter::default();
+        let (r, a) = sp.push("<|agnes_think_start|>check<|agnes_think_end|>ok");
+        let (r2, a2) = sp.finish();
+        assert_eq!(r + &r2, "check");
+        assert_eq!(a + &a2, "ok");
+
+        let agnes = InspectReport {
+            path: PathBuf::from("Agnes-3.1-Flash-IQ4_XS.gguf"),
+            model_name: "Agnes-3.1-Flash".into(),
+            arch: "qwen4exp".into(),
+            version: 3,
+            shards: 1,
+            tensor_count: 1086,
+            total_tensor_bytes: 33 * 1024 * 1024 * 1024,
+            n_layers: 48,
+            n_embd: 2048,
+            n_kv: 2,
+            head_dim: 256,
+            embd_nvme_bytes: 400 * 1024 * 1024,
+            ple_nvme_bytes: 11 * 1024 * 1024 * 1024,
+            expert_count: 256,
+            expert_used: 8,
+            num_loops: 1,
+            quant_hist: Vec::new(),
+            trunk_bytes: 2_800 * 1024 * 1024,
+            expert_total_bytes: 19 * 1024 * 1024 * 1024,
+            total_experts: 48 * 256,
+            expert_slot_bytes: 1_670_000,
+        };
+        assert_eq!(agnes.gpu_trunk_bytes(), 2_400 * 1024 * 1024);
+        assert!(is_qwen4_or_agnes(&agnes.arch));
+        assert!(is_qwen4_or_agnes("agnes_moe"));
+        assert!(is_qwen4_or_agnes("agnes_pro"));
+        assert_eq!(pretty_model_name("Agnes-3.1-Flash-Uncensored-IQ4_XS.gguf"), "Agnes 3.1 Flash Uncensored IQ4_XS");
     }
 }

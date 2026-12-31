@@ -955,7 +955,7 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
     let dgg = ctx.upload_vec_f32(&g_g)?;
     let dbg = ctx.upload_vec_f32(&b_g)?;
     let dog = ctx.alloc(gh * gv * 4)?;
-    k.gdn_step_f32(dog.ptr, ds.ptr, dqg.ptr, dkg.ptr, dvg.ptr, dgg.ptr, dbg.ptr, gd, gv, gh)?;
+    k.gdn_step_f32(dog.ptr, ds.ptr, dqg.ptr, dkg.ptr, dvg.ptr, dgg.ptr, dbg.ptr, gd, gv, gh, gh)?;
     let mut want_gdn = vec![0.0f32; gh * gv];
     for hi in 0..gh {
         let dec = g_g[hi].exp();
@@ -976,6 +976,70 @@ fn cmd_test_kernels(device: i32) -> Result<(), String> {
         }
     }
     check_close("gdn_step_f32", &ctx.download_vec_f32(&dog, gh * gv)?, &want_gdn, 1e-4)?;
+
+    // 7b. GDN GQA tiled-head check (Agnes 3.1 Flash style: k_heads=2 < v_heads=4)
+    {
+        let (gd, gv, gkh, gvh) = (32usize, 16usize, 2usize, 4usize);
+        let mut s_cpu = vec![0.0f32; gvh * gv * gd];
+        let q_g: Vec<f32> = (0..gkh * gd).map(|i| (i as f32 * 0.13).sin() * 0.25).collect();
+        let k_g: Vec<f32> = (0..gkh * gd).map(|i| (i as f32 * 0.17).cos() * 0.25).collect();
+        let v_g: Vec<f32> = (0..gvh * gv).map(|i| (i as f32 * 0.19).sin()).collect();
+        let g_g = vec![-0.1f32, -0.2, -0.3, -0.05];
+        let b_g = vec![0.4f32, 0.7, 0.6, 0.9];
+        let ds = ctx.upload_vec_f32(&s_cpu)?;
+        let dqg = ctx.upload_vec_f32(&q_g)?;
+        let dkg = ctx.upload_vec_f32(&k_g)?;
+        let dvg = ctx.upload_vec_f32(&v_g)?;
+        let dgg = ctx.upload_vec_f32(&g_g)?;
+        let dbg = ctx.upload_vec_f32(&b_g)?;
+        let dog = ctx.alloc(gvh * gv * 4)?;
+        k.gdn_step_f32(dog.ptr, ds.ptr, dqg.ptr, dkg.ptr, dvg.ptr, dgg.ptr, dbg.ptr, gd, gv, gkh, gvh)?;
+        let mut want = vec![0.0f32; gvh * gv];
+        for hi in 0..gvh {
+            let kh = hi % gkh;
+            let dec = g_g[hi].exp();
+            for row in 0..gv {
+                let base = (hi * gv + row) * gd;
+                let mut kv_mem = 0.0f32;
+                for j in 0..gd {
+                    s_cpu[base + j] *= dec;
+                    kv_mem += s_cpu[base + j] * k_g[kh * gd + j];
+                }
+                let delta = b_g[hi] * (v_g[hi * gv + row] - kv_mem);
+                let mut out = 0.0f32;
+                for j in 0..gd {
+                    s_cpu[base + j] += delta * k_g[kh * gd + j];
+                    out += s_cpu[base + j] * q_g[kh * gd + j];
+                }
+                want[hi * gv + row] = out;
+            }
+        }
+        check_close("gdn_step_f32_gqa_tiled", &ctx.download_vec_f32(&dog, gvh * gv)?, &want, 1e-4)?;
+    }
+
+    // 7c. IQ4_NL scalar GEMV oracle
+    {
+        let (rows, cols) = (9usize, 128usize);
+        let rb = QuantType::IQ4_NL.row_bytes(cols);
+        let mut w_raw = vec![0u8; rows * rb];
+        for (i, b) in w_raw.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xFF) as u8;
+            if (i % 18) == 0 {
+                let d = f32_to_f16(0.0625).to_le_bytes();
+                *b = d[0];
+            } else if (i % 18) == 1 {
+                let d = f32_to_f16(0.0625).to_le_bytes();
+                *b = d[1];
+            }
+        }
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.11).sin()).collect();
+        let dw = ctx.upload_bytes(&w_raw)?;
+        let dx = ctx.upload_vec_f32(&x)?;
+        let dy = ctx.alloc(rows * 4)?;
+        k.gemv(QuantType::IQ4_NL, dw.ptr, dx.ptr, dy.ptr, rows, cols)?;
+        let want: Vec<f32> = (0..rows).map(|r| dot_quant_f32(QuantType::IQ4_NL, &w_raw[r * rb..(r + 1) * rb], &x)).collect();
+        check_close("gemv_iq4_nl", &ctx.download_vec_f32(&dy, rows)?, &want, 1e-3)?;
+    }
 
     // 8. Phase 2 Batched Prefill / Speculative Verify Oracles (all 12 dp4a GEMMs + batch norms/rope/kv/attn)
     {

@@ -145,7 +145,7 @@ impl LmxApp {
             }
             ui.label(RichText::new("Idealized byte-tier estimate; runtime RSS, headroom, and pack constraints are enforced at load.").font(body_font(12.0)).color(TEXT_DIM));
             ui.add_space(6.0);
-            let nvme = plan.nvme_only_bytes + plan.trunk_ssd_bytes + rep.embd_nvme_bytes;
+            let nvme = plan.nvme_only_bytes + plan.trunk_ssd_bytes + rep.embd_nvme_bytes + rep.ple_nvme_bytes;
             draw_tier_bar(ui, 30.0, plan.trunk_vram_bytes, plan.vram_expert_bytes, plan.ram_expert_bytes + plan.trunk_ram_bytes, nvme);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {

@@ -846,6 +846,7 @@ impl<'a> NemoRunner<'a> {
                             d,
                             v,
                             h,
+                            h,
                         )?;
                     }
                     // gated_delta_net scales attn_out by 1/sqrt(d) before gated RMSNorm (matters relative to eps!).
