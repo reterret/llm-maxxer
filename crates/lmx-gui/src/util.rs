@@ -109,6 +109,10 @@ impl InspectReport {
         let gpu_trunk = self.gpu_trunk_bytes();
         if self.expert_count == 0 {
             if gpu_trunk >= 8 * GIB + GIB / 2 {
+                // Two KV heads keep Muse Glimmer's cache small (208 MiB at 4K f16), so 4K fits on a 12 GiB card.
+                if self.arch == "muse-glimmer" {
+                    return 4096;
+                }
                 match kv_quant.effective_for(self.head_dim) {
                     KvQuant::F16 => 1024,
                     KvQuant::Q8_0 => 2048,
@@ -489,8 +493,8 @@ mod tests {
         assert_eq!(muse.kv_bytes_for_ctx(8192, KvQuant::F16), 52 * 2 * 2 * 256 * 8192 * 2);
         assert!(muse.kv_bytes_for_ctx(8192, KvQuant::Q4_0) < muse.kv_bytes_for_ctx(8192, KvQuant::Q8_0));
         assert!(muse.kv_bytes_for_ctx(8192, KvQuant::Q8_0) < muse.kv_bytes_for_ctx(8192, KvQuant::F16));
-        assert_eq!(muse.recommended_ctx_for(KvQuant::F16), 1024);
-        assert_eq!(muse.recommended_ctx_for(KvQuant::Q8_0), 2048);
+        assert_eq!(muse.recommended_ctx_for(KvQuant::F16), 4096);
+        assert_eq!(muse.recommended_ctx_for(KvQuant::Q8_0), 4096);
         assert_eq!(muse.recommended_ctx_for(KvQuant::Q4_0), 4096);
         assert_eq!(format_ctx(512), "512");
         assert_eq!(format_ctx(1024), "1K");
