@@ -160,42 +160,72 @@ function placement(profile, vram, ramMiB) {
   const capacity = Math.max(0, vram - 0.5);
   const gpuTrunk = Math.min(trunk, capacity);
   const gpuExperts = Math.min(experts, capacity - gpuTrunk);
-  const overflow = (trunk - gpuTrunk) + (experts - gpuExperts);
+  const trunkOver = trunk - gpuTrunk;
+  const expertOver = experts - gpuExperts;
+  const overflow = trunkOver + expertOver;
   const host = Math.min(overflow, (ramMiB - Math.min(184, ramMiB / 4)) / 1024);
-  const disk = overflow - host;
-  return {
-    total: trunk + experts + lookup,
-    parts: { trunk: gpuTrunk, vram: gpuExperts, ram: host, nvme: disk + lookup },
-    mode: disk > 0 ? 'SSD streaming' : host > 0 ? 'GPU + RAM' : 'Core on GPU'
-  };
+  return { gpuTrunk, gpuExperts, host, disk: overflow - host, lookup, total: trunk + experts + lookup };
 }
 
-const model = byId('sim-model');
 const vram = byId('sim-vram');
 const ram = byId('sim-ram');
 const presets = document.querySelectorAll('[data-vram]');
 const gib = value => value.toFixed(2) + ' GiB';
+let model = 'm5nano256';
+
+// One block is 256 MiB. Any non-zero amount gets at least one block.
+const squares = value => value > 0.001 ? Math.max(1, Math.round(value * 4)) : 0;
+
+function paint(id, groups) {
+  const lane = byId(id);
+  const kinds = groups.flatMap(([kind, count]) => Array(Math.max(0, count)).fill(kind));
+  while (lane.children.length > kinds.length) lane.lastChild.remove();
+  while (lane.children.length < kinds.length) lane.append(document.createElement('i'));
+  kinds.forEach((kind, i) => {
+    lane.children[i].className = kind;
+    lane.children[i].style.transitionDelay = Math.min(i * 5, 400) + 'ms';
+  });
+}
 
 function updateSim() {
-  const profile = profiles[model.value];
-  const { total, parts, mode } = placement(profile, vram.valueAsNumber, ram.valueAsNumber);
+  const p = placement(profiles[model], vram.valueAsNumber, ram.valueAsNumber);
+  const budget = vram.valueAsNumber;
+  const limit = ram.valueAsNumber / 1024;
   byId('sim-vram-val').textContent = vram.value + ' GiB';
   byId('sim-ram-val').textContent = ram.value + ' MiB';
-  byId('sim-disk-total').textContent = gib(total);
-  byId('sim-mode-badge').textContent = mode;
-  for (const [key, value] of Object.entries(parts)) {
-    byId('seg-' + key).style.width = 100 * value / total + '%';
-    byId('leg-' + key).textContent = gib(value);
-  }
-  byId('sim-note').textContent = profile.lookup
-    ? 'Placement refers to trunk and expert weights. The estimate includes ' + gib(profile.lookup) + ' of lookup rows on NVMe.'
-    : 'The GPU holds the trunk first. Remaining VRAM goes to experts, then the host cache takes what fits.';
+
+  const cardCells = Math.round(budget * 4);
+  const usable = cardCells - 2;
+  const trunkCells = Math.min(usable, squares(p.gpuTrunk));
+  const expertCells = Math.min(usable - trunkCells, squares(p.gpuExperts));
+  paint('cells-gpu', [['trunk', trunkCells], ['experts', expertCells],
+    ['free', usable - trunkCells - expertCells], ['reserve', 2]]);
+  const ramCells = Math.round(limit * 4);
+  const hostCells = Math.min(ramCells, squares(p.host));
+  paint('cells-ram', [['host', hostCells], ['free', ramCells - hostCells]]);
+  paint('cells-nvme', [['disk', squares(p.disk)], ['lookup', squares(p.lookup)]]);
+
+  const onGpu = p.gpuTrunk + p.gpuExperts;
+  byId('val-gpu').textContent = gib(onGpu);
+  byId('sub-gpu').textContent = 'of ' + vram.value + ' GiB';
+  byId('val-ram').textContent = gib(p.host);
+  byId('sub-ram').textContent = 'of ' + gib(limit);
+  byId('val-nvme').textContent = gib(p.disk + p.lookup);
+  byId('sub-nvme').textContent = 'read on demand';
+
+  const weights = p.total - p.lookup;
+  byId('sim-verdict').textContent = p.disk > 0.001 ? 'It runs, streaming ' + gib(p.disk) + ' from the SSD.'
+    : p.host > 0.001 ? 'It runs, with ' + gib(p.host) + ' waiting in host RAM.'
+    : 'All of its weights fit on the GPU.';
+  byId('sim-detail').textContent = 'The GPU holds ' + gib(onGpu) + ' of ' + gib(weights) + ' of weights.' +
+    (p.lookup ? ' ' + gib(p.lookup) + ' of lookup rows stay on the SSD.' : '');
+
   for (const button of presets) {
     button.setAttribute('aria-pressed', button.dataset.vram === vram.value && button.dataset.ram === ram.value);
   }
 }
 
-for (const control of [model, vram, ram]) control.addEventListener('input', updateSim);
+for (const control of [vram, ram]) control.addEventListener('input', updateSim);
 for (const button of presets) {
   button.addEventListener('click', () => {
     vram.value = button.dataset.vram;
@@ -203,7 +233,7 @@ for (const button of presets) {
     updateSim();
   });
 }
-updateSim();
+bindSelector('model', key => { model = key; updateSim(); });
 
 for (const bar of document.querySelectorAll('[data-width]')) bar.style.width = bar.dataset.width;
 
