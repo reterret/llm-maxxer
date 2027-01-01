@@ -121,6 +121,7 @@ Cascade 3 is read from a single GGUF: `Nemotron-Labs-Cascade-3-30B-A3B-LayerFit-
 - `crates/lmx-cuda` — Dynamic CUDA Driver API wrapper (`nvcuda.dll`/`libcuda.so.1`), dual streams, **135 clean-room Blackwell `sm_120` PTX kernels** (fallback `sm_80`) including INT8 Tensor Core `mma.sync.m16n8k32` MMQ (`ptx_mma.rs`), batched prefill + barrier-free Flash-Decoding `hd128` (`ptx_batch.rs`), `VramExpertPool`, GPU benchmarks.
 - `crates/lmx-models` — Native runners (`dense`, `nemochonk`, `qwen4exp`, `moe_generic`, `neutrino`, `nemotron_h`), sampler, unified `Engine`.
 - `crates/lmx-cli` — `doctor`, `bench`, `test-kernels`, `inspect`, `run`, `chat`, `serve` (OpenAI-compatible HTTP API with SSE streaming).
+- [LMBot](crates/lmbot/README.md) — native Rust desktop agents with shared files, task handoffs, approval previews and recurring tasks. Connect Chromium, GitHub, GitLab and GitHub Codespaces from **Connections**. Uses the model already loaded in Maxxer.
 - `crates/lmx-gui` — **`llm-maxxer-desktop`** pure-Rust native GUI (`eframe`/`egui`, glow backend, zero Electron/WebView2): Chat Studio (with collapsible `<think>` / `[THINK]` reasoning + tok/s sparkline), Models & 3-Tier Inspector, OpenAI API Server toggle, and Diagnostics/Bench studio. Replies render as Markdown, and only visible messages are drawn, so long chats stay smooth.
 - `docs/` — Upgraded GitHub Pages landing page with interactive desktop preview, animated 3-tier dataflow, tabbed terminal outputs, simulator, and Mistral / DeepSeek / Qwen / Meta / Ling / NVIDIA / Agnes logos.
 
@@ -153,6 +154,9 @@ cargo build --release --workspace
 
 # OpenAI-compatible HTTP server (/health, /stats, /v1/models, /v1/chat/completions)
 ./target/release/llm-maxxer serve -m model.gguf --host 127.0.0.1 --port 8080
+
+# With the server running, open LMBot from another terminal
+./target/release/lmbot --port 8080
 ```
 
 ---

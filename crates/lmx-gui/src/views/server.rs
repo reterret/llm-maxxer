@@ -34,6 +34,16 @@ impl LmxApp {
                                 if danger_button(ui, "Stop Server", 112.0).clicked() {
                                     self.worker.send(WorkerCmd::StopServer);
                                 }
+                                let local = matches!(self.srv_host.as_str(), "127.0.0.1" | "localhost" | "0.0.0.0");
+                                if ui.add_enabled_ui(local, |ui| secondary_button(ui, "Open LMBot", 112.0))
+                                    .inner.on_hover_text("LMBot connects through 127.0.0.1").clicked()
+                                {
+                                    let launch = std::env::current_exe().and_then(|exe| {
+                                        let bot = exe.with_file_name(format!("lmbot{}", std::env::consts::EXE_SUFFIX));
+                                        std::process::Command::new(bot).arg("--port").arg(self.srv_port.to_string()).spawn()
+                                    });
+                                    self.srv_error = launch.err().map(|e| format!("Could not open LMBot. Build lmbot next to the desktop app. {e}"));
+                                }
                             } else {
                                 let ready = self.loaded.is_some() && !self.generating;
                                 if ui.add_enabled_ui(ready, |ui| primary_button(ui, "Start Server", 112.0)).inner.clicked() {

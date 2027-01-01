@@ -5,11 +5,9 @@
 
 #[cfg(test)]
 mod bench_ui;
-mod code;
+use lmx_gui::{code, markdown, theme};
 mod diagnostics;
-mod markdown;
 mod storage;
-mod theme;
 mod util;
 mod views;
 mod worker;
