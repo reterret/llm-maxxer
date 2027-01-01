@@ -1,157 +1,152 @@
+//! The window: bot roster, conversation header and the bot's side panel.
+
+mod chat;
+mod pages;
+mod style;
+
 use super::*;
 use egui::{
-    vec2, Align, Align2, Color32 as Color, CursorIcon, FontId, Frame, Id, Key, Layout, Margin,
-    Modifiers, Painter, Pos2, Rect, RichText as Text, ScrollArea, Sense, Stroke, StrokeKind,
-    TextEdit, Ui, Vec2,
+    vec2, Align, Color32 as Color, Frame, Id, Key, Layout, Margin, Modifiers, RichText as Text,
+    ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
-use lmx_gui::{
-    markdown::{draw_block, Block, MsgView},
-    theme::*,
-};
+use lmx_gui::theme::{body_font, semibold};
+use style::*;
+pub use style::{apply as apply_style, window_icon};
 
-const AQUA: Color = Color::from_rgb(109, 235, 200);
-const PANEL: Color = Color::from_rgb(21, 24, 30);
-const BG: Color = Color::from_rgb(15, 17, 22);
-const EDGE: Color = Color::from_rgb(43, 48, 58);
-const SOFT: Color = Color::from_rgb(150, 160, 178);
-const INK: Color = Color::from_rgb(12, 29, 32);
-fn tint(i: usize) -> Color {
-    [AQUA, VIOLET, RUST, CYAN, Color::from_rgb(255, 145, 175)][i % 5]
-}
+const SIDEBAR: f32 = 268.;
+const PANEL: f32 = 286.;
+/// Below this window width the side panel stays closed.
+const PANEL_FITS: f32 = 1020.;
 
-const SPRITE: [&str; 15] = [
-    "       **       ",
-    "       **       ",
-    "       ++       ",
-    "   **********   ",
-    "  *##########*  ",
-    " **#........#** ",
-    " +##.**..**.##+ ",
-    " +##.**..**.##+ ",
-    "  *#........#*  ",
-    "   +########+   ",
-    "      ++++      ",
-    "  **##****##**  ",
-    "  ++##****##++  ",
-    "    +######+    ",
-    "     ++  ++     ",
-];
-fn pixel(c: char, color: Color) -> Color {
-    match c {
-        '#' => color,
-        '*' => color.lerp_to_gamma(Color::WHITE, 0.43),
-        '+' => color.lerp_to_gamma(INK, 0.38),
-        '.' => INK,
-        _ => Color::TRANSPARENT,
-    }
-}
-pub fn window_icon() -> egui::IconData {
-    let mut rgba = vec![];
-    for y in 0..64 {
-        for x in 0..64 {
-            let c = SPRITE
-                .get(y / 4)
-                .map_or(' ', |r| r.as_bytes()[x / 4] as char);
-            rgba.extend_from_slice(&pixel(c, AQUA).to_array());
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: 64,
-        height: 64,
-    }
-}
-fn robot(p: &Painter, center: Pos2, unit: f32, i: usize) {
-    let origin = center - vec2(8., 7.5) * unit;
-    for (y, row) in SPRITE.iter().enumerate() {
-        for (x, c) in row.chars().enumerate() {
-            if c != ' ' {
-                let pos = origin + vec2(x as f32, y as f32) * unit;
-                p.rect_filled(
-                    Rect::from_min_size(pos, Vec2::splat(unit + 0.2)),
-                    0,
-                    pixel(c, tint(i)),
-                );
-            }
-        }
-    }
-}
-fn icon(p: &Painter, c: Pos2, kind: Icon, col: Color) {
-    paint_icon(p, Rect::from_center_size(c, Vec2::splat(18.)), kind, col);
-}
-fn left(p: &Painter, at: Pos2, text: &str, font: FontId, col: Color) {
-    p.text(at, Align2::LEFT_CENTER, text, font, col);
-}
-fn row(ui: &mut Ui, h: f32, active: bool) -> (Rect, egui::Response) {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-    if active || resp.hovered() {
-        ui.painter()
-            .rect_filled(r, 9, if active { SURFACE_HI } else { PANEL });
-    }
-    (r, resp.on_hover_cursor(CursorIcon::PointingHand))
-}
-fn card() -> Frame {
-    Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0_f32, EDGE))
-        .inner_margin(16)
-        .corner_radius(12)
-}
-fn bar(ui: &mut Ui, h: f32, f: impl FnOnce(&mut Ui)) {
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), h),
-        Layout::left_to_right(Align::Center),
-        f,
-    );
-}
-fn end(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
-    ui.with_layout(Layout::right_to_left(Align::Center), f);
-}
-fn label(ui: &mut Ui, s: &str) {
-    ui.label(Text::new(s).font(semibold(13.)).color(TEXT_SEC));
-}
-fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
-    let margin = ((ui.available_width() - 770.) * 0.5).max(24.).floor() as i8;
-    Frame::new()
-        .inner_margin(Margin::symmetric(margin, 0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            f(ui);
-        });
-}
 fn compact(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.into()
+    let line = s.split('\n').next().unwrap_or("");
+    if line.chars().count() <= n {
+        line.into()
     } else {
-        format!("{}…", s.chars().take(n - 1).collect::<String>())
+        format!("{}…", line.chars().take(n - 1).collect::<String>())
     }
 }
+
+fn ago(then: u64) -> String {
+    let secs = now().saturating_sub(then);
+    match secs {
+        _ if then == 0 => String::new(),
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        86400..604800 => format!("{}d", secs / 86400),
+        _ => format!("{}w", secs / 604800),
+    }
+}
+
+fn every(minutes: u64) -> String {
+    match minutes {
+        60 => "Every hour".into(),
+        1440 => "Every day".into(),
+        10080 => "Every week".into(),
+        m if m % 1440 == 0 => format!("Every {} days", m / 1440),
+        m if m % 60 == 0 => format!("Every {} hours", m / 60),
+        m => format!("Every {m} min"),
+    }
+}
+
+fn new_bot() -> Dialog {
+    Dialog::Bot(
+        None,
+        Bot {
+            name: String::new(),
+            role: String::new(),
+            instructions: String::new(),
+        },
+    )
+}
+
+fn side_frame(fill: Color, x: i8) -> Frame {
+    Frame::new()
+        .fill(fill)
+        .inner_margin(Margin::symmetric(x, 12))
+}
+
 impl App {
+    /// The most recently active conversation with a bot.
+    pub(super) fn latest(&self, bot: usize) -> Option<u64> {
+        self.state
+            .tasks
+            .iter()
+            .filter(|t| t.bot == bot)
+            .max_by_key(|t| (t.updated, t.id))
+            .map(|t| t.id)
+    }
+    fn needs_review(&self, id: u64) -> bool {
+        self.state.task(id).pending.is_some()
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|r| r.id == id && r.approval.is_some())
+    }
+    fn working(&self, bot: usize) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.approval.is_none() && self.state.task(r.id).bot == bot)
+    }
+    fn mood(&self, bot: usize) -> Mood {
+        if self.working(bot) {
+            Mood::Working
+        } else {
+            Mood::Idle
+        }
+    }
+
     pub(super) fn render(&mut self, ctx: &Context) {
         if self.dialog.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             self.select(self.selected, None);
         }
-        egui::SidePanel::left("bots")
-            .exact_width(248.)
+        let pal = if ctx.style().visuals.dark_mode {
+            &DARK
+        } else {
+            &LIGHT
+        };
+        let left = egui::SidePanel::left("bots")
+            .exact_width(SIDEBAR)
             .resizable(false)
-            .frame(
-                Frame::new()
-                    .fill(BG)
-                    .inner_margin(Margin::symmetric(15, 14)),
-            )
+            .show_separator_line(false)
+            .frame(side_frame(pal.side, 10))
             .show(ctx, |ui| self.sidebar(ui));
+        let line = Stroke::new(1.0_f32, pal.line);
+        let border = ctx.layer_painter(egui::LayerId::background());
+        border.vline(
+            left.response.rect.right(),
+            ctx.screen_rect().y_range(),
+            line,
+        );
+        if self.panel && self.page == Page::Chat && ctx.screen_rect().width() >= PANEL_FITS {
+            let right = egui::SidePanel::right("desk")
+                .exact_width(PANEL)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(side_frame(pal.bg, 14))
+                .show(ctx, |ui| self.side_panel(ui));
+            border.vline(
+                right.response.rect.left(),
+                ctx.screen_rect().y_range(),
+                line,
+            );
+        }
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(CANVAS_BG))
+            .frame(Frame::new().fill(pal.bg))
             .show(ctx, |ui| {
                 self.header(ui);
                 if !self.error.is_empty() {
-                    bar(ui, 32., |ui| {
-                        ui.add_space(16.);
-                        ui.colored_label(RUST, &self.error);
-                        if ghost_button(ui, "Dismiss").clicked() {
-                            self.error.clear();
-                        }
-                    });
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(18, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(pal.bad, &self.error);
+                                if button(ui, "Dismiss", Kind::Ghost).clicked() {
+                                    self.error.clear();
+                                }
+                            });
+                        });
                 }
                 match self.page {
                     Page::Chat => self.chat(ui),
@@ -162,54 +157,214 @@ impl App {
             });
         self.modal(ctx);
     }
+
+    // -----------------------------------------------------------------------------------------
+    // Sidebar
+
     fn sidebar(&mut self, ui: &mut Ui) {
-        let p = ui.painter().clone();
-        p.vline(
-            ui.max_rect().right() + 14.,
-            ui.clip_rect().y_range(),
-            Stroke::new(1.0_f32, EDGE),
-        );
-        bar(ui, 42., |ui| {
-            ui.add_space(6.);
-            let r = ui.allocate_space(vec2(34., 35.)).1;
-            robot(&p, r.center(), 2.4, 0);
-            ui.label(Text::new("LMBot").color(TEXT).font(semibold(23.)));
+        let pal = pal(ui);
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.horizontal(|ui| {
+            ui.add_space(8.);
+            ui.label(Text::new("LMBot").font(semibold(19.)).color(pal.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if glyph_button(ui, Glyph::Plus, 30., false, "Create a bot").clicked() {
+                    self.dialog = Some(new_bot());
+                }
+            });
         });
-        ui.add_space(17.);
-        let (r, resp) = row(ui, 41., false);
-        p.rect_filled(r, 9, if resp.hovered() { AQUA } else { ACCENT });
-        icon(&p, r.left_center() + vec2(21., 0.), Icon::Plus, INK);
-        left(
-            &p,
-            r.left_center() + vec2(41., 0.),
-            "New task",
-            semibold(14.),
-            INK,
-        );
-        p.text(
-            r.right_center() - vec2(14., 0.),
-            Align2::RIGHT_CENTER,
-            "Ctrl N",
-            body_font(12.),
-            ACCENT_SOFT,
-        );
-        if resp.clicked() {
-            self.select(self.selected, None);
+        ui.add_space(8.);
+        self.search_field(ui);
+        ui.add_space(8.);
+
+        egui::TopBottomPanel::bottom("nav")
+            .show_separator_line(false)
+            .frame(Frame::new())
+            .show_inside(ui, |ui| self.nav(ui));
+        egui::CentralPanel::default()
+            .frame(Frame::new())
+            .show_inside(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("team")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.roster(ui));
+            });
+    }
+
+    fn search_field(&mut self, ui: &mut Ui) {
+        let pal = pal(ui);
+        Frame::new()
+            .fill(pal.selected.gamma_multiply(0.7))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(9, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(14., 18.), Sense::hover());
+                    glyph(ui.painter(), r.center(), 14., Glyph::Search, pal.dim);
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut self.search)
+                            .frame(false)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(Text::new("Search").color(pal.dim)),
+                    );
+                    if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.search.clear();
+                    }
+                });
+            });
+    }
+
+    /// What a bot's row says under its name, and in which colour.
+    fn preview(&self, bot: usize, id: Option<u64>, ui: &Ui) -> (String, Color) {
+        let pal = pal(ui);
+        let role = || (self.state.bots[bot].role.clone(), pal.dim);
+        let Some(id) = id else {
+            return role();
+        };
+        if self.needs_review(id) {
+            return ("Needs your review".into(), pal.warn);
         }
-        ui.add_space(9.);
+        if self.running.as_ref().is_some_and(|r| r.id == id) {
+            return ("Working…".into(), pal.busy);
+        }
+        if self.queue.contains(&id) {
+            return ("Queued".into(), pal.busy);
+        }
+        match self.state.task(id).history.last() {
+            Some(Entry::User(s)) => (format!("You: {s}"), pal.dim),
+            Some(Entry::Reply(_, s)) => {
+                (s.trim_start_matches(['#', '*', ' ', '\n']).into(), pal.dim)
+            }
+            Some(Entry::Activity(s)) => (s.clone(), pal.dim),
+            Some(Entry::Error(s)) => (s.clone(), pal.bad),
+            None => role(),
+        }
+    }
+
+    fn roster(&mut self, ui: &mut Ui) {
+        let pal = pal(ui);
+        let query = self.search.trim().to_lowercase();
+        let mut open = None;
+        for i in 0..self.state.bots.len() {
+            let bot = &self.state.bots[i];
+            if !query.is_empty()
+                && !bot.name.to_lowercase().contains(&query)
+                && !bot.role.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let selected = self.selected == i && self.page == Page::Chat;
+            let latest = self.latest(i);
+            let (r, resp) = row(ui, 60., selected, &bot.name);
+            let p = ui.painter();
+            let centre = r.left_center() + vec2(28., 0.);
+            avatar(ui, p, centre, 18., i, self.mood(i));
+            let time = latest.map_or(String::new(), |id| ago(self.state.task(id).updated));
+            let time = p.layout_no_wrap(time, body_font(11.5), pal.dim);
+            let width = r.width() - 66.;
+            elided(
+                p,
+                r.left_center() + vec2(56., -10.),
+                &bot.name,
+                semibold(14.),
+                pal.text,
+                width - time.size().x - 6.,
+            );
+            p.galley(
+                r.right_center() + vec2(-10. - time.size().x, -10. - time.size().y * 0.5),
+                time,
+                pal.dim,
+            );
+            let (preview, color) = self.preview(i, latest, ui);
+            elided(
+                p,
+                r.left_center() + vec2(56., 10.),
+                &preview,
+                body_font(12.5),
+                color,
+                width,
+            );
+            // The activity light.
+            let attention = self
+                .state
+                .tasks
+                .iter()
+                .any(|t| t.bot == i && self.needs_review(t.id));
+            if attention || self.working(i) {
+                let at = centre + vec2(13., 13.);
+                p.circle_filled(at, 6., pal.side);
+                p.circle_filled(at, 4., if attention { pal.warn } else { pal.busy });
+            }
+            if resp.clicked() {
+                open = Some((i, latest));
+            }
+        }
+
+        if !query.is_empty() {
+            ui.add_space(10.);
+            ui.horizontal(|ui| {
+                ui.add_space(8.);
+                caption(ui, "Conversations");
+            });
+            let mut found = false;
+            for t in &self.state.tasks {
+                if !t.title.to_lowercase().contains(&query) {
+                    continue;
+                }
+                found = true;
+                let (r, resp) = row(ui, 34., self.current == Some(t.id), &t.title);
+                let p = ui.painter();
+                avatar(
+                    ui,
+                    p,
+                    r.left_center() + vec2(20., 0.),
+                    8.,
+                    t.bot,
+                    Mood::Idle,
+                );
+                elided(
+                    p,
+                    r.left_center() + vec2(38., 0.),
+                    &t.title,
+                    body_font(13.),
+                    pal.text,
+                    r.width() - 46.,
+                );
+                if resp.on_hover_text(&t.title).clicked() {
+                    open = Some((t.bot, Some(t.id)));
+                }
+            }
+            if !found {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.);
+                    ui.label(Text::new("No matching conversations").color(pal.dim));
+                });
+            }
+        }
+        if let Some((bot, id)) = open {
+            self.select(bot, id);
+        }
+    }
+
+    fn nav(&mut self, ui: &mut Ui) {
+        let pal = pal(ui);
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.add_space(6.);
         for (page, kind, title) in [
-            (Page::Routines, Icon::Bolt, "Routines"),
-            (Page::Files, Icon::Folder, "Files"),
-            (Page::Connections, Icon::Server, "Connections"),
+            (Page::Routines, Glyph::Clock, "Routines"),
+            (Page::Files, Glyph::Folder, "Files"),
+            (Page::Connections, Glyph::Plug, "Plugins"),
         ] {
-            let (r, resp) = row(ui, 35., self.page == page);
-            icon(&p, r.left_center() + vec2(20., 0.), kind, SOFT);
-            left(
-                &p,
+            let (r, resp) = row(ui, 34., self.page == page, title);
+            let p = ui.painter();
+            glyph(p, r.left_center() + vec2(20., 0.), 17., kind, pal.sec);
+            elided(
+                p,
                 r.left_center() + vec2(40., 0.),
                 title,
-                semibold(14.),
-                TEXT_SEC,
+                body_font(13.5),
+                pal.text,
+                r.width() - 50.,
             );
             if resp.clicked() {
                 self.page = page;
@@ -218,1039 +373,515 @@ impl App {
                 }
             }
         }
-        ui.add_space(11.);
-        ui.separator();
-        ui.add_space(7.);
-        bar(ui, 28., |ui| {
-            ui.add_space(7.);
-            ui.label(Text::new("MY BOTS").color(SOFT).font(semibold(11.)));
-            end(ui, |ui| {
-                if icon_button(ui, Icon::Plus, 25., false)
-                    .on_hover_text("Create a bot")
-                    .clicked()
-                {
-                    self.dialog = Some(Dialog::Bot(
+        ui.add_space(6.);
+        let (r, resp) = row(ui, 48., false, "LLM Maxxer");
+        let p = ui.painter();
+        let light = if self.status.is_ok() {
+            pal.good
+        } else {
+            pal.warn
+        };
+        p.circle_filled(r.left_center() + vec2(20., 0.), 12., pal.selected);
+        p.circle_filled(r.left_center() + vec2(20., 0.), 4., light);
+        elided(
+            p,
+            r.left_center() + vec2(40., -8.),
+            "LLM Maxxer",
+            semibold(13.),
+            pal.text,
+            r.width() - 70.,
+        );
+        let status = self.status.as_deref().unwrap_or(if self.probe.is_some() {
+            "Connecting…"
+        } else {
+            "Offline · check server"
+        });
+        elided(
+            p,
+            r.left_center() + vec2(40., 9.),
+            status,
+            body_font(11.5),
+            pal.dim,
+            r.width() - 70.,
+        );
+        glyph(
+            p,
+            r.right_center() - vec2(16., 0.),
+            16.,
+            Glyph::Gear,
+            pal.dim,
+        );
+        if resp.on_hover_text("Settings").clicked() {
+            self.dialog = Some(Dialog::Port(self.state.port));
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Header
+
+    fn header(&mut self, ui: &mut Ui) {
+        let pal = pal(ui);
+        let bar = Frame::new()
+            .inner_margin(Margin::symmetric(16, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 34.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if self.page == Page::Chat {
+                            self.chat_title(ui);
+                        } else {
+                            let title = match self.page {
+                                Page::Files => "Files",
+                                Page::Routines => "Routines",
+                                _ => "Plugins",
+                            };
+                            ui.label(Text::new(title).font(semibold(15.)).color(pal.text));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.header_actions(ui)
+                        });
+                    },
+                );
+            });
+        ui.painter().hline(
+            bar.response.rect.x_range(),
+            bar.response.rect.bottom(),
+            Stroke::new(1.0_f32, pal.line),
+        );
+    }
+
+    fn header_actions(&mut self, ui: &mut Ui) {
+        match self.page {
+            Page::Chat => {
+                if ui.ctx().screen_rect().width() >= PANEL_FITS {
+                    let tip = format!("{}’s desk", self.state.bots[self.selected].name);
+                    if glyph_button(ui, Glyph::Monitor, 32., self.panel, &tip).clicked() {
+                        self.panel = !self.panel;
+                    }
+                }
+                if glyph_button(ui, Glyph::Compose, 32., false, "New task (Ctrl+N)").clicked() {
+                    self.select(self.selected, None);
+                }
+            }
+            Page::Routines => {
+                if button(ui, "New routine", Kind::Primary).clicked() {
+                    self.dialog = Some(Dialog::Routine(
                         None,
-                        Bot {
-                            name: String::new(),
-                            role: String::new(),
-                            instructions: String::new(),
+                        Routine {
+                            bot: self.selected,
+                            prompt: String::new(),
+                            minutes: 1440,
+                            next: 0,
+                            enabled: true,
+                        },
+                    ));
+                }
+            }
+            Page::Files => {
+                if button(ui, "Import file", Kind::Primary).clicked() {
+                    self.import(false);
+                }
+            }
+            Page::Connections => {
+                ui.label(
+                    Text::new("Every action needs your approval")
+                        .font(body_font(12.5))
+                        .color(pal(ui).dim),
+                );
+            }
+        }
+    }
+
+    /// Avatar, bot name and the conversation switcher.
+    fn chat_title(&mut self, ui: &mut Ui) {
+        let pal = pal(ui);
+        let i = self.selected;
+        let face = avatar_widget(ui, 11., i, self.mood(i));
+        let name = ui.add(
+            egui::Label::new(
+                Text::new(&self.state.bots[i].name)
+                    .font(semibold(15.))
+                    .color(pal.text),
+            )
+            .selectable(false)
+            .sense(Sense::click()),
+        );
+        if (face | name)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Edit bot")
+            .clicked()
+        {
+            self.dialog = Some(Dialog::Bot(Some(i), self.state.bots[i].clone()));
+        }
+        ui.add_space(4.);
+
+        let title = self.current.map_or("New task".into(), |id| {
+            let room = ((ui.available_width() - 130.) / 7.) as usize;
+            compact(&self.state.task(id).title, room.clamp(8, 44))
+        });
+        let galley = ui.painter().layout_no_wrap(title, body_font(13.), pal.sec);
+        let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 34., 28.), Sense::click());
+        let menu = Id::new("threads");
+        if resp.hovered() || ui.memory(|m| m.is_popup_open(menu)) {
+            ui.painter().rect_filled(r, 9, pal.hover);
+        }
+        let width = galley.size().x;
+        ui.painter().galley(
+            r.left_center() + vec2(10., -galley.size().y * 0.5),
+            galley,
+            pal.sec,
+        );
+        glyph(
+            ui.painter(),
+            r.left_center() + vec2(width + 20., 1.),
+            13.,
+            Glyph::Down,
+            pal.dim,
+        );
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Conversations");
+        if resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(menu));
+        }
+        egui::popup_below_widget(
+            ui,
+            menu,
+            &resp,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |ui| self.thread_menu(ui),
+        );
+    }
+
+    fn thread_menu(&mut self, ui: &mut Ui) {
+        let pal = pal(ui);
+        ui.set_width(280.);
+        ui.spacing_mut().item_spacing.y = 2.;
+        let bot = self.selected;
+        let entry = |ui: &mut Ui, kind: Glyph, text: &str, color: Color, selected: bool| {
+            let (r, resp) = row(ui, 30., selected, text);
+            glyph(
+                ui.painter(),
+                r.left_center() + vec2(15., 0.),
+                14.,
+                kind,
+                color,
+            );
+            elided(
+                ui.painter(),
+                r.left_center() + vec2(31., 0.),
+                text,
+                body_font(13.),
+                color,
+                r.width() - 39.,
+            );
+            resp.clicked()
+        };
+        if entry(
+            ui,
+            Glyph::Plus,
+            "New task",
+            pal.text,
+            self.current.is_none(),
+        ) {
+            self.select(bot, None);
+        }
+        let mut open = None;
+        ScrollArea::vertical().max_height(230.).show(ui, |ui| {
+            for t in self.state.tasks.iter().filter(|t| t.bot == bot) {
+                let on = self.current == Some(t.id);
+                let (r, resp) = row(ui, 30., on, &t.title);
+                let time = ui
+                    .painter()
+                    .layout_no_wrap(ago(t.updated), body_font(11.), pal.dim);
+                elided(
+                    ui.painter(),
+                    r.left_center() + vec2(10., 0.),
+                    &t.title,
+                    body_font(13.),
+                    pal.text,
+                    r.width() - time.size().x - 28.,
+                );
+                ui.painter().galley(
+                    r.right_center() - vec2(time.size().x + 8., time.size().y * 0.5),
+                    time,
+                    pal.dim,
+                );
+                if resp.clicked() {
+                    open = Some(t.id);
+                }
+            }
+        });
+        if let Some(id) = open {
+            self.select(bot, Some(id));
+        }
+        let Some(id) = self.current.filter(|&id| !self.busy(id)) else {
+            return;
+        };
+        ui.separator();
+        if self.state.task(id).pending.is_none() {
+            let mut next = None;
+            for (i, other) in self.state.bots.iter().enumerate() {
+                if i == bot {
+                    continue;
+                }
+                let (r, resp) = row(ui, 30., false, &other.name);
+                avatar(
+                    ui,
+                    ui.painter(),
+                    r.left_center() + vec2(15., 0.),
+                    7.,
+                    i,
+                    Mood::Idle,
+                );
+                elided(
+                    ui.painter(),
+                    r.left_center() + vec2(31., 0.),
+                    &format!("Hand off to {}", other.name),
+                    body_font(13.),
+                    pal.text,
+                    r.width() - 39.,
+                );
+                if resp.clicked() {
+                    next = Some(i);
+                }
+            }
+            if let Some(next) = next {
+                self.state.edit(id).bot = next;
+                self.selected = next;
+                self.save();
+            }
+        }
+        if entry(ui, Glyph::Trash, "Delete conversation", pal.bad, false) {
+            self.dialog = Some(Dialog::Delete(id));
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The bot's desk: what it is doing, its routines, and the shared files.
+
+    fn side_panel(&mut self, ui: &mut Ui) {
+        let pal = pal(ui);
+        let i = self.selected;
+        let name = self.state.bots[i].name.clone();
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if glyph_button(ui, Glyph::Close, 28., false, "Close panel").clicked() {
+                    self.panel = false;
+                }
+                if glyph_button(ui, Glyph::Gear, 28., false, "Edit bot").clicked() {
+                    self.dialog = Some(Dialog::Bot(Some(i), self.state.bots[i].clone()));
+                }
+            });
+        });
+        ui.add_space(8.);
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.screen(ui);
+                ui.add_space(8.);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        Text::new(format!("{name}’s desk"))
+                            .font(body_font(12.))
+                            .color(pal.dim),
+                    );
+                });
+                ui.add_space(16.);
+                self.panel_routines(ui);
+                ui.add_space(16.);
+                self.panel_files(ui);
+                ui.add_space(16.);
+                let c = &self.state.connections;
+                let on: Vec<&str> = [
+                    (c.browser, "Browser"),
+                    (c.github, "GitHub"),
+                    (c.gitlab, "GitLab"),
+                    (c.cloud, "Cloud computers"),
+                ]
+                .into_iter()
+                .filter_map(|(on, name)| on.then_some(name))
+                .collect();
+                caption(ui, "Plugins");
+                let text = if on.is_empty() {
+                    "None enabled".into()
+                } else {
+                    on.join(", ")
+                };
+                ui.label(Text::new(text).font(body_font(13.)).color(pal.sec));
+            });
+    }
+
+    /// A live view of the selected bot: its face, its state and the latest steps.
+    fn screen(&mut self, ui: &mut Ui) {
+        let pal = pal(ui);
+        let i = self.selected;
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(vec2(w, (w * 0.66).round()), Sense::hover());
+        let p = ui.painter_at(r);
+        p.rect_filled(r, 12, pal.bg.lerp_to_gamma(bot_color(i), 0.11));
+        let job = self
+            .running
+            .as_ref()
+            .filter(|j| self.state.task(j.id).bot == i);
+        let waiting = self
+            .state
+            .tasks
+            .iter()
+            .any(|t| t.bot == i && self.needs_review(t.id));
+        let (state, color) = match job {
+            _ if waiting => ("Waiting for you", pal.warn),
+            Some(j) if j.stream.is_empty() => ("Thinking", pal.busy),
+            Some(_) => ("Writing", pal.busy),
+            None => ("Idle", pal.dim),
+        };
+        // Only this turn's steps, newest at the bottom.
+        let steps: Vec<&str> = job.map_or(vec![], |j| {
+            let mut steps: Vec<&str> = self
+                .state
+                .task(j.id)
+                .history
+                .iter()
+                .rev()
+                .take_while(|e| !matches!(e, Entry::User(_)))
+                .filter_map(|e| match e {
+                    Entry::Activity(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .take(3)
+                .collect();
+            steps.reverse();
+            steps
+        });
+        let lift = steps.len() as f32 * 9.;
+        let face = r.center() - vec2(0., 12. + lift);
+        avatar(ui, &p, face, 30., i, self.mood(i));
+        let label = p.layout_no_wrap(state.to_owned(), semibold(11.5), color);
+        let chip = egui::Rect::from_center_size(face + vec2(0., 52.), label.size() + vec2(18., 8.));
+        p.rect_filled(chip, 11, pal.sheet);
+        p.galley(chip.center() - label.size() * 0.5, label, color);
+        let mut y = chip.bottom() + 12.;
+        for step in steps {
+            elided(
+                &p,
+                egui::pos2(r.left() + 14., y),
+                step,
+                body_font(11.5),
+                pal.sec,
+                r.width() - 28.,
+            );
+            y += 17.;
+        }
+    }
+
+    fn panel_routines(&mut self, ui: &mut Ui) {
+        let pal = pal(ui);
+        let i = self.selected;
+        ui.horizontal(|ui| {
+            caption(ui, "Routines");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if glyph_button(ui, Glyph::Plus, 22., false, "New routine").clicked() {
+                    self.dialog = Some(Dialog::Routine(
+                        None,
+                        Routine {
+                            bot: i,
+                            prompt: String::new(),
+                            minutes: 1440,
+                            next: 0,
+                            enabled: true,
                         },
                     ));
                 }
             });
         });
-        let height = (ui.available_height() - 82.).max(70.);
-        ScrollArea::vertical()
-            .id_salt("team")
-            .max_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let p = ui.painter().clone();
-                for i in 0..self.state.bots.len() {
-                    let selected = self.selected == i && self.page == Page::Chat;
-                    let (r, click) = row(ui, 54., selected);
-                    if selected {
-                        p.rect_filled(r, 10, tint(i).gamma_multiply(0.085));
-                        p.rect_filled(
-                            Rect::from_center_size(r.left_center() + vec2(2., 0.), vec2(3., 23.)),
-                            2,
-                            tint(i),
-                        );
-                    }
-                    robot(&p, r.left_center() + vec2(27., 0.), 2., i);
-                    let bot = &self.state.bots[i];
-                    left(
-                        &p,
-                        r.left_center() + vec2(54., -9.),
-                        &compact(&bot.name, 16),
-                        semibold(14.8),
-                        if selected { tint(i) } else { TEXT },
-                    );
-                    left(
-                        &p,
-                        r.left_center() + vec2(54., 10.),
-                        &compact(&bot.role, 22),
-                        body_font(12.),
-                        SOFT,
-                    );
-                    if click.clicked() {
-                        self.select(i, None);
-                    }
-                }
-                ui.add_space(15.);
-                ui.separator();
-                ui.add_space(10.);
-                ui.horizontal(|ui| {
-                    ui.add_space(7.);
-                    ui.label(Text::new("RECENT TASKS").color(SOFT).font(semibold(11.)));
-                });
-                ui.add_space(5.);
-                if self.state.tasks.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(7.);
-                        ui.label(
-                            Text::new("No tasks yet")
-                                .color(TEXT_DIM)
-                                .font(body_font(13.)),
-                        );
-                    });
-                }
-                for i in 0..self.state.tasks.len() {
-                    let t = &self.state.tasks[i];
-                    let (r, resp) = row(
-                        ui,
-                        35.,
-                        self.current == Some(t.id) && self.page == Page::Chat,
-                    );
-                    let waiting = self
-                        .running
-                        .as_ref()
-                        .is_some_and(|r| r.id == t.id && r.approval.is_some());
-                    let col = if t.pending.is_some() || waiting {
-                        RUST
-                    } else if self.busy(t.id) {
-                        AQUA
-                    } else {
-                        TEXT_DIM
-                    };
-                    icon(
-                        &p,
-                        r.left_center() + vec2(16., 0.),
-                        if t.pending.is_some() || waiting {
-                            Icon::Save
-                        } else if self.busy(t.id) {
-                            Icon::Bolt
-                        } else {
-                            Icon::Chat
-                        },
-                        col,
-                    );
-                    let clip = p.with_clip_rect(r.intersect(ui.clip_rect()).shrink2(vec2(6., 0.)));
-                    left(
-                        &clip,
-                        r.left_center() + vec2(34., 0.),
-                        &t.title,
-                        body_font(13.5),
-                        TEXT_SEC,
-                    );
-                    if resp.on_hover_text(&t.title).clicked() {
-                        self.select(t.bot, Some(t.id));
-                    }
-                }
-            });
-        ui.add_space(6.);
-        ui.separator();
-        let (r, resp) = row(ui, 55., false);
-        let ok = self.status.is_ok();
-        p.circle_filled(
-            r.left_center() + vec2(14., -9.),
-            4.,
-            if ok { AQUA } else { RUST },
-        );
-        left(
-            &p,
-            r.left_center() + vec2(27., -10.),
-            "LLM Maxxer",
-            semibold(14.),
-            TEXT,
-        );
-        let status = self.status.as_deref().unwrap_or(if self.probe.is_some() {
-            "Connecting…"
-        } else {
-            "Offline · Check server"
-        });
-        left(
-            &p,
-            r.left_center() + vec2(27., 10.),
-            &compact(status, 22),
-            body_font(11.8),
-            SOFT,
-        );
-        icon(&p, r.right_center() - vec2(17., 0.), Icon::Diag, SOFT);
-        if resp.on_hover_text("Connection settings").clicked() {
-            self.dialog = Some(Dialog::Port(self.state.port));
+        let mut edit = None;
+        for (n, routine) in self.state.routines.iter().enumerate() {
+            if routine.bot != i {
+                continue;
+            }
+            let (r, resp) = row(ui, 44., false, &routine.prompt);
+            let p = ui.painter();
+            let (kind, color) = if routine.enabled {
+                (Glyph::Clock, pal.good)
+            } else {
+                (Glyph::Pause, pal.dim)
+            };
+            glyph(p, r.left_center() + vec2(12., 0.), 16., kind, color);
+            let width = r.width() - 34.;
+            elided(
+                p,
+                r.left_center() + vec2(28., -8.),
+                &routine.prompt,
+                body_font(13.),
+                pal.text,
+                width,
+            );
+            let when = if routine.enabled {
+                every(routine.minutes)
+            } else {
+                "Paused".into()
+            };
+            elided(
+                p,
+                r.left_center() + vec2(28., 9.),
+                &when,
+                body_font(11.5),
+                pal.dim,
+                width,
+            );
+            if resp.on_hover_text(&routine.prompt).clicked() {
+                edit = Some(n);
+            }
         }
-    }
-    fn header(&mut self, ui: &mut Ui) {
-        Frame::new()
-            .inner_margin(Margin::symmetric(25, 10))
-            .show(ui, |ui| {
-                bar(ui, 46., |ui| {
-                    let name = &self.state.bots[self.selected].name;
-                    let title = match self.page {
-                        Page::Chat => name,
-                        Page::Files => "Files",
-                        Page::Routines => "Routines",
-                        Page::Connections => "Connections",
-                    };
-                    let heading = Text::new(title).font(semibold(18.)).color(TEXT);
-                    if let Some(id) = self.current.filter(|&id| {
-                        self.page == Page::Chat
-                            && !self.busy(id)
-                            && self.state.task(id).pending.is_none()
-                    }) {
-                        let mut next = self.selected;
-                        egui::ComboBox::from_id_salt("handoff")
-                            .selected_text(heading)
-                            .show_ui(ui, |ui| {
-                                label(ui, "Hand off this conversation");
-                                for (i, bot) in self.state.bots.iter().enumerate() {
-                                    ui.selectable_value(&mut next, i, &bot.name);
-                                }
-                            });
-                        if next != self.selected {
-                            self.state.edit(id).bot = next;
-                            self.selected = next;
-                            self.save();
-                        }
-                    } else {
-                        ui.label(heading);
-                    }
-                    if self.page == Page::Chat {
-                        ui.label(Text::new("/").color(TEXT_DIM).size(18.));
-                        ui.label(
-                            Text::new(self.current.map_or("New task".into(), |id| {
-                                compact(
-                                    &self.state.task(id).title,
-                                    if ui.available_width() < 500. { 14 } else { 26 },
-                                )
-                            }))
-                            .font(body_font(14.))
-                            .color(SOFT),
-                        );
-                    }
-                    end(ui, |ui| match self.page {
-                        Page::Connections => {
-                            label(ui, "Approval required for every action");
-                        }
-                        Page::Chat => {
-                            if let Some(id) = self.current {
-                                if !self.busy(id)
-                                    && icon_button(ui, Icon::Trash, 30., false)
-                                        .on_hover_text("Delete task")
-                                        .clicked()
-                                {
-                                    self.dialog = Some(Dialog::Delete(id));
-                                }
-                            }
-                            if toolbar_button(ui, Icon::Edit, "Edit bot", None).clicked() {
-                                self.dialog = Some(Dialog::Bot(
-                                    Some(self.selected),
-                                    self.state.bots[self.selected].clone(),
-                                ));
-                            }
-                        }
-                        Page::Routines => {
-                            if primary_button(ui, "New routine", 120.).clicked() {
-                                self.dialog = Some(Dialog::Routine(
-                                    None,
-                                    Routine {
-                                        bot: self.selected,
-                                        prompt: String::new(),
-                                        minutes: 1440,
-                                        next: 0,
-                                        enabled: true,
-                                    },
-                                ));
-                            }
-                        }
-                        Page::Files => {
-                            if primary_button(ui, "Import file", 105.).clicked() {
-                                self.import(false);
-                            }
-                        }
-                    });
-                });
-            });
-        ui.painter().hline(
-            ui.max_rect().x_range(),
-            ui.cursor().top(),
-            Stroke::new(1.0_f32, EDGE),
-        );
+        if !self.state.routines.iter().any(|r| r.bot == i) {
+            ui.label(
+                Text::new("Nothing scheduled")
+                    .font(body_font(13.))
+                    .color(pal.sec),
+            );
+        }
+        if let Some(n) = edit {
+            self.dialog = Some(Dialog::Routine(Some(n), self.state.routines[n].clone()));
+        }
     }
 
-    fn chat(&mut self, ui: &mut Ui) {
-        let pending = self
-            .current
-            .is_some_and(|id| self.state.task(id).pending.is_some());
-        let h = (ui.available_height() - if pending { 0. } else { 162. }).max(130.);
-        ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), h),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                ScrollArea::vertical()
-                    .id_salt(("feed", self.current))
-                    .stick_to_bottom(self.current.is_some())
-                    .auto_shrink([false, false])
-                    .max_height(h)
-                    .show(ui, |ui| {
-                        column(ui, |ui| {
-                            if let Some(id) = self.current {
-                                self.feed(ui, id);
-                            } else {
-                                self.welcome(ui, h);
-                            }
-                        });
-                    });
-            },
-        );
-        if !pending {
-            column(ui, |ui| self.composer(ui));
-        }
-    }
-    fn welcome(&mut self, ui: &mut Ui, h: f32) {
-        let i = self.selected;
-        let color = tint(i);
-        let p = ui.painter().clone();
-        ui.add_space(((h - 346.) * 0.45).max(3.));
-        let r = ui.allocate_space(vec2(ui.available_width(), 120.)).1;
-        let c = r.center();
-        for y in -4..=4 {
-            for x in -13..=13 {
-                let distance = (x as f32 / 14.).powi(2) + (y as f32 / 5.).powi(2);
-                if distance < 1. {
-                    p.circle_filled(
-                        c + vec2(x as f32, y as f32) * 14.,
-                        1.1,
-                        color.gamma_multiply((1. - distance) * 0.33),
-                    );
-                }
-            }
-        }
-        for (dx, dy, sz) in [
-            (-74., -22., 6.),
-            (69., -35., 4.),
-            (87., 16., 6.),
-            (-92., 23., 3.),
-        ] {
-            let at = c + vec2(dx, dy);
-            for dir in [Vec2::X, Vec2::Y] {
-                p.line_segment([at - dir * sz, at + dir * sz], Stroke::new(2.0_f32, color));
-            }
-        }
-        p.rect_filled(
-            Rect::from_center_size(c + vec2(0., 49.), vec2(56., 4.)),
-            3,
-            color.gamma_multiply(0.15),
-        );
-        robot(&p, c - vec2(0., 5.), 6., i);
-        ui.vertical_centered(|ui| {
+    fn panel_files(&mut self, ui: &mut Ui) {
+        let pal = pal(ui);
+        caption(ui, "Shared files");
+        if self.files.is_empty() {
             ui.label(
-                Text::new("What should we work on?")
-                    .font(semibold(31.))
-                    .color(TEXT),
+                Text::new("No files yet")
+                    .font(body_font(13.))
+                    .color(pal.sec),
             );
-            ui.add_space(5.);
-            ui.label(
-                Text::new(format!(
-                    "Give {} a task or pick a starting point.",
-                    self.state.bots[i].name
-                ))
-                .font(body_font(15.))
-                .color(SOFT),
+        }
+        let mut open = None;
+        for name in self.files.iter().take(6) {
+            let (r, resp) = row(ui, 30., false, name);
+            let p = ui.painter();
+            glyph(
+                p,
+                r.left_center() + vec2(12., 0.),
+                15.,
+                Glyph::Folder,
+                pal.sec,
             );
-        });
-        ui.add_space(28.);
-        let items=[
-            (Icon::Chat,"Plan a project","Map out the next steps","Help me plan a project. Ask me about the goal, deadline and constraints, then suggest milestones."),
-            (Icon::Search,"Review files","Find key takeaways","List the files in my workspace. Read the relevant files and summarize the key takeaways, citing each filename."),
-            (Icon::Edit,"Draft a brief","Turn notes into a draft","Ask me for my notes and audience. Then draft a concise brief and propose saving it as brief.md.")
-        ];
-        let gap = 12.;
-        let w = (ui.available_width() - gap * 2.) / 3.;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for (j, (kind, title, detail, prompt)) in items.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(vec2(w, 108.), Sense::click());
-                let accent = tint(j);
-                p.rect_filled(r, 13, if resp.hovered() { SURFACE_HI } else { PANEL });
-                p.rect_stroke(
-                    r,
-                    13,
-                    Stroke::new(1.0_f32, if resp.hovered() { accent } else { EDGE }),
-                    StrokeKind::Inside,
-                );
-                let a = r.min + vec2(17., 14.);
-                p.rect_filled(
-                    Rect::from_min_size(a, Vec2::splat(30.)),
-                    8,
-                    accent.gamma_multiply(0.12),
-                );
-                icon(&p, a + Vec2::splat(15.), *kind, accent);
-                p.text(
-                    r.right_top() + vec2(-22., 24.),
-                    Align2::CENTER_CENTER,
-                    "↗",
-                    body_font(17.),
-                    if resp.hovered() { accent } else { SOFT },
-                );
-                left(&p, a + vec2(0., 47.), title, semibold(15.), TEXT);
-                left(
-                    &p,
-                    a + vec2(0., 69.),
-                    detail,
-                    body_font(if w < 215. { 11.5 } else { 13. }),
-                    SOFT,
-                );
-                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    self.drafts.insert(None, prompt.to_string());
-                    self.tools = true;
-                    self.focus = true;
-                }
+            elided(
+                p,
+                r.left_center() + vec2(28., 0.),
+                name,
+                body_font(13.),
+                pal.text,
+                r.width() - 34.,
+            );
+            if resp.on_hover_text(name).clicked() {
+                open = Some(name.clone());
             }
-        });
-    }
-    fn composer(&mut self, ui: &mut Ui) {
-        let active = self.current.filter(|&id| self.busy(id));
-        let mut send = false;
-        let id = Id::new("composer");
-        let border = if ui.memory(|m| m.has_focus(id)) {
-            ACCENT_BORDER
-        } else {
-            BORDER_HI
-        };
-        Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(16)
-            .inner_margin(Margin::symmetric(15, 11))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let draft = self.drafts.entry(self.current).or_default();
-                if self.dialog.is_none() && ui.memory(|m| m.has_focus(id)) {
-                    send = ui.input_mut(|i| {
-                        !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter)
-                    });
-                }
-                ScrollArea::vertical()
-                    .max_height(55.)
-                    .min_scrolled_height(54.)
-                    .show(ui, |ui| {
-                        let resp = ui.add(
-                            TextEdit::multiline(draft)
-                                .id(id)
-                                .desired_rows(2)
-                                .desired_width(f32::INFINITY)
-                                .frame(false)
-                                .font(body_font(16.))
-                                .text_color(TEXT)
-                                .hint_text(format!(
-                                    "Message {}…",
-                                    self.state.bots[self.selected].name
-                                )),
-                        );
-                        if self.focus && self.dialog.is_none() {
-                            resp.request_focus();
-                            self.focus = false;
-                        }
-                    });
-                bar(ui, 36., |ui| {
-                    if toolbar_button(ui, Icon::Plus, "Add file", None)
-                        .on_hover_text("Copy a text file into Files and reference it here")
-                        .clicked()
-                    {
-                        self.import(true);
-                    }
-                    if toolbar_button(
-                        ui,
-                        Icon::Bolt,
-                        if self.tools { "Tools on" } else { "Tools off" },
-                        self.tools.then_some((AQUA, ACCENT_SOFT)),
-                    )
-                    .on_hover_text("Read files, ask teammates and propose files")
-                    .clicked()
-                    {
-                        self.tools = !self.tools;
-                    }
-                    end(ui, |ui| {
-                        if let Some(id) = active {
-                            if icon_action_button(ui, Icon::Stop, "Stop", RED_SOFT, RED, 80.)
-                                .clicked()
-                            {
-                                self.stop(id);
-                            }
-                        } else {
-                            let (r, resp) =
-                                ui.allocate_exact_size(Vec2::splat(35.), Sense::click());
-                            ui.painter().rect_filled(
-                                r,
-                                10,
-                                if resp.hovered() { AQUA } else { ACCENT },
-                            );
-                            let c = r.center();
-                            for (a, b) in [
-                                ((0., 8.), (0., -8.)),
-                                ((-7., -1.), (0., -8.)),
-                                ((7., -1.), (0., -8.)),
-                            ] {
-                                ui.painter().line_segment(
-                                    [c + vec2(a.0, a.1), c + vec2(b.0, b.1)],
-                                    Stroke::new(2.0_f32, INK),
-                                );
-                            }
-                            if resp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Send")
-                                .clicked()
-                            {
-                                send = true;
-                            }
-                        }
-                    });
-                });
-            });
-        ui.add_space(4.);
-        ui.vertical_centered(|ui| {
-            if let Err(e) = &self.status {
-                if ui.link(Text::new(e).color(RUST)).clicked() {
-                    self.dialog = Some(Dialog::Port(self.state.port));
-                }
-            } else {
-                ui.label(
-                    Text::new("Enter to send     ·     Shift + Enter for a new line")
-                        .font(body_font(12.))
-                        .color(TEXT_DIM),
-                );
-            }
-        });
-        if send {
-            self.send();
         }
-    }
-    fn feed(&mut self, ui: &mut Ui, id: u64) {
-        ui.add_space(18.);
-        let mut retry = false;
-        let mut review = None;
-        let mut save_as = None;
-        let task = self.state.task(id);
-        for (i, e) in task.history.iter().enumerate() {
-            ui.push_id((id, i), |ui| match e {
-                Entry::User(s) => {
-                    card().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        label(ui, "You");
-                        ui.label(Text::new(s).font(body_font(15.)).color(TEXT));
-                    });
-                    ui.add_space(10.);
-                }
-                Entry::Reply(name, s) => {
-                    bar(ui, 28., |ui| {
-                        let idx = self
-                            .state
-                            .bots
-                            .iter()
-                            .position(|b| &b.name == name)
-                            .unwrap_or(task.bot);
-                        let r = ui.allocate_space(vec2(24., 24.)).1;
-                        robot(ui.painter(), r.center(), 1.5, idx);
-                        ui.label(Text::new(name).font(semibold(15.)).color(tint(idx)));
-                        end(ui, |ui| {
-                            if icon_button(ui, Icon::Copy, 26., false)
-                                .on_hover_text("Copy reply")
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(s.clone());
-                            }
-                            if task.pending.is_none()
-                                && !self.busy(id)
-                                && icon_button(ui, Icon::Save, 26., false)
-                                    .on_hover_text("Save reply as a Markdown file")
-                                    .clicked()
-                            {
-                                save_as = Some(store::Proposal {
-                                    name: format!("reply-{id}-{i}.md"),
-                                    content: s.clone(),
-                                });
-                            }
-                        });
-                    });
-                    let mut msg = MsgView::default();
-                    msg.update(s, true);
-                    for (j, b) in msg.blocks.iter().enumerate() {
-                        if let Block::Code { code, job } = b {
-                            card().show(ui, |ui| {
-                                bar(ui, 26., |ui| {
-                                    label(ui, &code.lang);
-                                    if ghost_button(ui, "Copy").clicked() {
-                                        ui.ctx().copy_text(code.code.clone());
-                                    }
-                                });
-                                ui.add(egui::Label::new(job.clone()).wrap().selectable(true));
-                            });
-                        } else {
-                            draw_block(ui, b, ui.id().with(j));
-                        }
-                    }
-                    ui.add_space(14.);
-                }
-                Entry::Activity(s) => {
-                    ui.label(
-                        Text::new(format!("•  {s}"))
-                            .font(body_font(13.))
-                            .color(SOFT),
-                    );
-                    ui.add_space(4.);
-                }
-                Entry::Error(e) => {
-                    ui.colored_label(RUST, e);
-                    if i + 1 == task.history.len()
-                        && !self.busy(id)
-                        && secondary_button(ui, "Retry", 78.).clicked()
-                    {
-                        retry = true;
-                    }
-                }
-            });
-        }
-        if let Some(job) = self.running.as_mut().filter(|j| j.id == id) {
-            if let Some(approval) = &job.approval {
-                let mut decision = None;
-                card().show(ui,|ui|{
-                    ui.set_width(ui.available_width());
-                    ui.label(Text::new("Allow this external action?").font(semibold(17.)).color(RUST));
-                    ui.add_space(6.);
-                    ui.label(Text::new(&approval.summary).color(TEXT).font(body_font(15.)));
-                    ui.add_space(6.);
-                    ui.label("Review the destination and any data being sent. Results go to LLM Maxxer. This request expires in 10 minutes.");
-                    bar(ui,42.,|ui|{
-                        if primary_button(ui,"Allow once",112.).clicked(){decision=Some(true);}
-                        if secondary_button(ui,"Decline",90.).clicked(){decision=Some(false);}
-                    });
-                });
-                if let Some(ok) = decision {
-                    let _ = approval.reply.send(ok);
-                    job.approval = None;
-                }
-            } else {
-                bar(ui, 30., |ui| {
-                    ui.spinner();
-                    label(ui, "Working…");
-                });
-                ui.label(Text::new(&job.stream).color(TEXT).font(body_font(15.)));
-            }
-        } else if self.queue.contains(&id) {
-            label(ui, "Queued for LLM Maxxer");
-        }
-        if let Some(file) = &mut self.state.edit(id).pending {
-            card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(Text::new("Create a file?").font(semibold(17.)).color(RUST));
-                ui.add(TextEdit::singleline(&mut file.name).desired_width(f32::INFINITY));
-                ui.label("Review the full contents before saving to Files.");
-                ui.add_space(9.);
-                ui.label(Text::new(&file.content).monospace().color(TEXT));
-                ui.add_space(12.);
-                bar(ui, 34., |ui| {
-                    if primary_button(ui, "Approve & save", 135.).clicked() {
-                        review = Some(true);
-                    }
-                    if secondary_button(ui, "Decline", 90.).clicked() {
-                        review = Some(false);
-                    }
-                });
-            });
-        }
-        if retry {
-            self.queue.push_back(id);
-        }
-        if let Some(proposal) = save_as {
-            self.state.edit(id).pending = Some(proposal);
-            self.save();
-        }
-        if let Some(ok) = review {
-            self.review(id, ok);
-        }
-        ui.add_space(20.);
-    }
-
-    fn refresh_files(&mut self) {
-        match store::list(&self.store.files) {
-            Ok(files) => self.files = files,
-            Err(e) => self.error = e,
-        }
-    }
-    fn import(&mut self, attach: bool) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Text",
-                &[
-                    "txt", "md", "toml", "rs", "json", "log", "csv", "tsv", "yaml", "yml",
-                ],
-            )
-            .pick_file()
-        else {
-            return;
-        };
-        let (Some(root), Some(name)) = (path.parent(), path.file_name().and_then(|s| s.to_str()))
-        else {
-            return;
-        };
-        match store::read(root, name).and_then(|content| {
-            store::create_file(
-                &self.store.files,
-                &store::Proposal {
-                    name: name.into(),
-                    content,
-                },
-            )
-        }) {
-            Ok(()) => {
-                self.refresh_files();
-                if attach {
-                    self.reference(name);
-                }
-            }
-            Err(e) => self.error = e,
-        }
-    }
-    fn reference(&mut self, name: &str) {
-        self.page = Page::Chat;
-        self.drafts
-            .entry(self.current)
-            .or_default()
-            .push_str(&format!(" Read \"{name}\" in Files. "));
-        self.tools = true;
-        self.focus = true;
-    }
-    fn files_page(&mut self, ui: &mut Ui) {
-        ScrollArea::vertical().show(ui, |ui| {
-            column(ui, |ui| {
-                ui.add_space(25.);
-                ui.label(
-                    Text::new("Shared workspace")
-                        .font(semibold(23.))
-                        .color(TEXT),
-                );
-                ui.label("Bots share these files. Import UTF-8 text up to 256 KiB.");
-                ui.add_space(12.);
-                bar(ui, 34., |ui| {
-                    if toolbar_button(ui, Icon::Folder, "Open folder", None).clicked() {
-                        let cmd = if cfg!(windows) {
-                            "explorer.exe"
-                        } else if cfg!(target_os = "macos") {
-                            "open"
-                        } else {
-                            "xdg-open"
-                        };
-                        if let Err(e) = std::process::Command::new(cmd)
-                            .arg(&self.store.files)
-                            .spawn()
-                        {
-                            self.error = e.to_string();
-                        }
-                    }
-                    if ghost_button(ui, "Refresh").clicked() {
-                        self.refresh_files();
-                    }
-                });
-                ui.add_space(12.);
-                if self.files.is_empty() {
-                    label(ui, "Import a file to get started.");
-                }
-                for i in 0..self.files.len() {
-                    let name = self.files[i].clone();
-                    card().show(ui, |ui| {
-                        bar(ui, 32., |ui| {
-                            ui.label(Text::new(compact(&name, 38)).color(TEXT))
-                                .on_hover_text(&name);
-                            end(ui, |ui| {
-                                if secondary_button(ui, "Use in chat", 104.).clicked() {
-                                    self.reference(&name);
-                                }
-                                if ghost_button(ui, "Preview").clicked() {
-                                    match store::read(&self.store.files, &name) {
-                                        Ok(s) => self.dialog = Some(Dialog::Preview(name, s)),
-                                        Err(e) => self.error = e,
-                                    }
-                                }
-                            });
-                        })
-                    });
-                }
-            })
-        });
-    }
-    fn connections_page(&mut self, ui: &mut Ui) {
-        ScrollArea::vertical().id_salt("connections").show(ui,|ui|column(ui,|ui|{
-            ui.add_space(22.);
-            ui.label(Text::new("External tools").font(semibold(23.)).color(TEXT));
-            ui.label("Enable tools for future turns. Each request pauses in the task for your review. Account credentials stay in the provider’s own client.");
-            ui.add_space(14.);
-            let mut changed=false;
-            let mut example=None;
-            let c=&mut self.state.connections;
-            for (title,enabled,detail,draft) in [
-                ("Browser",&mut c.browser,"Open pages, read text, fill fields and follow links in a temporary Chromium profile. Requires Chrome, Chromium or Edge.","/browse https://example.org Summarize this page."),
-                ("GitHub",&mut c.github,"Read issues, pull requests and commits. Sign in with gh auth login.","/github reterret/llm-maxxer commits Summarize the changes."),
-                ("GitLab",&mut c.gitlab,"Read issues, merge requests and commits on GitLab.com. Sign in with glab auth login.","/gitlab gitlab-org/gitlab issues Group by topic."),
-                ("Cloud computers",&mut c.cloud,"Create, list and stop GitHub Codespaces. Run Git status, list files, or run Cargo checks and tests. Requires gh with Codespaces access. Compute and storage can cost money.","/spaces Show each repository and running state."),
-            ]{
-                card().show(ui,|ui|{
-                    ui.set_width(ui.available_width());
-                    bar(ui,32.,|ui|{
-                        ui.label(Text::new(title).font(semibold(16.)).color(TEXT));
-                        end(ui,|ui|{
-                            let caption=if *enabled{"Enabled"}else{"Disabled"};
-                            let old=*enabled;
-                            ui.checkbox(enabled,caption);
-                            changed|=old!=*enabled;
-                            if *enabled && ghost_button(ui,"Try in chat").clicked(){example=Some(draft);}
-                        });
-                    });
-                    ui.label(detail);
-                });
-                ui.add_space(8.);
-            }
-            if changed{self.save();}
-            if let Some(draft)=example{
-                self.select(self.selected,None);
-                self.drafts.insert(None,draft.to_string());
-            }
-        }));
-    }
-    fn routines(&mut self, ui: &mut Ui) {
-        ScrollArea::vertical().show(ui, |ui| {
-            column(ui, |ui| {
-                ui.add_space(25.);
-                ui.label(Text::new("Recurring tasks").font(semibold(23.)).color(TEXT));
-                ui.label("Keep both apps open. Each run creates a task with tools on.");
-                ui.add_space(22.);
-                if self.state.routines.is_empty() {
-                    card().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        label(ui, "No routines yet");
-                        ui.label("Try a daily summary of your notes.");
-                    });
-                }
-                for i in 0..self.state.routines.len() {
-                    let mut r = self.state.routines[i].clone();
-                    card().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(Text::new(&r.prompt).font(semibold(16.)).color(TEXT));
-                        let when = if !r.enabled {
-                            "Paused".into()
-                        } else if r.next <= now() {
-                            "Due".into()
-                        } else {
-                            format!("Next in {} min", r.next.saturating_sub(now()).div_ceil(60))
-                        };
-                        ui.label(format!(
-                            "{}   ·   Every {} min   ·   {when}",
-                            self.state.bots[r.bot].name, r.minutes
-                        ));
-                        bar(ui, 38., |ui| {
-                            if secondary_button(ui, "Run now", 93.).clicked() {
-                                let id = self.state.create(r.bot, &r.prompt, true);
-                                self.queue.push_back(id);
-                                self.select(r.bot, Some(id));
-                                self.save();
-                            }
-                            if ghost_button(ui, if r.enabled { "Pause" } else { "Resume" })
-                                .clicked()
-                            {
-                                r.enabled = !r.enabled;
-                                r.advance(now());
-                                self.state.routines[i] = r.clone();
-                                self.save();
-                            }
-                            if ghost_button(ui, "Edit").clicked() {
-                                self.dialog = Some(Dialog::Routine(Some(i), r));
-                            }
-                        });
-                    });
-                    ui.add_space(8.);
-                }
-            })
-        });
-    }
-    fn modal(&mut self, ctx: &Context) {
-        let Some(mut dialog) = self.dialog.take() else {
-            return;
-        };
-        let mut close = false;
-        let response = egui::Modal::new(Id::new("details"))
-            .frame(card().inner_margin(23))
-            .show(ctx, |ui| {
-                ui.set_width(430.);
-                ui.spacing_mut().item_spacing.y = 9.;
-                let title = match &dialog {
-                    Dialog::Bot(None, _) => "Create bot",
-                    Dialog::Bot(..) => "Edit bot",
-                    Dialog::Routine(None, _) => "New routine",
-                    Dialog::Routine(..) => "Edit routine",
-                    Dialog::Port(_) => "LLM Maxxer connection",
-                    Dialog::Delete(_) => "Delete this task?",
-                    Dialog::Preview(name, _) => name.as_str(),
-                };
-                ui.label(Text::new(title).font(semibold(21.)).color(TEXT));
-                ui.add_space(3.);
-                let mut valid = true;
-                match &mut dialog {
-                    Dialog::Bot(idx, b) => {
-                        label(ui, "Name");
-                        ui.add(
-                            TextEdit::singleline(&mut b.name)
-                                .char_limit(18)
-                                .desired_width(f32::INFINITY),
-                        );
-                        label(ui, "Role");
-                        ui.add(
-                            TextEdit::singleline(&mut b.role)
-                                .char_limit(28)
-                                .desired_width(f32::INFINITY),
-                        );
-                        label(ui, "Instructions and persistent notes");
-                        ScrollArea::vertical().max_height(150.).show(ui, |ui| {
-                            ui.add(
-                                TextEdit::multiline(&mut b.instructions)
-                                    .char_limit(1800)
-                                    .desired_rows(5)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
-                        valid = !b.name.trim().is_empty()
-                            && !b.role.trim().is_empty()
-                            && !self.state.bots.iter().enumerate().any(|(i, other)| {
-                                Some(i) != *idx && other.name.eq_ignore_ascii_case(b.name.trim())
-                            });
-                        if !valid {
-                            ui.label("Enter a unique name and a role.");
-                        }
-                    }
-                    Dialog::Routine(idx, r) => {
-                        label(ui, "Bot");
-                        egui::ComboBox::from_id_salt("r_bot")
-                            .selected_text(&self.state.bots[r.bot].name)
-                            .show_ui(ui, |ui| {
-                                for (i, b) in self.state.bots.iter().enumerate() {
-                                    ui.selectable_value(&mut r.bot, i, &b.name);
-                                }
-                            });
-                        label(ui, "Task");
-                        ScrollArea::vertical().max_height(135.).show(ui, |ui| {
-                            ui.add(
-                                TextEdit::multiline(&mut r.prompt)
-                                    .char_limit(1800)
-                                    .desired_rows(4)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            label(ui, "Repeat every");
-                            ui.add(
-                                egui::DragValue::new(&mut r.minutes)
-                                    .range(1..=525600)
-                                    .suffix(" min"),
-                            );
-                            if ui.button("Hourly").clicked() {
-                                r.minutes = 60;
-                            }
-                            if ui.button("Daily").clicked() {
-                                r.minutes = 1440;
-                            }
-                            if ui.button("Weekly").clicked() {
-                                r.minutes = 10080;
-                            }
-                        });
-                        ui.label(
-                            "Saving restarts the interval. Use Run now for an immediate result.",
-                        );
-                        valid = !r.prompt.trim().is_empty();
-                        if let Some(i) = idx {
-                            if ghost_button(ui, "Remove routine").clicked() {
-                                self.state.routines.remove(*i);
-                                self.save();
-                                close = true;
-                            }
-                        }
-                    }
-                    Dialog::Port(port) => {
-                        ui.label("Start the API server in LLM Maxxer.");
-                        ui.horizontal(|ui| {
-                            label(ui, "127.0.0.1");
-                            ui.add(egui::DragValue::new(port).range(1..=65535));
-                        });
-                        match &self.status {
-                            Ok(model) => {
-                                ui.colored_label(AQUA, model);
-                            }
-                            Err(e) => {
-                                ui.colored_label(RUST, e);
-                            }
-                        }
-                        valid = self.running.is_none() && self.queue.is_empty()
-                            || *port == self.state.port;
-                        if !valid {
-                            ui.label("Stop active and queued tasks before changing ports.");
-                        }
-                    }
-                    Dialog::Delete(id) => {
-                        ui.label(&self.state.task(*id).title);
-                        ui.label("The conversation will be removed. Files are kept.");
-                    }
-                    Dialog::Preview(_, s) => {
-                        ScrollArea::vertical().max_height(340.).show(ui, |ui| {
-                            ui.label(Text::new(s.as_str()).monospace().color(TEXT));
-                        });
-                    }
-                }
-                ui.add_space(5.);
-                bar(ui, 34., |ui| {
-                    end(ui, |ui| {
-                        let confirm = match &dialog {
-                            Dialog::Delete(_) => "Delete",
-                            Dialog::Preview(..) => "Use in chat",
-                            Dialog::Port(_) => "Reconnect",
-                            _ => "Save",
-                        };
-                        if ui
-                            .add_enabled_ui(valid, |ui| primary_button(ui, confirm, 112.))
-                            .inner
-                            .clicked()
-                        {
-                            match &mut dialog {
-                                Dialog::Bot(idx, b) => {
-                                    b.name = b.name.trim().into();
-                                    if let Some(i) = idx {
-                                        self.state.bots[*i] = b.clone();
-                                    } else {
-                                        self.state.bots.push(b.clone());
-                                        self.select(self.state.bots.len() - 1, None);
-                                    }
-                                }
-                                Dialog::Routine(idx, r) => {
-                                    r.advance(now());
-                                    if let Some(i) = idx {
-                                        self.state.routines[*i] = r.clone();
-                                    } else {
-                                        self.state.routines.push(r.clone());
-                                    }
-                                }
-                                Dialog::Port(port) => {
-                                    self.state.port = *port;
-                                    self.probe = None;
-                                    self.checked = None;
-                                    self.status = Err("Connecting…".into());
-                                }
-                                Dialog::Delete(id) => {
-                                    self.state.tasks.retain(|t| t.id != *id);
-                                    self.drafts.remove(&Some(*id));
-                                    self.select(self.selected, None);
-                                }
-                                Dialog::Preview(name, _) => self.reference(name),
-                            }
-                            self.save();
-                            close = true;
-                        }
-                        if ghost_button(ui, "Cancel").clicked() {
-                            close = true;
-                        }
-                    })
-                });
-            });
-        if !close && !response.should_close() {
-            self.dialog = Some(dialog);
+        if let Some(name) = open {
+            self.preview_file(name);
         }
     }
 }

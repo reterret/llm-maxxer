@@ -43,6 +43,9 @@ pub struct Task {
     pub history: Vec<Entry>,
     pub pending: Option<Proposal>,
     pub tools: bool,
+    /// Seconds since the epoch of the last turn; 0 in older state files.
+    #[serde(default)]
+    pub updated: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -68,10 +71,12 @@ pub struct State {
     pub tasks: Vec<Task>,
     pub routines: Vec<Routine>,
     next_id: u64,
+    #[serde(default)]
+    pub dark: bool,
 }
 impl Default for State {
     fn default() -> Self {
-        Self{connections:Default::default(),port:8080,tasks:vec![],routines:vec![],next_id:1,bots:[
+        Self{connections:Default::default(),port:8080,tasks:vec![],routines:vec![],next_id:1,dark:false,bots:[
             ("Atlas","General assistant","Help plan projects, organize information and complete practical tasks. Be direct and specific."),
             ("Quill","Writer","Write polished, concise prose. Preserve facts and adapt to the intended reader."),
             ("Scout","Analyst","Analyze evidence, compare options and flag uncertainty. Cite filenames when using files.")
@@ -97,6 +102,7 @@ impl State {
                     .collect(),
                 history: vec![Entry::User(prompt.into())],
                 pending: None,
+                updated: now(),
             },
         );
         id

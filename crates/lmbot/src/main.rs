@@ -58,6 +58,8 @@ struct App {
     error: String,
     focus: bool,
     files: Vec<String>,
+    panel: bool,
+    search: String,
 }
 
 impl App {
@@ -93,6 +95,8 @@ impl App {
             error: String::new(),
             focus: true,
             files: vec![],
+            panel: true,
+            search: String::new(),
         }
     }
     fn save(&mut self) {
@@ -134,6 +138,7 @@ impl App {
         let id = if let Some(id) = self.current {
             let task = self.state.edit(id);
             task.history.push(Entry::User(text));
+            task.updated = now();
             task.tools = self.tools;
             id
         } else {
@@ -212,6 +217,7 @@ impl App {
                         self.checked = None;
                     }
                 }
+                task.updated = now();
                 break;
             }
             self.running = None;
@@ -326,7 +332,7 @@ fn launch() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LMBot")
-            .with_inner_size([1160., 780.])
+            .with_inner_size([1200., 800.])
             .with_min_inner_size([850., 600.])
             .with_icon(ui::window_icon()),
         ..Default::default()
@@ -336,7 +342,14 @@ fn launch() -> Result<()> {
         options,
         Box::new(move |cc| {
             lmx_gui::theme::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(App::new(store, state)))
+            ui::apply_style(&cc.egui_ctx, state.dark);
+            let mut app = App::new(store, state);
+            // Reopen the most recent conversation.
+            if let Some(task) = app.state.tasks.iter().max_by_key(|t| (t.updated, t.id)) {
+                app.select(task.bot, Some(task.id));
+            }
+            app.refresh_files();
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| e.to_string())

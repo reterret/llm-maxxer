@@ -174,9 +174,37 @@ fn desktop_keyboard_and_pages() {
         name: "test.md".into(),
         content: "A draft".into(),
     });
-    for page in [Page::Chat, Page::Files, Page::Routines, Page::Connections] {
-        app.page = page;
-        frame(&mut app, vec![], none);
+    app.state.routines.push(Routine {
+        bot: 1,
+        minutes: 1440,
+        prompt: "Morning briefing".into(),
+        enabled: true,
+        next: now() + 60,
+    });
+    app.files = vec!["notes.md".into()];
+    for (width, dark) in [(850., false), (1200., true)] {
+        ui::apply_style(&ctx, dark);
+        for page in [Page::Chat, Page::Files, Page::Routines, Page::Connections] {
+            app.page = page;
+            for dialog in [
+                None,
+                Some(Dialog::Bot(Some(0), app.state.bots[0].clone())),
+                Some(Dialog::Routine(Some(0), app.state.routines[0].clone())),
+                Some(Dialog::Port(8080)),
+                Some(Dialog::Preview("notes.md".into(), "Text".into())),
+                Some(Dialog::Delete(id)),
+            ] {
+                app.dialog = dialog;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 600.),
+                    )),
+                    ..Default::default()
+                };
+                assert!(!ctx.run(input, |ctx| app.render(ctx)).shapes.is_empty());
+            }
+        }
     }
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
